@@ -15,9 +15,20 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Added
+
+- **A loader for untrusted model documents** (`jaxonomy.dashboard.serialization.load_model_strict`, `loads_model_strict`): accepts literal parameter values only (numbers, booleans, strings, lists, the exporter's `np.array(...)` and `np.float64(...)` spellings), refuses init scripts, `core.CustomLeafSystem`, `core.PythonScript`, `core.StateMachine`, file-backed and ROS 2 kinds, reference submodels and any `file_path`, `class_name` or inline-source field, and never calls `eval` or `exec`. A refusal raises `StrictLoadError` naming the node. `load_model` is unchanged and documented as running code from the document.
+- **`core.ONNX` block kind**: an `ONNX` block now exports under its own kind and loads back.
+
 ### Changed
 
+- **Exporting a diagram is deterministic** (`to_model_json.convert`): ids that the diagram does not carry are derived from each node's name path instead of drawn at random, so two exports of the same diagram are byte-identical and `load -> save -> load` is stable. Existing `ui_id`s are kept, including on `IOPort` nodes, which were re-numbered on every export. Node names must be unique within a parent, which `DiagramBuilder` already enforces; a clash with a synthesized port node now raises `ValueError`.
+- **One block-kind registry**: the exporter derives `class -> kind` from the loader's registry (`block_interface._fcn_map`) instead of keeping its own list. `DiscreteClock` now exports as `core.DiscreteClock` (it was written as `core.Clock` and loaded back as a continuous `Clock`), `QubeServoModel` as `quanser.QubeServoModel`, and the phantom `MJX` kind is gone (`MJX` and `MuJoCo` share `core.MuJoCo`, told apart by `use_mjx`). `Mux` and `Demux`, which are not `Multiplexer` and `Demultiplexer`, no longer export under those kinds. A conformance test round-trips every registered kind and lists the ones that cannot, with a reason each.
 - **The provenance system fingerprint is a handle over a canonical JSON document** (`ProvenanceManifest.system["hash"]`, new `fingerprint_algorithm` field, `system_fingerprint_document`): the document holds each block's type and parameter values — dtype, shape and values, or a digest of the bytes for an array above 64 elements — and is hashed as `blake2b-256:<hex>` over its canonical bytes (`jaxonomy.simulation.canonical`), in place of a SHA-256 of a Python `repr`. A parameter value change now moves the fingerprint, and a verifier can recompute it from the printed document. Manifests written before this release load with `fingerprint_algorithm="sha256-repr"`, which `compute_provenance(..., fingerprint_algorithm=...)` still computes for comparison. `config_hash` keeps its format and moves with the fingerprint. The byte form is the one Jaxterity and Jaxility hash with, pinned by the shared vectors in `test/simulation/canonical_hash_vectors.json`.
+
+### Fixed
+
+- **Strings inside list and tuple parameters are quoted on export** (`Parameter.value_as_api_param`): `('CPUExecutionProvider',)` was written without quotes and could not be read back.
 
 ## [3.5.0] - 2026-10-27
 

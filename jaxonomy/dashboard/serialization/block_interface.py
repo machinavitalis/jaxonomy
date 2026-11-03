@@ -28,6 +28,34 @@ from jaxonomy.acausal import (
 # - a flag selects an implementation or another (eg. PythonScript),
 # - the json description contains strings in place of special objects (eg. ROS2
 #   uses type arguments),
+#
+# `_fcn_map` at the bottom is the one registry of `kind <-> class`: the loader
+# resolves a JSON `type` through it, and the exporter (to_model_json) derives
+# `class -> kind` from the classes each entry declares, so the two cannot
+# drift apart. An entry declares its classes through `_wrap*` (which records
+# the wrapped class) or the `_loads(...)` decorator for hand-written loaders.
+# An entry without classes is load-only (an alias such as core.CosineWave).
+
+
+def _loads(*block_classes: type):
+    """Declare which block classes a loader entry builds.
+
+    The first class is the one the loader builds for a document; any further
+    classes export under the same kind (e.g. `MuJoCo` next to `MJX`, which the
+    loader tells apart by the `use_mjx` parameter).
+    """
+
+    def _decorate(fcn):
+        fcn.block_classes = block_classes
+        return fcn
+
+    return _decorate
+
+
+def _load_only(fcn):
+    """A legacy alias kind: the loader accepts it, the exporter never emits it."""
+    fcn.block_classes = ()
+    return fcn
 
 
 def _process_user_define_ports(block_spec: model_json.Node):
@@ -36,6 +64,7 @@ def _process_user_define_ports(block_spec: model_json.Node):
     return inputs_, outputs_
 
 
+@_loads(library.CustomPythonBlock, library.CustomJaxBlock)
 def PythonScriptBlock(
     block_spec: model_json.Node,
     dt: float = None,
@@ -82,6 +111,7 @@ def PythonScriptBlock(
     )
 
 
+@_loads(library.Integrator)
 def IntegratorBlock(initial_states, **kwargs):
     return _wrap(library.Integrator)(
         initial_state=initial_states,
@@ -96,12 +126,14 @@ def CosineWaveBlock(**kwargs):
     )
 
 
+@_loads(library.DataSource)
 def DataSourceBlock(**kwargs):
     # avoid user-visible warning (this parameter is for cloud integration)
     _ = kwargs.pop("data_integration_id", None)
     return _wrap(library.DataSource)(**kwargs)
 
 
+@_loads(library.Demultiplexer)
 def DemuxBlock(block_spec, **kwargs):
     n_out = len(block_spec.outputs)
     return _wrap(library.Demultiplexer)(
@@ -110,6 +142,7 @@ def DemuxBlock(block_spec, **kwargs):
     )
 
 
+@_loads(library.Stack)
 def StackBlock(block_spec, axis, **kwargs):
     n_in = len(block_spec.inputs)
     return _wrap(library.Stack)(
@@ -119,6 +152,7 @@ def StackBlock(block_spec, axis, **kwargs):
     )
 
 
+@_loads(library.TransferFunction)
 def TransferFunctionBlock(numerator_coefficients, denominator_coefficients, **kwargs):
     return _wrap(library.TransferFunction)(
         numerator_coefficients,
@@ -127,6 +161,7 @@ def TransferFunctionBlock(numerator_coefficients, denominator_coefficients, **kw
     )
 
 
+@_loads(library.LTISystem)
 def StateSpaceBlock(A, B, C, D, initial_states=None, **kwargs):
     return _wrap(library.LTISystem)(
         A,
@@ -138,6 +173,7 @@ def StateSpaceBlock(A, B, C, D, initial_states=None, **kwargs):
     )
 
 
+@_loads(library.ModelicaFMU)
 def ModelicaFMUBlock(
     file_name: str,
     discrete_interval: float,
@@ -161,6 +197,7 @@ def ModelicaFMUBlock(
     )
 
 
+@_loads(library.IntegratorDiscrete)
 def IntegratorDiscreteBlock(discrete_interval, initial_states, **kwargs):
     # T-037-followup: prefer per-block `dt` over the model-wide discrete_interval.
     dt = kwargs.pop("dt", None)
@@ -171,6 +208,7 @@ def IntegratorDiscreteBlock(discrete_interval, initial_states, **kwargs):
     )
 
 
+@_loads(library.PIDDiscrete)
 def PIDDiscreteBlock(
     block_spec,
     discrete_interval,
@@ -196,6 +234,7 @@ def PIDDiscreteBlock(
     )
 
 
+@_loads(library.PID)
 def PIDBlock(Kp, Ki, Kd, N=100, **kwargs):
     _ = kwargs.pop(
         "tuning_time", None
@@ -209,6 +248,7 @@ def PIDBlock(Kp, Ki, Kd, N=100, **kwargs):
     )
 
 
+@_loads(library.DiscreteInitializer)
 def DiscreteInitializerBlock(discrete_interval, initial_state, **kwargs):
     dt = kwargs.pop("dt", None)
     return _wrap(library.DiscreteInitializer)(
@@ -218,6 +258,7 @@ def DiscreteInitializerBlock(discrete_interval, initial_state, **kwargs):
     )
 
 
+@_loads(library.TransferFunctionDiscrete)
 def TransferFunctionDiscreteBlock(
     discrete_interval, numerator_coefficients, denominator_coefficients, **kwargs
 ):
@@ -230,6 +271,7 @@ def TransferFunctionDiscreteBlock(
     )
 
 
+@_loads(library.RandomNumber)
 def RandomNumberBlock(discrete_interval, distribution, **kwargs):
     # Custom wrapper for some deserialization and type conversions
     dt = kwargs.pop("dt", None)
@@ -305,14 +347,17 @@ def _wrap_ros2_block(cls: type, io_ports: model_json.IOPort, **kwargs):
     )
 
 
+@_loads(library.Ros2Publisher)
 def Ros2PublisherBlock(block_spec: model_json.Node, **kwargs):
     return _wrap_ros2_block(library.Ros2Publisher, block_spec.inputs, **kwargs)
 
 
+@_loads(library.Ros2Subscriber)
 def Ros2SubscriberBlock(block_spec: model_json.Node, **kwargs):
     return _wrap_ros2_block(library.Ros2Subscriber, block_spec.outputs, **kwargs)
 
 
+@_loads(library.WhiteNoise)
 def WhiteNoiseBlock(discrete_interval, **kwargs):
     # Custom wrapper for some deserialization and type conversions
     corr_time = kwargs.pop("correlation_time", None)
@@ -336,6 +381,7 @@ def WhiteNoiseBlock(discrete_interval, **kwargs):
     )
 
 
+@_loads(library.KalmanFilter)
 def KalmanFilterBlock(discrete_interval, **kwargs):
     # Custom wrapper for some deserialization and type conversions
 
@@ -459,6 +505,7 @@ def KalmanFilterBlock(discrete_interval, **kwargs):
         return kf
 
 
+@_loads(library.UnscentedKalmanFilter)
 def UnscentedKalmanFilterBlock(discrete_interval, **kwargs):
     # Custom wrapper for some deserialization and type conversions
 
@@ -505,6 +552,7 @@ def UnscentedKalmanFilterBlock(discrete_interval, **kwargs):
     return ukf
 
 
+@_loads(library.ExtendedKalmanFilter)
 def ExtendedKalmanFilterBlock(discrete_interval, **kwargs):
     # Custom wrapper for some deserialization and type conversions
 
@@ -559,6 +607,7 @@ def IOPortBlock(**kwargs):
     )
 
 
+@_loads(library.PyTwin)
 def PyTwinBlock(discrete_interval, **kwargs):
     # Custom wrapper for some deserialization and type conversions
     dt = kwargs.pop("dt", None)
@@ -812,6 +861,7 @@ def _create_state_machine_data(
     )
 
 
+@_loads(library.StateMachine)
 def StateMachineBlock(
     block_spec: model_json.Node,
     dt: str = None,
@@ -847,6 +897,7 @@ def StateMachineBlock(
     )
 
 
+@_loads(library.FilterDiscrete)
 def FilterDiscreteBlock(block_spec, discrete_interval, b_coefficients, **kwargs):
     dt = kwargs.pop("dt", None)
     filter_type = kwargs.pop("filter_type", None)
@@ -860,6 +911,7 @@ def FilterDiscreteBlock(block_spec, discrete_interval, b_coefficients, **kwargs)
     )
 
 
+@_loads(library.PyTorch)
 def PyTorchBlock(block_spec, **kwargs):
     num_inputs = kwargs.pop("num_inputs", None)
     num_outputs = kwargs.pop("num_outputs", None)
@@ -881,6 +933,7 @@ def PyTorchBlock(block_spec, **kwargs):
     )
 
 
+@_loads(library.TensorFlow)
 def TensorFlowBlock(block_spec, **kwargs):
     num_inputs = kwargs.pop("num_inputs", None)
     num_outputs = kwargs.pop("num_outputs", None)
@@ -922,6 +975,7 @@ def TensorFlowBlock(block_spec, **kwargs):
             )
 
 
+@_loads(library.MJX, library.MuJoCo)
 def MuJoCoBlock(
     block_spec: model_json.Node,
     file_name: str,
@@ -968,6 +1022,7 @@ def MuJoCoBlock(
     )
 
 
+@_loads(library.VideoSink)
 def VideoSinkBlock(
     block_spec: model_json.Node,
     dt: float = None,
@@ -982,6 +1037,7 @@ def VideoSinkBlock(
 
 # model json parsing implicitly casts poly_order and max_iter to float but
 # they are expected to be integers
+@_loads(library.Sindy)
 def SindyBlock(
     block_spec: model_json.Node,
     poly_order: float = None,
@@ -1086,7 +1142,7 @@ def _wrap(block_cls):
         kwargs = _filter_init_kwargs(block_cls, kwargs)
         return block_cls(*args, **_convert_bools(kwargs))
 
-    return _wrapped
+    return _loads(block_cls)(_wrapped)
 
 
 def _wrap_reducer(block_cls):
@@ -1095,7 +1151,7 @@ def _wrap_reducer(block_cls):
         kwargs = _filter_init_kwargs(block_cls, kwargs)
         return block_cls(n_in, **_convert_bools(kwargs))
 
-    return _wrapped
+    return _loads(block_cls)(_wrapped)
 
 
 def _wrap_discrete(block_cls):
@@ -1112,7 +1168,7 @@ def _wrap_discrete(block_cls):
             **_convert_bools(kwargs),
         )
 
-    return _wrapped
+    return _loads(block_cls)(_wrapped)
 
 
 # Mapping of block types to their corresponding block creation functions
@@ -1188,6 +1244,7 @@ _fcn_map = MappingProxyType(
         "core.PyTorch": PyTorchBlock,
         "core.TensorFlow": TensorFlowBlock,
         "core.MLP": _wrap(library.MLP),
+        "core.ONNX": _wrap(library.ONNX),
         "core.Product": _wrap_reducer(library.Product),
         "core.ProductOfElements": _wrap(library.ProductOfElements),
         "core.Pulse": _wrap(library.Pulse),
@@ -1231,7 +1288,7 @@ _fcn_map = MappingProxyType(
         # combined motor-inverter model that was ported as IntegratedMotor
         # (T-135) — same contract: trq_req_norm causal input, pos/neg pins,
         # shaft flange, optional heat port.
-        "acausal.electrical.BLDC": _wrap(electrical.IntegratedMotor),
+        "acausal.electrical.BLDC": _load_only(_wrap(electrical.IntegratedMotor)),
         "acausal.electrical.Battery": _wrap(electrical.Battery),
         "acausal.electrical.Capacitor": _wrap(electrical.Capacitor),
         "acausal.electrical.CurrentSensor": _wrap(electrical.CurrentSensor),
@@ -1296,3 +1353,66 @@ _fcn_map = MappingProxyType(
 
 def get_block_fcn(node_type: str):
     return _fcn_map[node_type]
+
+
+def _build_kind_map() -> MappingProxyType:
+    kinds: dict[type, str] = {}
+    for kind, fcn in _fcn_map.items():
+        for cls in getattr(fcn, "block_classes", ()):
+            if not isinstance(cls, type):
+                continue  # optional dependency missing: library stub, not a class
+            if cls in kinds:
+                raise RuntimeError(
+                    f"{cls.__name__} is registered under two kinds: "
+                    f"{kinds[cls]} and {kind}"
+                )
+            kinds[cls] = kind
+    return MappingProxyType(kinds)
+
+
+# class -> kind, derived from _fcn_map; the exporter's only source of kinds.
+_kind_map = _build_kind_map()
+
+
+def kind_for_class(block_cls: type) -> str | None:
+    """The JSON kind a block class exports as, or None if it has no entry.
+
+    Matches the exact class: a subclass of a registered block is not that
+    block (its constructor and parameters may differ), so the exporter falls
+    back to core.CustomLeafSystem for it.
+    """
+    return _kind_map.get(block_cls)
+
+
+def registered_kinds() -> list[str]:
+    return list(_fcn_map)
+
+
+# Kinds the strict loader (from_model_json.load_model_strict) accepts: blocks
+# that compute from their numeric parameters alone. Every other registered
+# kind is listed in STRICT_EXCLUDED with the reason; a kind added to _fcn_map
+# must be classified in one of the two (test_strict_loader checks that).
+STRICT_EXCLUDED = MappingProxyType(
+    {
+        "core.CustomLeafSystem": "imports or execs user code named by the document",
+        "core.PythonScript": "runs the document's Python source",
+        "core.StateMachine": "guards and actions are Python source the loader evals",
+        "core.DataSource": "reads a file named by the document",
+        "core.ModelicaFMU": "loads a native FMU binary named by the document",
+        "core.MuJoCo": "reads a model file named by the document; port scripts are Python source",
+        "core.ONNX": "loads a model file named by the document",
+        "core.PyTorch": "unpickles a model file named by the document",
+        "core.TensorFlow": "loads a SavedModel directory named by the document",
+        "core.PyTwin": "loads a .twin file named by the document",
+        "core.VideoSink": "writes a file named by the document",
+        "core.VideoSource": "reads a file named by the document",
+        "core.Ros2Publisher": "imports a module named by the document and talks to ROS 2",
+        "core.Ros2Subscriber": "imports a module named by the document and talks to ROS 2",
+        "core.SINDy": "reads a data file or a pretrained model named by the document",
+        "core.ExtendedKalmanFilter": "needs a registered reference submodel",
+        "core.UnscentedKalmanFilter": "needs a registered reference submodel",
+        "quanser.QuanserHAL": "hardware I/O",
+    }
+)
+
+STRICT_KINDS = frozenset(k for k in _fcn_map if k not in STRICT_EXCLUDED)

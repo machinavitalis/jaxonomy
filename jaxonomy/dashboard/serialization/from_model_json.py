@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import math
@@ -87,6 +88,14 @@ class AcausalNetwork:
     causal_outlinks: dict[str, model_json.Link]
 
 
+class StrictLoadError(JaxonomyError):
+    """A document was refused by :func:`load_model_strict`.
+
+    The message names the offending node (by name path) or field, so a service
+    can relay it to the author of the document.
+    """
+
+
 def loads_model(
     model_json_str: str,
     namespace: dict[str, Any] = None,
@@ -96,6 +105,7 @@ def loads_model(
     """Load a model from a JSON string.
 
     Reference submodels must be registered before calling this function.
+    Runs code from the document: see :func:`load_model`.
     """
     model_dict = json.loads(model_json_str)
     return load_model(
@@ -115,7 +125,68 @@ def load_model(
     """Load a model from a parsed JSON object.
 
     Reference submodels must be registered before calling this function.
+
+    This loader runs code from the document and is only for documents you
+    trust (your own files, a local tool): parameter values are Python
+    expressions passed to ``eval``, an init script named in the configuration
+    is read and ``exec``'d, ``core.PythonScript`` and ``core.StateMachine``
+    nodes carry Python source, and ``core.CustomLeafSystem`` imports a module
+    or execs a class body named by the document. For a document from an
+    untrusted source use :func:`load_model_strict`.
     """
+    return _load_model(
+        model_json_obj,
+        namespace=namespace,
+        block_overrides=block_overrides,
+        model_parameter_overrides=model_parameter_overrides,
+        strict=False,
+    )
+
+
+def loads_model_strict(model_json_str: str) -> SimulationContext:
+    """Load a model from a JSON string without running any of its code.
+
+    See :func:`load_model_strict`.
+    """
+    return load_model_strict(json.loads(model_json_str))
+
+
+def load_model_strict(model_json_obj: dict) -> SimulationContext:
+    """Load a model from a parsed JSON object without running any of its code.
+
+    For documents from an untrusted source. Compared with :func:`load_model`:
+
+    - a parameter value must be a literal: a number, a boolean, a string, a
+      list or nested list of those, or the typed spellings the exporter
+      writes (``np.array([...], dtype=np.float32)``, ``np.float64(2.0)``). A
+      name, an operator, a call or a subscript is refused; nothing is passed
+      to ``eval``.
+    - an init script named in the configuration is refused, not run.
+    - a block kind resolves through ``block_interface.STRICT_KINDS`` only.
+      Kinds that run code or open files named by the document
+      (``core.CustomLeafSystem``, ``core.PythonScript``,
+      ``core.StateMachine``, file-backed blocks, ROS 2) are refused with the
+      reason from ``block_interface.STRICT_EXCLUDED``; so is a
+      ``core.ReferenceSubmodel`` node, since registered submodels come from
+      the permissive path.
+    - a node carrying a ``file_path``, ``class_name``, ``source_code``,
+      ``init_script``, ``user_statements`` or ``finalize_script`` field is
+      refused whatever its kind.
+    - there is no ``namespace`` or override argument: nothing from the
+      process is visible to the document.
+
+    Raises :class:`StrictLoadError` naming the offending node or field.
+    """
+    return _load_model(model_json_obj, strict=True)
+
+
+def _load_model(
+    model_json_obj: dict,
+    namespace: dict[str, Any] = None,
+    block_overrides: dict[str, SystemBase] = None,
+    model_parameter_overrides: dict[str, model_json.Parameter] = None,
+    strict: bool = False,
+) -> SimulationContext:
     if namespace is None:
         namespace = {}
 
@@ -163,6 +234,13 @@ def load_model(
 
     model = model_json.Model.from_dict(model_json_obj)
 
+    backend_name = model.configuration.numerical_backend
+    if strict and backend_name not in ("auto", "numpy", "jax"):
+        raise StrictLoadError(
+            f"configuration.numerical_backend is {backend_name!r}; "
+            f"expected 'auto', 'numpy' or 'jax'"
+        )
+
     # MUST be set before diagram creation and param eval
     if model.configuration.numerical_backend == "auto":
         model.configuration.numerical_backend = npa.active_backend
@@ -173,7 +251,8 @@ def load_model(
         model_parameters_json.update(model_parameter_overrides)
 
     # evaluate model params
-    model_parameters_py = eval_parameters(
+    model_parameters_py = _evaluate_parameters(
+        strict,
         default_parameters=model.parameter_definitions,
         instance_parameters=model_parameters_json,
         name_path=[],
@@ -189,6 +268,13 @@ def load_model(
         # Not ideal, but works: detect the init-script ref via the workspace dict.
         if model.configuration.workspace.init_scripts:
             init_script = model.configuration.workspace.init_scripts[0].file_name
+            if strict:
+                raise StrictLoadError(
+                    f"configuration.workspace names an init script "
+                    f"({init_script!r}); load_model_strict does not run "
+                    f"scripts. Remove it, or load a trusted document with "
+                    f"load_model."
+                )
             init_script_namespace = eval_init_script(
                 init_script,
                 model_parameters_py,
@@ -268,6 +354,7 @@ def load_model(
         recorded_signals=recorded_signals,
         start_time=float(model.configuration.start_time),
         model_parameters=model_parameters,
+        strict=strict,
     )
 
     results_options = None
@@ -326,6 +413,10 @@ def eval_parameter(value: str, _globals: dict, _locals: dict):
         return p
 
     p = eval(value, _globals, _locals)
+    return _coerce_parameter_value(p)
+
+
+def _coerce_parameter_value(p):
     # NOTE: Implicit casting is not generalizable to some blocks, e.g. Sindy
     # poly_order param expects an integer, but this will convert it to a float.
     # Rules for user-input parameters:
@@ -341,6 +432,219 @@ def eval_parameter(value: str, _globals: dict, _locals: dict):
         if issubclass(p.dtype.type, np.integer):
             p = p.astype(float)
     return p
+
+
+# --- literal parameters (the strict loader's replacement for eval) ----------
+
+_LITERAL_NAMES = {
+    "True": True,
+    "False": False,
+    "None": None,
+    "true": True,
+    "false": False,
+    "null": None,
+    "inf": math.inf,
+    "nan": math.nan,
+}
+
+_LITERAL_DTYPES = frozenset(
+    {
+        "bool",
+        "bool_",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "float16",
+        "float32",
+        "float64",
+        "complex64",
+        "complex128",
+    }
+)
+
+_ARRAY_CALLS = frozenset({"np.array", "jnp.array", "numpy.array"})
+
+_FORBIDDEN_FIELDS = (
+    "file_path",
+    "class_name",
+    "source_code",
+    "init_script",
+    "user_statements",
+    "finalize_script",
+)
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        return None if base is None else f"{base}.{node.attr}"
+    return None
+
+
+def _literal_dtype(node: ast.AST, text: str) -> np.dtype:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        name = node.value
+    else:
+        name = _dotted_name(node) or ""
+        name = name.split(".")[-1]
+    if name not in _LITERAL_DTYPES:
+        raise ValueError(f"not a literal: {text!r} (dtype {name!r} is not allowed)")
+    return np.dtype(name)
+
+
+def _literal(node: ast.AST, text: str):
+    if isinstance(node, ast.Constant):
+        if node.value is None or isinstance(
+            node.value, (bool, int, float, complex, str)
+        ):
+            return node.value
+    elif isinstance(node, ast.Name) and node.id in _LITERAL_NAMES:
+        return _LITERAL_NAMES[node.id]
+    elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        operand = _literal(node.operand, text)
+        if isinstance(operand, bool) or not isinstance(operand, (int, float, complex)):
+            raise ValueError(f"not a literal: {text!r} (sign on a non-number)")
+        return -operand if isinstance(node.op, ast.USub) else operand
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        items = [_literal(item, text) for item in node.elts]
+        return items if isinstance(node, ast.List) else tuple(items)
+    elif isinstance(node, ast.Call):
+        name = _dotted_name(node.func)
+        if name in _ARRAY_CALLS and len(node.args) == 1:
+            dtype = None
+            for keyword in node.keywords:
+                if keyword.arg != "dtype":
+                    raise ValueError(
+                        f"not a literal: {text!r} (keyword {keyword.arg!r})"
+                    )
+                dtype = _literal_dtype(keyword.value, text)
+            return np.array(_literal(node.args[0], text), dtype=dtype)
+        if (
+            name is not None
+            and name.startswith(("np.", "numpy."))
+            and name.split(".", 1)[1] in _LITERAL_DTYPES
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            scalar = _literal(node.args[0], text)
+            if not isinstance(scalar, (bool, int, float, complex)):
+                raise ValueError(f"not a literal: {text!r} (typed non-number)")
+            return np.dtype(name.split(".", 1)[1]).type(scalar)
+    raise ValueError(f"not a literal: {text!r}")
+
+
+def parse_literal(text: str):
+    """The value of a parameter string made of literals only; never evaluated.
+
+    Accepts what the exporter writes for a literal parameter: numbers,
+    booleans, ``None``, quoted strings, lists and tuples of those (nested),
+    ``np.array(<list>[, dtype=np.<dtype>])`` and ``np.<dtype>(<number>)``.
+    Anything else (a name, an operator, a call, a subscript) raises
+    ``ValueError``.
+    """
+    try:
+        tree = ast.parse(text.strip(), mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"not a literal: {text!r}") from exc
+    return _literal(tree.body, text)
+
+
+def _json_literal(value, text):
+    """A parameter given as a JSON number, boolean or (nested) list of those."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, list):
+        return [_json_literal(item, text) for item in value]
+    raise ValueError(f"not a literal: {text!r}")
+
+
+def parse_literal_parameters(
+    default_parameters: list[model_json.ParameterDefinition] = None,
+    instance_parameters: dict[str, model_json.Parameter] = None,
+    name_path: list[str] = None,
+    ui_id_path: list[str] = None,
+) -> dict[str, Any]:
+    """:func:`eval_parameters` for the strict loader: literals only, no names."""
+
+    def _parse(param_name, value):
+        try:
+            if isinstance(value, str):
+                # Block parameters can be left empty, but JSON may contain
+                # null or "None"
+                if not value or value == "None":
+                    return None
+                parsed = parse_literal(value)
+            else:
+                parsed = _json_literal(value, value)
+            return _coerce_parameter_value(parsed)
+        except (ValueError, TypeError) as exc:
+            where = (
+                f"block {'.'.join(name_path)!r}" if name_path else "the model"
+            )
+            raise StrictLoadError(
+                f"parameter {param_name!r} of {where} is not a literal "
+                f"({value!r}): load_model_strict accepts numbers, booleans, "
+                f"strings, lists of those and np.array(...) only",
+                name_path=name_path,
+                ui_id_path=ui_id_path,
+                parameter_name=param_name,
+            ) from exc
+
+    values = {}
+    for p in default_parameters or []:
+        values[p.name] = _parse(p.name, p.default_value) if p.default_value != "" else None
+    for name, p in (instance_parameters or {}).items():
+        values[name] = str(p.value) if p.is_string else _parse(name, p.value)
+    return values
+
+
+def _evaluate_parameters(strict: bool, **kwargs):
+    if strict:
+        kwargs.pop("call_site_namespace", None)
+        return parse_literal_parameters(**kwargs)
+    return eval_parameters(**kwargs)
+
+
+def _resolve_block_fcn(
+    block_spec: model_json.Node,
+    strict: bool,
+    name_path: list[str],
+    ui_id_path: list[str],
+):
+    kind = block_spec.type
+    if strict:
+        path = ".".join(name_path)
+        if kind not in block_interface.STRICT_KINDS:
+            reason = block_interface.STRICT_EXCLUDED.get(kind, "unknown block kind")
+            raise StrictLoadError(
+                f"block {path!r} has kind {kind!r}, which load_model_strict "
+                f"refuses: {reason}",
+                name_path=name_path,
+                ui_id_path=ui_id_path,
+            )
+        _check_strict_fields(block_spec, name_path, ui_id_path)
+    return block_interface.get_block_fcn(kind)
+
+
+def _check_strict_fields(
+    block_spec: model_json.Node, name_path: list[str], ui_id_path: list[str]
+):
+    forbidden = [f for f in _FORBIDDEN_FIELDS if f in (block_spec.parameters or {})]
+    if forbidden:
+        raise StrictLoadError(
+            f"block {'.'.join(name_path)!r} carries {forbidden}; "
+            f"load_model_strict refuses fields that name code or a file",
+            name_path=name_path,
+            ui_id_path=ui_id_path,
+            parameter_name=forbidden[0],
+        )
 
 
 def eval_parameters(
@@ -499,6 +803,7 @@ def GroupBlock(
     block_overrides=None,
     recorded_signals=None,
     start_time: float = 0.0,
+    strict: bool = False,
 ) -> Diagram:
     return make_subdiagram(
         block_spec.name,
@@ -515,6 +820,7 @@ def GroupBlock(
         record_mode=record_mode,
         recorded_signals=recorded_signals,
         start_time=start_time,
+        strict=strict,
     )
 
 
@@ -607,6 +913,7 @@ def make_subdiagram(
     global_discrete_interval: float = 0.1,
     start_time: float = 0.0,
     model_parameters: dict[str, Parameter] = None,
+    strict: bool = False,
 ) -> Diagram:
     if namespace_params is None:
         namespace_params = {}
@@ -663,6 +970,7 @@ def make_subdiagram(
             name="_".join(["root"] + parent_path + ["acausal_system"]),
             parent_path=parent_path,
             parent_ui_id_path=parent_ui_id_path,
+            strict=strict,
         )
         blocks[acausal_system.name] = acausal_system
         builder.add(acausal_system)
@@ -686,6 +994,9 @@ def make_subdiagram(
         # these are used for rich errors before the block is created
         block_name_path = parent_path + [block_name]
         block_ui_id_path = parent_ui_id_path + [block_ui_id]
+
+        if strict:
+            _check_strict_fields(block_spec, block_name_path, block_ui_id_path)
 
         if block_spec.type == "core.Inport":
             exported_inputs.append(block_name)
@@ -712,6 +1023,14 @@ def make_subdiagram(
 
             # branches for recursing into subdiagrams
             elif block_spec.type == "core.ReferenceSubmodel":
+                if strict:
+                    raise StrictLoadError(
+                        f"block {'.'.join(block_name_path)!r} is a "
+                        f"core.ReferenceSubmodel; load_model_strict does not "
+                        f"use registered submodels. Inline it as a core.Group.",
+                        name_path=block_name_path,
+                        ui_id_path=block_ui_id_path,
+                    )
                 logger.debug(
                     "Creating reference submodel %s (ref id: %s) "
                     "with instance_parameters: %s, call_site_namespace: %s",
@@ -755,6 +1074,7 @@ def make_subdiagram(
                     record_mode=record_mode,
                     recorded_signals=recorded_signals,
                     start_time=start_time,
+                    strict=strict,
                 )
             # branch for normal 'blocks'. not subdiagrams.
             else:
@@ -770,15 +1090,30 @@ def make_subdiagram(
                         f"currently implemented and will be ignored.",
                         UserWarning,
                     )
-                parameters = eval_parameters(
+                if block_spec.type.startswith("acausal."):
+                    # NOTE: the above condition is terrible
+                    # NOTE: acausal blocks were already isolated and processed, nothing to do here.
+                    # NOTE: we need to flag that the 'block' being processed is not a 'LeafSystem'
+                    # to avoid further processing (only applicable to LeafSystems) being applied to it.
+                    is_phealf_block = True
+                else:
+                    # resolved before the parameters so that a refused kind is
+                    # reported as such, not as its first non-literal parameter
+                    block_fcn = _resolve_block_fcn(
+                        block_spec, strict, block_name_path, block_ui_id_path
+                    )
+                parameters = _evaluate_parameters(
+                    strict,
                     instance_parameters=block_spec.parameters,
                     call_site_namespace=namespace_params,
                     name_path=block_name_path,
                     ui_id_path=block_ui_id_path,
                 )
                 # branches for 'special' blocks
-                if block_spec.type == "core.StateMachine":
-                    block = block_interface.get_block_fcn(block_spec.type)(
+                if is_phealf_block:
+                    pass
+                elif block_spec.type == "core.StateMachine":
+                    block = block_fcn(
                         block_spec=block_spec,
                         discrete_interval=global_discrete_interval,
                         state_machine_diagram=state_machines[
@@ -788,21 +1123,15 @@ def make_subdiagram(
                         **parameters,
                     )
                 elif block_spec.type == "core.ModelicaFMU":
-                    block = block_interface.get_block_fcn(block_spec.type)(
+                    block = block_fcn(
                         block_spec=block_spec,
                         discrete_interval=global_discrete_interval,
                         start_time=start_time,
                         **common_kwargs,
                         **parameters,
                     )
-                elif block_spec.type.startswith("acausal."):
-                    # NOTE: the above condition is terrible
-                    # NOTE: acausal blocks were already isolated and processed, nothing to do here.
-                    # NOTE: we need to flag that the 'block' being processed is not a 'LeafSystem'
-                    # to avoid further processing (only applicable to LeafSystems) being applied to it.
-                    is_phealf_block = True
                 else:
-                    block = block_interface.get_block_fcn(block_spec.type)(
+                    block = block_fcn(
                         block_spec=block_spec,
                         discrete_interval=global_discrete_interval,
                         **common_kwargs,
@@ -869,7 +1198,7 @@ def make_subdiagram(
                 builder.add(block)
                 blocks[block_name] = block
 
-        except (StaticError, BlockInitializationError) as exc:
+        except (StaticError, BlockInitializationError, StrictLoadError) as exc:
             raise exc
         except Exception as exc:
             traceback.print_exc()
@@ -1196,6 +1525,7 @@ def build_acausal_system(
     name: str,
     parent_path: list[str],
     parent_ui_id_path: list[str],
+    strict: bool = False,
 ) -> LeafSystem:
     """
     this builds an AcausalDiagram object using the data for blocks and links that was collected
@@ -1214,13 +1544,16 @@ def build_acausal_system(
         block_name_path = parent_path + [block_spec.name]
         block_ui_id_path = parent_ui_id_path + [block_spec.uuid]
         common_kwargs = {"name": block_spec.name}
-        parameters = eval_parameters(
+        parameters = _evaluate_parameters(
+            strict,
             instance_parameters=block_spec.parameters,
             call_site_namespace=namespace_params,
             name_path=block_name_path,
             ui_id_path=block_ui_id_path,
         )
-        comp = block_interface.get_block_fcn(block_spec.type)(
+        comp = _resolve_block_fcn(
+            block_spec, strict, block_name_path, block_ui_id_path
+        )(
             ev,
             block_spec=block_spec,
             **common_kwargs,

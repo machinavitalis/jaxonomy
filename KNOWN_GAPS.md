@@ -242,6 +242,43 @@ Each entry has the same shape:
   semantics (DEC-026); guards, resets, transitions
 - **What doesn't**: hierarchical state machines
 
+### JSON model documents — what does not round-trip or load strictly
+
+- **Area**: `jaxonomy.dashboard.serialization` (`to_model_json.convert`,
+  `from_model_json.load_model`, `from_model_json.load_model_strict`)
+- **Status**: partial
+- **What works**: the exporter and the loader share one block-kind
+  registry, and 78 of the 143 registered kinds round-trip through export
+  and load with their class and parameter values
+  (`test/serialization/test_registry_conformance.py` lists the rest with
+  a reason each); exporting is deterministic; the strict loader accepts
+  125 kinds and refuses the 18 that run code or open files named by the
+  document (`block_interface.STRICT_EXCLUDED`)
+- **What doesn't**:
+  - `StateMachine` blocks export as `core.StateMachine` nodes without
+    their state-machine diagram (`state_machines` is always empty), so
+    an exported state machine does not load back
+  - an acausal network exports as its one compiled `AcausalSystem` leaf
+    (a `core.CustomLeafSystem` node); the component graph the loader
+    accepts (`acausal.*` kinds) is not re-emitted
+  - `Mux` and `Demux` (the stack-semantics blocks) have no JSON kind;
+    `core.Mux` and `core.Demux` are `Multiplexer` and `Demultiplexer`.
+    They export as `core.CustomLeafSystem`, which only the permissive
+    loader accepts
+  - ROS 2 blocks export under their kinds but with `msg_type` as a
+    Python class rather than the `pkg/msg/Type` string the loader
+    expects, so they do not load back
+  - `load_model_strict` refuses `core.ReferenceSubmodel` nodes (registered
+    submodels come from the permissive path), init scripts, and any
+    parameter that is not a literal, so a document whose block
+    parameters refer to model parameters by name does not load strictly
+  - the original parameter text is not kept on a loaded block: neither
+    `SystemBase` nor `Parameter` has a display-only field for it
+- **Workaround**: build state machines and acausal networks in Python
+  and keep the document for the causal part; inline reference submodels
+  as groups and write literal values before sending a document to the
+  strict loader
+
 ### Backends
 
 - **Area**: `MathDispatcher` backend coverage (DEC-030)

@@ -253,6 +253,8 @@ def _list_to_str(lst: list):
     for val in lst:
         if isinstance(val, list):
             str_repr.append(_list_to_str(val))
+        elif isinstance(val, str):
+            str_repr.append(_str_to_expression(val))
         else:
             str_repr.append(str(val))
     return f"[{', '.join(str_repr)}]"
@@ -263,6 +265,8 @@ def _tuple_to_str(tpl):
     for val in tpl:
         if isinstance(val, tuple):
             str_repr.append(_tuple_to_str(val))
+        elif isinstance(val, str):
+            str_repr.append(_str_to_expression(val))
         else:
             str_repr.append(str(val))
     if len(str_repr) == 1:
