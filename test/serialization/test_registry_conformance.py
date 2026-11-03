@@ -11,28 +11,40 @@ first export can spell ``2`` where the re-export spells ``2.0``; byte equality
 of a fresh export against its re-export is covered in
 ``test_deterministic_export``.) Kinds that cannot round-trip are listed in
 ``CANNOT_ROUND_TRIP`` with the reason, and the last test prints the share.
+
+An acausal component exists only inside a compiled network, so an
+``acausal.*`` kind is checked on a network that holds it (a document from
+``test/app/Acausal`` or one built here): the exporter writes the components
+back as nodes, and the network compiled from the reloaded document must have
+the original's class and parameter values.
 """
 
 from __future__ import annotations
 
+import functools
 import json
+import os
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jaxonomy import DiagramBuilder, Parameter, library
+from jaxonomy import DiagramBuilder, Parameter, StateMachineBuilder, library
+from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
+from jaxonomy.acausal.acausal_compiler import AcausalSystem
+from jaxonomy.acausal.component_library import (
+    electrical as elec,
+    hydraulic as hd,
+    rotational as rot,
+    thermal as ht,
+    translational as trans,
+)
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.dashboard.serialization.from_model_json import load_model
 from jaxonomy.dashboard.serialization.to_model_json import convert
 
 pytestmark = pytest.mark.minimal
 
-
-_ACAUSAL_REASON = (
-    "acausal components compile into one AcausalSystem before export; "
-    "exporting the component graph is open (KNOWN_GAPS)"
-)
 
 CANNOT_ROUND_TRIP: dict[str, str] = {
     "core.CustomLeafSystem": (
@@ -43,9 +55,9 @@ CANNOT_ROUND_TRIP: dict[str, str] = {
         "load-only alias: loads as a phase-shifted Sine, which exports as "
         "core.SineWave"
     ),
-    "core.StateMachine": (
-        "the exporter does not emit the state-machine diagram "
-        "(`state_machines` is always empty)"
+    "acausal.electrical.BLDC": (
+        "load-only alias: loads as an IntegratedMotor, which exports as "
+        "acausal.electrical.IntegratedMotor"
     ),
     "core.ExtendedKalmanFilter": (
         "built from Python callables (forward/observation); the JSON form "
@@ -66,9 +78,6 @@ CANNOT_ROUND_TRIP: dict[str, str] = {
     "core.SINDy": "needs a training data file or a pretrained model",
     "quanser.QuanserHAL": "hardware I/O (Quanser QLabs or a physical Qube)",
 }
-CANNOT_ROUND_TRIP.update(
-    {k: _ACAUSAL_REASON for k in block_interface._fcn_map if k.startswith("acausal.")}
-)
 
 
 # ---------------------------------------------------------------------------
@@ -180,6 +189,318 @@ def _python_script(tmp_path):
         name="script",
     )
     return _wire(blk, "core.PythonScript")
+
+
+def _state_machine():
+    smb = StateMachineBuilder()
+    a = smb.add_state("a")
+    b = smb.add_state("b")
+    smb.set_initial_state(a)
+    smb.add_transition(a, b, guard="x > 0.5", actions=["y = 1.0"])
+    smb.add_transition(b, a, guard="x < -0.5", actions=["y = 0.0"])
+    return smb.build(name="blk")
+
+
+# --- acausal networks -------------------------------------------------------
+
+_NETWORK = "<acausal network>"
+_APP_DIR = os.path.join(os.path.dirname(__file__), "..", "app", "Acausal")
+
+
+def _acausal_system(diagram) -> AcausalSystem:
+    systems = [n for n in diagram.nodes if isinstance(n, AcausalSystem)]
+    assert len(systems) == 1, [n.name for n in diagram.nodes]
+    return systems[0]
+
+
+def _component_kinds(diagram) -> dict[str, str]:
+    """name -> kind of every component the network was compiled from."""
+    system = _acausal_system(diagram)
+    return {
+        c.name: block_interface.kind_for_class(type(c)) for c in system.dp.diagram.comps
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def _fixture_diagram(file_name):
+    with open(os.path.join(_APP_DIR, file_name)) as f:
+        return load_model(json.load(f)).diagram
+
+
+def _fixture(file_name):
+    """A network loaded from a document under test/app/Acausal."""
+    return lambda tmp_path: (
+        _fixture_diagram(file_name),
+        _component_kinds(_fixture_diagram(file_name)),
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _compiled_diagram(build):
+    """``build(ev)`` returns an AcausalDiagram; a Constant drives every causal
+    input of the compiled system."""
+    ev = EqnEnv()
+    system = AcausalCompiler(ev, build(ev))(name="net")
+    b = DiagramBuilder()
+    b.add(system)
+    for i, port in enumerate(system.input_ports):
+        src = b.add(library.Constant(value=jnp.array(1.0), name=f"src_{i}"))
+        b.connect(src.output_ports[0], port)
+    return b.build(name="d")
+
+
+def _network(build):
+    return lambda tmp_path: (
+        _compiled_diagram(build),
+        _component_kinds(_compiled_diagram(build)),
+    )
+
+
+def _elec_current_source(ev):
+    cs = elec.CurrentSource(ev, name="cs", i=1.0)
+    r1 = elec.Resistor(ev, name="r1", R=3.0)
+    c1 = elec.Capacitor(ev, name="c1", C=1.0, initial_voltage=0.0, initial_voltage_fixed=True)
+    gnd = elec.Ground(ev, name="gnd")
+    ad = AcausalDiagram()
+    ad.connect(cs, "p", r1, "p")
+    ad.connect(r1, "p", c1, "p")
+    ad.connect(cs, "n", gnd, "p")
+    ad.connect(r1, "n", gnd, "p")
+    ad.connect(c1, "n", gnd, "p")
+    return ad
+
+
+def _elec_diode(ev):
+    v1 = elec.VoltageSource(ev, name="v1", enable_voltage_port=True)
+    d1 = elec.IdealDiode(ev, name="d1")
+    r1 = elec.Resistor(ev, name="r1", R=1.0)
+    c1 = elec.Capacitor(ev, name="c1", initial_voltage=0.0, initial_voltage_fixed=True)
+    ref = elec.Ground(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(v1, "p", d1, "p")
+    ad.connect(d1, "n", r1, "p")
+    ad.connect(r1, "n", c1, "p")
+    ad.connect(c1, "n", v1, "n")
+    ad.connect(v1, "n", ref, "p")
+    return ad
+
+
+def _rot_engine(ev):
+    ice = rot.Engine(ev, name="ice")
+    jj = rot.Inertia(
+        ev, name="jj", I=0.1, initial_angle=0.0, initial_angle_fixed=True,
+        initial_velocity=200.0, initial_velocity_fixed=True,
+    )
+    d1 = rot.Damper(ev, name="d1", D=0.05)
+    ref = rot.FixedAngle(ev, name="ref")
+    sens = rot.TorqueSensor(ev, name="sens")
+    ad = AcausalDiagram()
+    ad.connect(ice, "flange", sens, "flange_a")
+    ad.connect(sens, "flange_b", jj, "flange")
+    ad.connect(jj, "flange", d1, "flange_a")
+    ad.connect(d1, "flange_b", ref, "flange")
+    return ad
+
+
+def _rot_gear(ev):
+    trq = rot.TorqueSource(ev, name="trq", tau=1.0, enable_flange_b=False)
+    j1 = rot.Inertia(
+        ev, name="j1", initial_angle=0.0, initial_angle_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    gear = rot.Gear(ev, name="gear", r=2.0)
+    j2 = rot.Inertia(ev, name="j2", initial_angle=0.0, initial_angle_fixed=True)
+    ad = AcausalDiagram()
+    ad.connect(trq, "flange_a", j1, "flange")
+    ad.connect(j1, "flange", gear, "flange_a")
+    ad.connect(gear, "flange_b", j2, "flange")
+    return ad
+
+
+def _rot_planetary(ev):
+    trq = rot.TorqueSource(ev, name="trq", tau=1.0, enable_flange_b=False)
+    j1 = rot.Inertia(
+        ev, name="j1", initial_angle=0.0, initial_angle_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    pl = rot.IdealPlanetary(ev, name="pl", r=2.0)
+    j2 = rot.Inertia(ev, name="j2", initial_angle=0.0, initial_angle_fixed=True)
+    j3 = rot.Inertia(ev, name="j3", initial_angle=0.0, initial_angle_fixed=True)
+    ad = AcausalDiagram()
+    ad.connect(trq, "flange_a", j1, "flange")
+    ad.connect(j1, "flange", pl, "carrier")
+    ad.connect(pl, "sun", j2, "flange")
+    ad.connect(pl, "ring", j3, "flange")
+    return ad
+
+
+def _rot_wheel(ev):
+    trq = rot.TorqueSource(ev, name="trq", tau=1.0, enable_flange_b=False)
+    j1 = rot.Inertia(ev, name="j1", initial_angle=0.0, initial_angle_fixed=True)
+    whl = rot.IdealWheel(ev, name="whl", r=0.1)
+    mass = trans.Mass(
+        ev, name="mass", initial_position=0.0, initial_position_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    td = trans.Damper(ev, name="td")
+    ref = trans.FixedPosition(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(trq, "flange_a", j1, "flange")
+    ad.connect(trq, "flange_a", whl, "shaft")
+    ad.connect(whl, "flange", mass, "flange")
+    ad.connect(mass, "flange", td, "flange_a")
+    ad.connect(td, "flange_b", ref, "flange")
+    return ad
+
+
+def _rot_speed(ev):
+    # a relative speed source between a reference and an inertia (an absolute
+    # one, enable_flange_b=False, does not compile today)
+    src = rot.SpeedSource(ev, name="src", w_ref=1.0, enable_flange_b=True)
+    j1 = rot.Inertia(ev, name="j1", initial_angle=0.0, initial_angle_fixed=True)
+    ref = rot.FixedAngle(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(ref, "flange", src, "flange_a")
+    ad.connect(src, "flange_b", j1, "flange")
+    return ad
+
+
+def _thermal(ev):
+    t1 = ht.TemperatureSource(ev, name="t1", temperature=300.0)
+    r1 = ht.Insulator(ev, name="r1", R=1.0)
+    q1 = ht.HeatflowSensor(ev, name="q1")
+    c1 = ht.HeatCapacitor(
+        ev, name="c1", C=1.0, initial_temperature=250.0, initial_temperature_fixed=True
+    )
+    hf = ht.HeatflowSource(ev, name="hf", Q_flow=-10.0, enable_port_b=False)
+    gr = ht.Radiation(ev, name="gr", Gr=1e-3)
+    t2 = ht.TemperatureSource(ev, name="t2", temperature=250.0)
+    ad = AcausalDiagram()
+    ad.connect(t1, "port", r1, "port_a")
+    ad.connect(r1, "port_b", q1, "port_a")
+    ad.connect(q1, "port_b", c1, "port")
+    ad.connect(hf, "port_a", c1, "port")
+    ad.connect(gr, "port_a", c1, "port")
+    ad.connect(gr, "port_b", t2, "port")
+    return ad
+
+
+def _trans_force_sensor(ev):
+    f = trans.ForceSource(ev, name="f", f=1.0, enable_flange_b=False)
+    m1 = trans.Mass(
+        ev, name="m1", initial_position=0.0, initial_position_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    fs = trans.ForceSensor(ev, name="fs")
+    sp = trans.Spring(ev, name="sp", K=2.0)
+    ref = trans.FixedPosition(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(f, "flange_a", m1, "flange")
+    ad.connect(m1, "flange", fs, "flange_a")
+    ad.connect(fs, "flange_b", sp, "flange_a")
+    ad.connect(sp, "flange_b", ref, "flange")
+    return ad
+
+
+def _trans_speed(ev):
+    # see _rot_speed
+    src = trans.SpeedSource(ev, name="src", v_ref=1.0, enable_flange_b=True)
+    m1 = trans.Mass(ev, name="m1", initial_position=0.0, initial_position_fixed=True)
+    ref = trans.FixedPosition(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(ref, "flange", src, "flange_a")
+    ad.connect(src, "flange_b", m1, "flange")
+    return ad
+
+
+def _hyd_pump(ev):
+    fp = hd.HydraulicProperties(ev, name="fp", fluid_name="HydraulicFluid")
+    ps1 = hd.PressureSource(ev, name="ps1", pressure=0.01)
+    pmp = hd.Pump(ev, name="pmp")
+    mf = hd.MassflowSensor(ev, name="mf")
+    acc = hd.Accumulator(ev, name="acc", initial_pressure_fixed=True)
+    ad = AcausalDiagram()
+    ad.connect(ps1, "port", pmp, "port_a")
+    ad.connect(pmp, "port_b", mf, "port_a")
+    ad.connect(mf, "port_b", acc, "port")
+    ad.connect(fp, "prop", acc, "port")
+    return ad
+
+
+def _hyd_actuator(ev):
+    fp = hd.HydraulicProperties(ev, name="fp", fluid_name="HydraulicFluid")
+    ps1 = hd.PressureSource(ev, name="ps1", pressure=1.0)
+    ps2 = hd.PressureSource(ev, name="ps2", pressure=0.1)
+    act = hd.HydraulicActuatorLinear(ev, name="act")
+    ref1 = trans.FixedPosition(ev, name="ref1")
+    mass = trans.Mass(
+        ev, name="mass", initial_position=0.0, initial_position_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    sprg = trans.Spring(ev, name="sprg")
+    ref2 = trans.FixedPosition(ev, name="ref2")
+    ad = AcausalDiagram()
+    ad.connect(ps1, "port", fp, "prop")
+    ad.connect(ps1, "port", act, "port_a")
+    ad.connect(ps2, "port", act, "port_b")
+    ad.connect(act, "flange_a", ref1, "flange")
+    ad.connect(act, "flange_b", sprg, "flange_a")
+    ad.connect(sprg, "flange_a", mass, "flange")
+    ad.connect(sprg, "flange_b", ref2, "flange")
+    return ad
+
+
+_ACAUSAL_FACTORIES = {
+    "acausal.electrical.Battery": _fixture("battery.json"),
+    "acausal.electrical.Capacitor": _fixture("lowpass_filter.json"),
+    "acausal.electrical.CurrentSensor": _fixture("mimo.json"),
+    "acausal.electrical.CurrentSource": _network(_elec_current_source),
+    "acausal.electrical.Ground": _fixture("lowpass_filter.json"),
+    "acausal.electrical.IdealDiode": _network(_elec_diode),
+    "acausal.electrical.IdealMotor": _fixture("ideal_motor.json"),
+    "acausal.electrical.Inductor": _fixture("battery.json"),
+    "acausal.electrical.IntegratedMotor": _fixture("bldc.json"),
+    "acausal.electrical.Resistor": _fixture("lowpass_filter.json"),
+    "acausal.electrical.VoltageSensor": _fixture("lowpass_filter.json"),
+    "acausal.electrical.VoltageSource": _fixture("lowpass_filter.json"),
+    "acausal.hydraulic.Accumulator": _fixture("hydraulic.json"),
+    "acausal.hydraulic.HydraulicActuatorLinear": _network(_hyd_actuator),
+    "acausal.hydraulic.HydraulicProperties": _fixture("hydraulic.json"),
+    "acausal.hydraulic.MassflowSensor": _network(_hyd_pump),
+    "acausal.hydraulic.Pipe": _fixture("hydraulic.json"),
+    "acausal.hydraulic.PressureSensor": _fixture("hydraulic.json"),
+    "acausal.hydraulic.PressureSource": _fixture("hydraulic.json"),
+    "acausal.hydraulic.Pump": _network(_hyd_pump),
+    "acausal.rotational.Damper": _fixture("uniport_sensors.json"),
+    "acausal.rotational.Engine": _network(_rot_engine),
+    "acausal.rotational.FixedAngle": _fixture("uniport_sensors.json"),
+    "acausal.rotational.Friction": _fixture("friction.json"),
+    "acausal.rotational.Gear": _network(_rot_gear),
+    "acausal.rotational.IdealPlanetary": _network(_rot_planetary),
+    "acausal.rotational.IdealWheel": _network(_rot_wheel),
+    "acausal.rotational.Inertia": _fixture("uniport_sensors.json"),
+    "acausal.rotational.MotionSensor": _fixture("uniport_sensors.json"),
+    "acausal.rotational.SpeedSource": _network(_rot_speed),
+    "acausal.rotational.Spring": _fixture("uniport_sensors.json"),
+    "acausal.rotational.TorqueSensor": _fixture("bldc.json"),
+    "acausal.rotational.TorqueSource": _fixture("friction.json"),
+    "acausal.thermal.HeatCapacitor": _network(_thermal),
+    "acausal.thermal.HeatflowSensor": _network(_thermal),
+    "acausal.thermal.HeatflowSource": _network(_thermal),
+    "acausal.thermal.Insulator": _network(_thermal),
+    "acausal.thermal.Radiation": _network(_thermal),
+    "acausal.thermal.TemperatureSensor": _fixture("bldc.json"),
+    "acausal.thermal.TemperatureSource": _network(_thermal),
+    "acausal.translational.Damper": _fixture("wc415_ok.json"),
+    "acausal.translational.FixedPosition": _fixture("friction.json"),
+    "acausal.translational.ForceSensor": _network(_trans_force_sensor),
+    "acausal.translational.ForceSource": _fixture("friction.json"),
+    "acausal.translational.Friction": _fixture("friction.json"),
+    "acausal.translational.Mass": _fixture("friction.json"),
+    "acausal.translational.MotionSensor": _fixture("wc415_ok.json"),
+    "acausal.translational.SpeedSource": _network(_trans_speed),
+    "acausal.translational.Spring": _fixture("wc415_ok.json"),
+}
 
 
 def _single_kinds(table):
@@ -312,6 +633,7 @@ FACTORIES = _single_kinds({
     "core.Slice": (lambda: library.Slice(slice_="[0:1]", name="blk")),
     "core.SquareRoot": (lambda: library.SquareRoot(name="blk")),
     "core.Stack": (lambda: library.Stack(2, axis=0, name="blk")),
+    "core.StateMachine": _state_machine,
     "core.StateSpace": (lambda: library.LTISystem(_A, _B, _C, _D, name="blk")),
     "core.Step": (lambda: library.Step(step_time=0.5, name="blk")),
     "core.Stop": (lambda: library.Stop(name="blk")),
@@ -338,6 +660,7 @@ FACTORIES.update({
     "core.Outport": _ioports,
     "core.PythonScript": _python_script,
 })
+FACTORIES.update(_ACAUSAL_FACTORIES)
 
 
 # ---------------------------------------------------------------------------
@@ -354,10 +677,20 @@ def _dumps(diagram) -> str:
 
 
 def _block_at(diagram, path: str):
+    if path == _NETWORK:
+        return _acausal_system(diagram)
     node = diagram
     for part in path.split("."):
         node = node[part]
     return node
+
+
+def _compared(diagram, expected: dict[str, str]) -> dict:
+    """The blocks whose class and parameter values the reload must keep: the
+    named blocks, or the one compiled system behind a set of component nodes."""
+    if all(kind.startswith("acausal.") for kind in expected.values()):
+        return {_NETWORK: _acausal_system(diagram)}
+    return {path: _block_at(diagram, path) for path in expected}
 
 
 def test_every_kind_is_classified():
@@ -395,7 +728,7 @@ def test_kind_round_trips(kind, tmp_path):
         pytest.skip(CANNOT_ROUND_TRIP[kind])
     diagram, expected = FACTORIES[kind](tmp_path)
     assert kind in expected.values()
-    originals = {path: _block_at(diagram, path) for path in expected}
+    originals = _compared(diagram, expected)
     first = _dumps(diagram)
     exported = _exported_kinds(json.loads(first))
     try:

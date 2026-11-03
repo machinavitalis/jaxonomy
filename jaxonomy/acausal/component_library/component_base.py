@@ -2,6 +2,7 @@
 
 from abc import ABCMeta
 from functools import wraps
+import inspect
 from typing import Tuple, List, Dict, Set, TYPE_CHECKING, Callable
 
 from .base import EqnEnv, Domain, SymKind, Sym, EqnKind, Eqn
@@ -221,6 +222,25 @@ class TranslationalPort(PortBase):
         self.validate()
 
 
+def _init_kwargs(init_fn, component, args, kwargs) -> Dict[str, object]:
+    """The keyword arguments that rebuild ``component``: every constructor
+    parameter after the equation environment, defaults applied and ``**kwargs``
+    flattened, ``name`` excluded. Values are kept as given (a ``Parameter``
+    stays a ``Parameter``), so recording them changes nothing downstream.
+    """
+    signature = inspect.signature(init_fn)
+    bound = signature.bind(component, *args, **kwargs)
+    bound.apply_defaults()
+    recorded = {}
+    for name in list(signature.parameters)[2:]:  # skip self and the EqnEnv
+        parameter = signature.parameters[name]
+        if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            recorded.update(bound.arguments[name])
+        elif parameter.kind is not inspect.Parameter.VAR_POSITIONAL and name != "name":
+            recorded[name] = bound.arguments[name]
+    return recorded
+
+
 class AcausalBlockMeta(ABCMeta):
     def __new__(cls, name, bases, dct):
         if "__init__" in dct:
@@ -229,6 +249,11 @@ class AcausalBlockMeta(ABCMeta):
             @wraps(orig_init)
             def new_init(self, *args, **kwargs):
                 orig_init(self, *args, **kwargs)
+                # The outermost __init__ of the class chain returns last, so the
+                # recorded arguments are those of the instantiated class; the
+                # exporter (dashboard serialization) writes them as the
+                # component node's parameters.
+                self.init_kwargs = _init_kwargs(orig_init, self, args, kwargs)
                 build_recorder.create_block(self, orig_init, *args, **kwargs)
 
             dct["__init__"] = new_init
@@ -250,6 +275,11 @@ class ComponentBase(metaclass=AcausalBlockMeta):
             It is a map between a numberical id for component ports and the port_id which is a string.
             the numerical id  is negative for ports on the left side of the block in teh UI,
             and positive for ports on the right. -1 and 1 are thr top, increasing values go down.
+            A position left out (IntegratedMotor starts at -2) is taken by a causal port.
+        init_kwargs (dict{str:value}):
+            The constructor arguments the component was built with, defaults
+            applied (set by the metaclass); the JSON exporter writes them as
+            the component node's parameters.
         zc (dict{zc_idx:(zc_expr,direction)}):
             A dictionary tracking any zero crossings that this component adds to the AcusalSystem.
             <more details please>

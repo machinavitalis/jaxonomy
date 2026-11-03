@@ -248,19 +248,34 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 78 of the 143 registered kinds round-trip through export
-  and load with their class and parameter values
+  registry, and 128 of the 143 registered kinds round-trip through
+  export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
-  a reason each); exporting is deterministic; the strict loader accepts
-  125 kinds and refuses the 18 that run code or open files named by the
-  document (`block_interface.STRICT_EXCLUDED`)
+  a reason each); a `StateMachine` block exports with its states,
+  transitions, guards and actions, and a compiled acausal network as the
+  component nodes and links it was built from; exporting is
+  deterministic; the strict loader accepts 125 kinds and refuses the 18
+  that run code or open files named by the document
+  (`block_interface.STRICT_EXCLUDED`)
 - **What doesn't**:
-  - `StateMachine` blocks export as `core.StateMachine` nodes without
-    their state-machine diagram (`state_machines` is always empty), so
-    an exported state machine does not load back
-  - an acausal network exports as its one compiled `AcausalSystem` leaf
-    (a `core.CustomLeafSystem` node); the component graph the loader
-    accepts (`acausal.*` kinds) is not re-emitted
+  - an acausal component class with no JSON kind cannot be exported:
+    `convert` raises `AcausalExportError` for a network holding one
+    (`fluid.*`, `planar.PlanarPendulum`, the battery-module cells,
+    `electrical.ACVoltageSource`, `Diode`, `IdealSwitch`,
+    `IdealTransformer`, `DCMotorSimple`, `hydraulic.MassflowSource`,
+    `rotational.Clutch`, `GearRatio`, `LeadScrew`,
+    `translational.HardStop`)
+  - the document has no place for compiler options
+    (`AcausalCompiler(scale=..., condition_number_threshold=...)`) or
+    for a `NeuralDAEBlock` correction; a network carrying one is refused
+  - a `StateMachine` assembled from compiled callables (no `definition`)
+    cannot be exported; exported state and transition ids are derived
+    from the node path, so a document's own ids and `uiprops` for them
+    are not kept
+  - a causal block parameter replaced with `with_parameters` after the
+    diagram was built exports as the parameter's own name (`"gain"`)
+    rather than its value; an acausal component's replaced value does
+    export
   - `Mux` and `Demux` (the stack-semantics blocks) have no JSON kind;
     `core.Mux` and `core.Demux` are `Multiplexer` and `Demultiplexer`.
     They export as `core.CustomLeafSystem`, which only the permissive
@@ -268,16 +283,19 @@ Each entry has the same shape:
   - ROS 2 blocks export under their kinds but with `msg_type` as a
     Python class rather than the `pkg/msg/Type` string the loader
     expects, so they do not load back
-  - `load_model_strict` refuses `core.ReferenceSubmodel` nodes (registered
-    submodels come from the permissive path), init scripts, and any
-    parameter that is not a literal, so a document whose block
-    parameters refer to model parameters by name does not load strictly
+  - `load_model_strict` refuses `core.StateMachine` nodes (guards and
+    actions are Python source it would have to evaluate),
+    `core.ReferenceSubmodel` nodes (registered submodels come from the
+    permissive path), init scripts, and any parameter that is not a
+    literal, so a document whose block parameters refer to model
+    parameters by name does not load strictly
   - the original parameter text is not kept on a loaded block: neither
     `SystemBase` nor `Parameter` has a display-only field for it
-- **Workaround**: build state machines and acausal networks in Python
-  and keep the document for the causal part; inline reference submodels
-  as groups and write literal values before sending a document to the
-  strict loader
+- **Workaround**: build acausal components the registry lacks from
+  registered ones, or keep that network in Python and the document for
+  the rest; author state machines with `StateMachineBuilder`; inline
+  reference submodels as groups and write literal values before sending
+  a document to the strict loader
 
 ### Backends
 

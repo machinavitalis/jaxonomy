@@ -498,4 +498,5 @@ class StateMachineBuilder:
             time_mode=time_mode,
             name=name,
             accelerate_with_jax=False,
+            definition=load_sm,
         )

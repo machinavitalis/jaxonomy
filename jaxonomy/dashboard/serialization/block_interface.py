@@ -893,6 +893,7 @@ def StateMachineBlock(
         outputs=outputs_,
         dt=float(dt) if dt is not None else discrete_interval,
         time_mode=block_spec.time_mode,
+        definition=state_machine_diagram,
         **kwargs,
     )
 

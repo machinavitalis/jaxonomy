@@ -7,8 +7,19 @@ Exporting the same diagram twice yields the same document: every id that is
 not carried by the diagram (`ui_id`) is derived from the node's path from the
 root, so the output is a function of the diagram's structure and parameters
 only (DEC-025 addresses nodes by parent path).
+
+Two block families are written in the form the loader reads rather than as
+the leaf the diagram holds:
+
+- a `StateMachine` block is a `core.StateMachine` node plus its definition
+  (states, transitions, guard and action source) under `Model.state_machines`,
+  taken from the block's `definition`;
+- a compiled `AcausalSystem` is written as the component nodes and links it
+  was compiled from (`acausal.<domain>.<Component>` kinds), which the loader
+  compiles again into one `AcausalSystem`.
 """
 
+import dataclasses
 import json
 import logging
 import warnings
@@ -24,12 +35,19 @@ from jaxonomy.dashboard.serialization.model_json import (
     ParameterDefinition,
     Port,
     Reference,
+    StateMachine as StateMachineDefinition,
+    StateMachineEntryPoint,
+    StateMachineState,
+    StateMachineTransition,
     Subdiagrams,
 )
 from jaxonomy.dashboard.serialization.from_model_json import CURRENT_SCHEMA_VERSION
 from jaxonomy.dashboard.serialization import block_interface
+from jaxonomy.acausal.acausal_compiler import AcausalSystem
+from jaxonomy.acausal.component_library.base import SymKind
 from jaxonomy.framework import (
     Diagram as JaxonomyDiagram,
+    Parameter as SystemParameter,
     SystemBase,
     SystemCallback,
 )
@@ -42,6 +60,7 @@ from jaxonomy.library import (
     PID,
     ReduceBlock,
     ReferenceSubdiagram,
+    StateMachine,
     TransferFunction,
     TransferFunctionDiscrete,
 )
@@ -73,13 +92,26 @@ class IOPortExportError(Exception):
     pass
 
 
+class StateMachineExportError(Exception):
+    """A StateMachine block has no definition to write."""
+
+
+class AcausalExportError(Exception):
+    """A compiled acausal network cannot be written as component nodes."""
+
+
 def _derive_uuid(*path: str) -> str:
     """A uuid that is a function of a node's name path from the root."""
     return str(uuid5(_NODE_NAMESPACE, json.dumps(list(path))))
 
 
-def _link_uuid(src_uuid: str, src_port: int, dst_uuid: str, dst_port: int) -> str:
-    return str(uuid5(NAMESPACE_OID, f"{src_uuid}:{src_port}->{dst_uuid}:{dst_port}"))
+def _link_uuid(src: Port, dst: Port) -> str:
+    # Acausal endpoints carry a side; a causal endpoint's key is unchanged.
+    def _end(port: Port) -> str:
+        key = f"{port.node}:{port.port}"
+        return key if port.port_side is None else f"{key}:{port.port_side}"
+
+    return str(uuid5(NAMESPACE_OID, f"{_end(src)}->{_end(dst)}"))
 
 
 def _param_name(block, param_name):
@@ -114,6 +146,14 @@ def _jaxonomy_to_model_model_parameters(block: JaxonomyDiagram) -> dict[str, Par
         params[name] = Parameter(value=expr, is_string=False)
 
     return params
+
+
+def _api_parameter(value) -> Parameter:
+    """A block parameter value in the document's form (see `Parameter.__str__`)."""
+    if not isinstance(value, SystemParameter):
+        value = SystemParameter(value=value)
+    is_string = isinstance(value.value, str) and not value.is_python_expr
+    return Parameter(value=str(value), is_string=is_string)
 
 
 def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
@@ -151,9 +191,7 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
 
     params = {}
     for k, p in all_parameters.items():
-        pname = _param_name(block, k)
-        is_string = isinstance(p.value, str) and not p.is_python_expr
-        params[pname] = Parameter(value=str(p), is_string=is_string)
+        params[_param_name(block, k)] = _api_parameter(p)
 
     return params
 
@@ -228,23 +266,246 @@ def _jaxonomy_to_model_block(node: SystemBase, path: tuple[str, ...]) -> Node:
         parameters.pop("time_mode").value if "time_mode" in parameters else None
     )
 
+    inputs = _jaxonomy_to_model_iports(node)
+    outputs = _jaxonomy_to_model_oports(node)
+    state_machine_diagram_id = None
+    if isinstance(node, StateMachine):
+        # The loader reads the time mode from the node and `dt` from the
+        # parameters; neither is a declared block parameter. The ports are
+        # the machine's variables: the zero-crossing path adds a mode output
+        # the loader must not take for one.
+        time_mode = node.time_mode
+        if node.time_mode == "discrete":
+            parameters["dt"] = _api_parameter(node.dt)
+        state_machine_diagram_id = _derive_uuid(*path, node.name, "state_machine")
+        inputs = inputs[: len(node._input_names)]
+        outputs = outputs[: len(node._output_names)]
+
     # T-037c: prefer the block's existing ui_id (set by load_model from the
     # JSON node uuid) so round-trip serialization is idempotent.
     return Node(
         name=node.name,
         type=block_type,
-        inputs=_jaxonomy_to_model_iports(node),
-        outputs=_jaxonomy_to_model_oports(node),
+        inputs=inputs,
+        outputs=outputs,
         parameters=parameters,
         uuid=node.ui_id or _derive_uuid(*path, node.name),
         submodel_reference_uuid=_get_ref_submodel_uuid(node),
+        state_machine_diagram_id=state_machine_diagram_id,
         time_mode=time_mode,
     )
 
 
-def _jaxonomy_to_model_links(
-    diagram: JaxonomyDiagram, nodes: dict[SystemBase, Node]
-) -> list[dict[Link]]:
+def _export_state_machine(
+    node: StateMachine, path: tuple[str, ...], uuid: str
+) -> StateMachineDefinition:
+    """The block's definition with every state and transition id derived from
+    the node path (by position), so a builder-made machine, whose ids are
+    drawn at random, exports the same bytes every time."""
+    definition = node.definition
+    if definition is None:
+        raise StateMachineExportError(
+            f"StateMachine {node.name!r} carries no definition (states, "
+            f"transitions, guard and action source): it was assembled from "
+            f"Python callables. Build it with StateMachineBuilder or load it "
+            f"from a document to export it."
+        )
+    state_ids = {
+        str(state.uuid): _derive_uuid(*path, node.name, "state", str(i))
+        for i, state in enumerate(definition.nodes)
+    }
+    transition_ids = {
+        str(transition.uuid): _derive_uuid(*path, node.name, "transition", str(i))
+        for i, transition in enumerate(definition.links)
+    }
+    states = [
+        StateMachineState(
+            name=state.name,
+            uuid=state_ids[str(state.uuid)],
+            exit_priority_list=[
+                transition_ids[str(t)] for t in (state.exit_priority_list or [])
+            ],
+        )
+        for state in definition.nodes
+    ]
+    transitions = [
+        StateMachineTransition(
+            uuid=transition_ids[str(transition.uuid)],
+            guard=transition.guard,
+            actions=list(transition.actions or []),
+            destNodeId=state_ids[str(transition.destNodeId)],
+            sourceNodeId=state_ids[str(transition.sourceNodeId)],
+        )
+        for transition in definition.links
+    ]
+    entry = definition.entry_point
+    return StateMachineDefinition(
+        uuid=uuid,
+        links=transitions,
+        nodes=states,
+        entry_point=StateMachineEntryPoint(
+            actions=list(entry.actions or []),
+            dest_id=state_ids[str(entry.dest_id)],
+        ),
+    )
+
+
+@dataclasses.dataclass
+class _AcausalNodes:
+    """What one compiled AcausalSystem is written as."""
+
+    nodes: list[Node]
+    links: list[Link]  # between acausal ports
+    inputs: dict[int, Port]  # system input port index -> component causal port
+    outputs: dict[int, Port]
+
+
+def _acausal_side(
+    acausal: dict[int, str], causal: list[str], domains: dict[str, str]
+) -> tuple[list[dict], dict[str, int]]:
+    """One side's port list and name -> index map.
+
+    An acausal port sits at the 1-based position the component declares in
+    ``port_idx_to_name`` (the loader maps a link's port index back through
+    it); causal ports take the positions left free, then follow.
+    """
+    causal = list(causal)
+    ports, index = [], {}
+    position = 0
+    while position < max(acausal, default=0) or causal:
+        name = acausal.get(position + 1)
+        if name is not None:
+            port = {
+                "name": name,
+                "kind": "static",
+                "parameters": {},
+                "variant": {"variant_kind": "acausal", "acausal_domain": domains[name]},
+            }
+        elif causal:
+            name = causal.pop(0)
+            port = {"name": name, "kind": "static", "parameters": {}}
+        else:
+            raise AcausalExportError(
+                f"port position {position + 1} is declared by no port: "
+                f"{acausal}"
+            )
+        index[name] = len(ports)
+        ports.append(port)
+        position += 1
+    return ports, index
+
+
+def _component_node(comp, system: AcausalSystem, path: tuple[str, ...]):
+    """The node for one component and a map ``port name -> Port`` on it."""
+    kind = block_interface.kind_for_class(type(comp))
+    if kind is None:
+        raise AcausalExportError(
+            f"acausal component {comp.name!r} is a {type(comp).__name__}, "
+            f"which has no JSON kind (block_interface._fcn_map); the network "
+            f"cannot be written as component nodes"
+        )
+    init_kwargs = getattr(comp, "init_kwargs", None)
+    if init_kwargs is None:
+        raise AcausalExportError(
+            f"acausal component {comp.name!r} did not record its constructor "
+            f"arguments; it was not built through its class"
+        )
+    domains = {name: str(port.domain) for name, port in comp.ports.items()}
+    unplaced = sorted(set(domains) - set(comp.port_idx_to_name.values()))
+    if unplaced:
+        raise AcausalExportError(
+            f"acausal component {comp.name!r} declares ports {unplaced} "
+            f"without a position in port_idx_to_name"
+        )
+    left = {-i: name for i, name in comp.port_idx_to_name.items() if i < 0}
+    right = {i: name for i, name in comp.port_idx_to_name.items() if i > 0}
+    causal_in = [s.sym_name for s in comp.syms if s.kind == SymKind.inp]
+    causal_out = [s.sym_name for s in comp.syms if s.kind == SymKind.outp]
+    inputs, in_index = _acausal_side(left, causal_in, domains)
+    outputs, out_index = _acausal_side(right, causal_out, domains)
+
+    parameters = {}
+    for key, value in init_kwargs.items():
+        # The compiled system's parameter is what simulates; it moves when
+        # the diagram's parameters are replaced after compilation. Its value
+        # is the recorded argument itself (a model-parameter reference stays
+        # one) or the replacement.
+        live = system.dynamic_parameters.get(f"{comp.name}_{key}")
+        parameters[key] = _api_parameter(value if live is None else live.value)
+
+    uuid = _derive_uuid(*path, comp.name)
+    node = Node(
+        name=comp.name,
+        type=kind,
+        inputs=inputs,
+        outputs=outputs,
+        parameters=parameters,
+        uuid=uuid,
+    )
+    ports = {name: Port(node=uuid, port=i, port_side="inputs") for name, i in in_index.items()}
+    ports.update(
+        {name: Port(node=uuid, port=i, port_side="outputs") for name, i in out_index.items()}
+    )
+    return node, ports
+
+
+def _export_acausal_system(system: AcausalSystem, path: tuple[str, ...]) -> _AcausalNodes:
+    """The component nodes and links a compiled AcausalSystem was built from.
+
+    The compiler keeps the components (with their constructor arguments and
+    ports) and the connections on ``system.dp.diagram``, and maps each causal
+    port of the system to the component symbol it carries.
+    """
+    diagram = system.dp.diagram
+    if getattr(diagram, "neural_blocks", None):
+        raise AcausalExportError(
+            f"acausal network {system.name!r} carries a neural correction "
+            f"block, which has no JSON form"
+        )
+    nodes, ports = [], {}
+    for comp in diagram.comps:
+        node, comp_ports = _component_node(comp, system, path)
+        nodes.append(node)
+        ports[comp] = comp_ports
+
+    links = []
+    for (cmp_a, port_a), (cmp_b, port_b) in diagram.connections:
+        src = dataclasses.replace(ports[cmp_a][port_a])
+        dst = dataclasses.replace(ports[cmp_b][port_b])
+        links.append(Link(uuid=_link_uuid(src, dst), src=src, dst=dst))
+
+    def _causal(sym_to_portid) -> dict[int, Port]:
+        return {
+            port_id: ports[diagram.sym_to_cmp[sym]][sym.sym_name]
+            for sym, port_id in (sym_to_portid or {}).items()
+        }
+
+    return _AcausalNodes(
+        nodes=nodes,
+        links=links,
+        inputs=_causal(system.insym_to_portid),
+        outputs=_causal(system.outsym_to_portid),
+    )
+
+
+def _endpoint(nodes: dict, system: SystemBase, index: int, side: str) -> Port:
+    """The document port for port ``index`` on ``system`` (``side`` is
+    ``inputs`` or ``outputs``); on a compiled acausal network, the component
+    causal port behind it."""
+    entry = nodes[system]
+    if not isinstance(entry, _AcausalNodes):
+        return Port(node=entry.uuid, port=index)
+    table = entry.inputs if side == "inputs" else entry.outputs
+    if index not in table:
+        raise AcausalExportError(
+            f"port {index} of acausal network {system.name!r} is its "
+            f"continuous-state output, which no component port carries; "
+            f"connect a sensor component instead"
+        )
+    return dataclasses.replace(table[index])
+
+
+def _jaxonomy_to_model_links(diagram: JaxonomyDiagram, nodes: dict) -> list[Link]:
     links = []
     for iport, oport in diagram.connection_map.items():
         input_sys, input_idx = iport
@@ -260,15 +521,9 @@ def _jaxonomy_to_model_links(
         # round-trip serialization is idempotent. Links don't preserve their
         # uuid through load (DiagramBuilder.connect doesn't take one), so we
         # rebuild a stable id from the endpoints.
-        src_uuid = nodes[output_sys].uuid
-        dst_uuid = nodes[input_sys].uuid
-        links.append(
-            Link(
-                uuid=_link_uuid(src_uuid, output_idx, dst_uuid, input_idx),
-                src=Port(node=src_uuid, port=output_idx),
-                dst=Port(node=dst_uuid, port=input_idx),
-            )
-        )
+        src = _endpoint(nodes, output_sys, output_idx, "outputs")
+        dst = _endpoint(nodes, input_sys, input_idx, "inputs")
+        links.append(Link(uuid=_link_uuid(src, dst), src=src, dst=dst))
     return links
 
 
@@ -310,28 +565,16 @@ def _make_outport(name: str, uuid: str) -> Node:
     )
 
 
-def _make_inport_and_link(
-    name: str, uuid: str, node_uuid: str, idx: int
-) -> tuple[Node, Link]:
+def _make_inport_and_link(name: str, uuid: str, dst: Port) -> tuple[Node, Link]:
     inport = _make_inport(name, uuid)
-    link = Link(
-        uuid=_link_uuid(inport.uuid, 0, node_uuid, idx),
-        src=Port(node=inport.uuid, port=0),
-        dst=Port(node=node_uuid, port=idx),
-    )
-    return inport, link
+    src = Port(node=inport.uuid, port=0)
+    return inport, Link(uuid=_link_uuid(src, dst), src=src, dst=dst)
 
 
-def _make_outport_and_link(
-    name: str, uuid: str, node_uuid: str, idx: int
-) -> tuple[Node, Link]:
+def _make_outport_and_link(name: str, uuid: str, src: Port) -> tuple[Node, Link]:
     outport = _make_outport(name, uuid)
-    link = Link(
-        uuid=_link_uuid(node_uuid, idx, outport.uuid, 0),
-        src=Port(node=node_uuid, port=idx),
-        dst=Port(node=outport.uuid, port=0),
-    )
-    return outport, link
+    dst = Port(node=outport.uuid, port=0)
+    return outport, Link(uuid=_link_uuid(src, dst), src=src, dst=dst)
 
 
 def _check_ioports_export_error(diagram: JaxonomyDiagram) -> bool:
@@ -376,12 +619,20 @@ def _jaxonomy_to_model_diagram(
     # TODO: check that the diagrams corresponding to the same submodel references
     # are the same
 
-    # Convert all non IOPort nodes
-    nodes = {
-        node: _jaxonomy_to_model_block(node, path)
-        for node in diagram
-        if not isinstance(node, IOPort)
-    }
+    # Convert all non IOPort nodes. A compiled acausal network is written as
+    # the component nodes it was built from (an _AcausalNodes entry).
+    nodes: dict[SystemBase, Node | _AcausalNodes] = {}
+    state_machines: dict[str, StateMachineDefinition] = {}
+    for node in diagram:
+        if isinstance(node, IOPort):
+            continue
+        if isinstance(node, AcausalSystem):
+            nodes[node] = _export_acausal_system(node, path)
+            continue
+        nodes[node] = _jaxonomy_to_model_block(node, path)
+        if isinstance(node, StateMachine):
+            sm_id = nodes[node].state_machine_diagram_id
+            state_machines[sm_id] = _export_state_machine(node, path, sm_id)
 
     ioports_links = []
     ioports = []
@@ -394,7 +645,7 @@ def _jaxonomy_to_model_diagram(
         else:
             name = f"{node.name}_inport_{idx}"
             inport, link = _make_inport_and_link(
-                name, _derive_uuid(*path, name), nodes[node].uuid, idx
+                name, _derive_uuid(*path, name), _endpoint(nodes, node, idx, "inputs")
             )
             ioports.append(inport)
             ioports_links.append(link)
@@ -407,12 +658,19 @@ def _jaxonomy_to_model_diagram(
         else:
             name = f"{node.name}_outport_{idx}"
             outport, link = _make_outport_and_link(
-                name, _derive_uuid(*path, name), nodes[node].uuid, idx
+                name, _derive_uuid(*path, name), _endpoint(nodes, node, idx, "outputs")
             )
             ioports.append(outport)
             ioports_links.append(link)
 
-    all_nodes = list(nodes.values()) + ioports
+    all_nodes, acausal_links = [], []
+    for entry in nodes.values():
+        if isinstance(entry, _AcausalNodes):
+            all_nodes.extend(entry.nodes)
+            acausal_links.extend(entry.links)
+        else:
+            all_nodes.append(entry)
+    all_nodes += ioports
     _check_node_names_unique(all_nodes, path)
 
     # process reference submodels
@@ -443,6 +701,8 @@ def _jaxonomy_to_model_diagram(
         subdiagrams[subdiagram.diagram.uuid] = subdiagram.diagram
         subdiagrams.update(subdiagram.subdiagrams.diagrams)
         references.update(subdiagram.subdiagrams.references)
+        # A model holds the state machines of every group in one map.
+        state_machines.update(subdiagram.state_machines)
 
     # T-037c: tie the inner Diagram.uuid to the root Diagram's ui_id (when set)
     # so that serialize -> load -> serialize is idempotent. Without a ui_id the
@@ -452,7 +712,7 @@ def _jaxonomy_to_model_diagram(
     root_uuid = diagram.ui_id or _derive_uuid(*path)
     root_diagram = Diagram(
         uuid=root_uuid,
-        links=_jaxonomy_to_model_links(diagram, nodes) + ioports_links,
+        links=_jaxonomy_to_model_links(diagram, nodes) + acausal_links + ioports_links,
         nodes=all_nodes,
         annotations=None,
     )
@@ -480,11 +740,7 @@ def _jaxonomy_to_model_diagram(
                 references=references,
             ),
             schema_version=CURRENT_SCHEMA_VERSION,
-            # The exporter does not emit state-machine diagrams: a StateMachine
-            # block becomes a core.StateMachine node with no
-            # state_machine_diagram_id, so load_model cannot rebuild it
-            # (KNOWN_GAPS).
-            state_machines={},
+            state_machines=state_machines,
             parameters=parameters,
             parameter_definitions=parameter_definitions,
         ),
@@ -501,6 +757,10 @@ def convert(
     Two calls on the same diagram return equal documents: ids are taken from
     the blocks' ``ui_id`` where set and otherwise derived from each node's
     name path, so node names must be unique within their parent.
+
+    Raises :class:`StateMachineExportError` for a ``StateMachine`` block
+    without a definition and :class:`AcausalExportError` for an acausal
+    network the component kinds cannot describe.
     """
     model, reference_submodels = _jaxonomy_to_model_diagram(wc_diagram)
     if configuration is not None:

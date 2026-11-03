@@ -456,11 +456,8 @@ def test_state_machine_model_json_roundtrip():
     model = smb._to_model_json(entry_actions)
 
     # Use the model_json's documented to_json / from_json round-trip.
-    try:
-        json_str = model.to_json()
-        restored = type(model).from_json(json_str)
-    except Exception as e:  # pragma: no cover - documented fallback
-        pytest.xfail(f"SM model_json to_json/from_json round-trip failed: {e!r}")
+    json_str = model.to_json()
+    restored = type(model).from_json(json_str)
 
     # State names preserved.
     original_names = sorted(n.name for n in model.nodes)
@@ -473,8 +470,11 @@ def test_state_machine_model_json_roundtrip():
     # Guard text preserved.
     assert {ln.guard for ln in restored.links} == {ln.guard for ln in model.links}
 
-    # The originally-built SM still simulates correctly.
+    # The originally-built SM still simulates correctly, and carries the
+    # definition the diagram exporter writes.
     sm = smb.build(name="rt_sm")
+    assert [s.name for s in sm.definition.nodes] == ["a", "b"]
+    assert [t.guard for t in sm.definition.links] == ["x > 0.5"]
     sm_discrete = StateMachine(
         sm_data=sm._sm,
         inputs=list(sm._input_names),

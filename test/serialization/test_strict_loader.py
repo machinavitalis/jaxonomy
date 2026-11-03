@@ -149,6 +149,18 @@ def test_kinds_that_run_code_or_open_files_are_refused(kind, parameters):
     assert kind in str(info.value) or "carries" in str(info.value)
 
 
+def test_exported_state_machine_is_refused(tmp_path):
+    """The exporter writes a state machine's guards and actions as Python
+    source under `state_machines`; the strict loader refuses the node rather
+    than evaluating them."""
+    diagram, _ = FACTORIES["core.StateMachine"](tmp_path)
+    model, _ = convert(diagram)
+    document = json.loads(json.dumps(model.to_dict()))
+    assert document["state_machines"]
+    with pytest.raises(StrictLoadError, match="block 'blk' has kind 'core.StateMachine'"):
+        load_model_strict(document)
+
+
 @pytest.mark.parametrize(
     "field", ["file_path", "class_name", "source_code", "init_script",
               "user_statements", "finalize_script"],

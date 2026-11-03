@@ -498,6 +498,13 @@ class StateMachine(LeafSystem):
         accelerate_with_jax:
             Bool. When True, the actions and guards are JIT-compiled with JAX.
             Default is False.
+        definition:
+            The ``model_json.StateMachine`` document this block was built from
+            (states, transitions, guard and action source). ``sm_data`` holds
+            compiled callables only, so the definition is what the JSON
+            exporter writes; ``StateMachineBuilder`` and the loader set it, a
+            block assembled from Python callables has none and cannot be
+            exported.
     """
 
     def __init__(
@@ -510,9 +517,12 @@ class StateMachine(LeafSystem):
         name: str = None,
         ui_id: str = None,
         accelerate_with_jax: bool = False,
+        definition=None,
         **kwargs,
     ):
         super().__init__(name=name, ui_id=ui_id)
+        self.dt = dt
+        self.definition = definition
 
         if time_mode not in ["discrete", "agnostic"]:
             raise BlockInitializationError(

@@ -20,10 +20,18 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from jaxonomy import DiagramBuilder, SimulatorOptions, simulate
+from jaxonomy import DiagramBuilder, Parameter, SimulatorOptions, StateMachineBuilder, simulate
 from jaxonomy import library
-from jaxonomy.dashboard.serialization.from_model_json import load_model
-from jaxonomy.dashboard.serialization.to_model_json import convert
+from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
+from jaxonomy.acausal.acausal_compiler import AcausalSystem
+from jaxonomy.acausal.component_library import electrical as elec, translational as trans
+from jaxonomy.dashboard.serialization.from_model_json import load_model, load_model_strict
+from jaxonomy.dashboard.serialization.to_model_json import (
+    AcausalExportError,
+    StateMachineExportError,
+    convert,
+)
+from jaxonomy.library import StateMachine
 
 pytestmark = pytest.mark.minimal
 
@@ -273,58 +281,282 @@ def test_round_trip_hierarchical_diagram():
 
 
 # ---------------------------------------------------------------------------
-# 3. State machine — round-trip via JSON file
+# 3. State machine: the node plus its definition under `state_machines`
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    reason=(
-        "StateMachine round-trip via convert() is not fully supported: "
-        "convert() does not currently re-emit the `state_machines` blob "
-        "needed by load_model(). V-010 surfaces this as a gap."
-    ),
-    strict=False,
-)
-def test_round_trip_state_machine():
-    """State-machine-containing diagram should survive a JSON round-trip."""
+def _dumps(diagram) -> str:
+    return json.dumps(_to_dict(diagram))
+
+
+def _assert_load_save_load_is_byte_identical(diagram) -> dict:
+    """The fresh export, the re-export of its load and the re-export of that
+    document's load are the same bytes; returns the document."""
+    first = _dumps(diagram)
+    second = _dumps(load_model(json.loads(first)).diagram)
+    third = _dumps(load_model(json.loads(second)).diagram)
+    assert first == second == third
+    return json.loads(first)
+
+
+def _simulate_output(diagram, port, t_span=(0.0, 2.0)):
+    opts = SimulatorOptions(math_backend="jax", max_major_step_length=0.01)
+    r = simulate(
+        diagram, diagram.create_context(), t_span, options=opts,
+        recorded_signals={"y": port},
+    )
+    return np.asarray(r.time), np.asarray(r.outputs["y"]).astype(float)
+
+
+def _assert_same_simulation(diagram, port, other, other_port):
+    t1, y1 = _simulate_output(diagram, port)
+    t2, y2 = _simulate_output(other, other_port)
+    assert y1.max() > y1.min(), "the output never moves; the check is void"
+    assert np.array_equal(t1, t2)
+    assert np.allclose(y1, y2, rtol=0.0, atol=1e-12)
+
+
+def _sm_diagram(time_mode="agnostic", dt=None):
+    """Sine -> two-state machine: y goes to 1.0 when x rises above 0.5 and
+    back to 0.0 when x falls below -0.5."""
+    smb = StateMachineBuilder()
+    a = smb.add_state("a")
+    b = smb.add_state("b")
+    smb.set_initial_state(a)
+    smb.add_transition(a, b, guard="x > 0.5", actions=["y = 1.0"])
+    smb.add_transition(b, a, guard="x < -0.5", actions=["y = 0.0"])
+    sm = smb.build(name="sm", time_mode=time_mode, dt=dt)
+    builder = DiagramBuilder()
+    src = builder.add(library.Sine(amplitude=1.0, frequency=4.0, name="src"))
+    blk = builder.add(sm)
+    builder.connect(src.output_ports[0], blk.input_ports[0])
+    return builder.build(name="d_sm"), blk
+
+
+@pytest.mark.parametrize("time_mode, dt", [("agnostic", None), ("discrete", 0.05)])
+def test_round_trip_state_machine(time_mode, dt):
+    """A builder-made machine exports its states, transitions, guards and
+    actions, two builds export the same bytes, and the loaded machine
+    simulates the same."""
+    diagram, blk = _sm_diagram(time_mode, dt)
+    document = _assert_load_save_load_is_byte_identical(diagram)
+    assert _dumps(_sm_diagram(time_mode, dt)[0]) == json.dumps(document)
+
+    node = next(n for n in document["diagram"]["nodes"] if n["name"] == "sm")
+    assert node["type"] == "core.StateMachine"
+    assert node["time_mode"] == time_mode
+    assert [p["name"] for p in node["inputs"]] == ["x"]
+    assert [p["name"] for p in node["outputs"]] == ["y"]
+    if dt is not None:
+        assert float(node["parameters"]["dt"]["value"]) == dt
+    machine = document["state_machines"][node["state_machine_diagram_id"]]
+    assert [s["name"] for s in machine["nodes"]] == ["a", "b"]
+    assert [t["guard"] for t in machine["links"]] == ["x > 0.5", "x < -0.5"]
+    assert [t["actions"] for t in machine["links"]] == [["y = 1.0"], ["y = 0.0"]]
+    assert machine["entry_point"]["dest_id"] == machine["nodes"][0]["uuid"]
+    assert machine["entry_point"]["actions"] == ["y = 0.0"]
+
+    reloaded = load_model(document).diagram
+    assert isinstance(reloaded["sm"], StateMachine)
+    _assert_same_simulation(
+        diagram, blk.output_ports[0], reloaded, reloaded["sm"].output_ports[0]
+    )
+
+
+def test_round_trip_state_machine_document():
+    """A machine loaded from a document keeps its definition through export."""
     sm_json = os.path.join(
         os.path.dirname(__file__), "..", "app", "StateMachine", "model.json"
     )
     with open(sm_json) as f:
         original = json.load(f)
     sc = load_model(original)
-    sc2 = load_model(_to_dict(sc.diagram))
-    assert sc2.diagram is not None
+    document = _assert_load_save_load_is_byte_identical(sc.diagram)
+    source = next(iter(original["state_machines"].values()))
+    machine = next(iter(document["state_machines"].values()))
+    assert [s["name"] for s in machine["nodes"]] == [s["name"] for s in source["nodes"]]
+    assert [t["guard"] for t in machine["links"]] == [t["guard"] for t in source["links"]]
+    assert [t["actions"] for t in machine["links"]] == [t["actions"] for t in source["links"]]
+    assert machine["entry_point"]["actions"] == source["entry_point"]["actions"]
+
+    reloaded = load_model(document).diagram
+    _assert_same_simulation(
+        sc.diagram, sc.diagram["smach"].output_ports[0],
+        reloaded, reloaded["smach"].output_ports[0],
+    )
+
+
+def test_state_machine_without_a_definition_cannot_be_exported():
+    """A block assembled from compiled callables has no source to write."""
+    _, blk = _sm_diagram()
+    bare = StateMachine(
+        sm_data=blk._sm, inputs=list(blk._input_names), outputs=list(blk._output_names),
+        name="bare",
+    )
+    builder = DiagramBuilder()
+    builder.add(bare)
+    with pytest.raises(StateMachineExportError, match="'bare' carries no definition"):
+        convert(builder.build(name="d"))
 
 
 # ---------------------------------------------------------------------------
-# 4. Acausal subsystem (RC circuit)
+# 4. Acausal networks: the component nodes and links the system was compiled from
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    reason=(
-        "Acausal subsystems (e.g. RC circuit) are not yet supported by the "
-        "JSON serialization path used here. V-010 surfaces this as a gap."
-    ),
-    strict=False,
-)
-def test_round_trip_acausal_rc_circuit():
-    """RC circuit acausal subsystem should round-trip."""
-    from jaxonomy.acausal import EqnEnv, AcausalCompiler  # noqa: F401
-    from jaxonomy.acausal.component_library import electrical as elec  # noqa
-
+def _rc_circuit():
+    """Voltage source -> R -> C with a voltage sensor on the capacitor; the
+    sensor's output drives a Gain, so the network has a causal output link."""
     ev = EqnEnv()
     v = elec.VoltageSource(ev, name="v", v=1.0)
-    r = elec.Resistor(ev, name="r", R=1.0)
-    c = elec.Capacitor(ev, name="c", C=1.0, initial_voltage=0.0)
+    r = elec.Resistor(ev, name="r", R=2.0)
+    c = elec.Capacitor(ev, name="c", C=0.5, initial_voltage=0.0, initial_voltage_fixed=True)
     g = elec.Ground(ev, name="g")
-
+    vs = elec.VoltageSensor(ev, name="vs")
+    ad = AcausalDiagram()
+    ad.connect(v, "p", r, "p")
+    ad.connect(r, "n", c, "p")
+    ad.connect(c, "n", v, "n")
+    ad.connect(v, "n", g, "p")
+    ad.connect(vs, "p", c, "p")
+    ad.connect(vs, "n", c, "n")
     builder = DiagramBuilder()
-    builder.add(AcausalCompiler(ev, [v, r, c, g])())
-    diag = builder.build(name="rc_acausal")
-    sc = _roundtrip(diag)
-    assert sc.diagram is not None
+    system = builder.add(AcausalCompiler(ev, ad)(name="rc"))
+    gain = builder.add(library.Gain(gain=2.0, name="gain"))
+    builder.connect(system.output_ports[0], gain.input_ports[0])
+    return builder.build(name="d_rc")
+
+
+_RC_KINDS = {
+    "v": "acausal.electrical.VoltageSource",
+    "r": "acausal.electrical.Resistor",
+    "c": "acausal.electrical.Capacitor",
+    "g": "acausal.electrical.Ground",
+    "vs": "acausal.electrical.VoltageSensor",
+    "gain": "core.Gain",
+}
+
+
+def _mass_spring_damper():
+    """A constant force on a mass held by a spring and a damper; the motion
+    sensor's velocity is the network's output."""
+    ev = EqnEnv()
+    f = trans.ForceSource(ev, name="f", f=1.0, enable_flange_b=False)
+    m = trans.Mass(
+        ev, name="m", M=2.0, initial_position=0.0, initial_position_fixed=True,
+        initial_velocity=0.0, initial_velocity_fixed=True,
+    )
+    k = trans.Spring(ev, name="k", K=5.0)
+    d = trans.Damper(ev, name="d", D=0.5)
+    ref = trans.FixedPosition(ev, name="ref")
+    sensor = trans.MotionSensor(ev, name="sensor", enable_flange_b=False)
+    ad = AcausalDiagram()
+    ad.connect(f, "flange_a", m, "flange")
+    ad.connect(m, "flange", k, "flange_a")
+    ad.connect(k, "flange_b", ref, "flange")
+    ad.connect(m, "flange", d, "flange_a")
+    ad.connect(d, "flange_b", ref, "flange")
+    ad.connect(m, "flange", sensor, "flange_a")
+    builder = DiagramBuilder()
+    builder.add(AcausalCompiler(ev, ad)(name="msd"))
+    return builder.build(name="d_msd")
+
+
+_MSD_KINDS = {
+    "f": "acausal.translational.ForceSource",
+    "m": "acausal.translational.Mass",
+    "k": "acausal.translational.Spring",
+    "d": "acausal.translational.Damper",
+    "ref": "acausal.translational.FixedPosition",
+    "sensor": "acausal.translational.MotionSensor",
+}
+
+
+def _acausal_system(diagram) -> AcausalSystem:
+    return next(n for n in diagram.nodes if isinstance(n, AcausalSystem))
+
+
+def _acausal_links(document: dict) -> list[dict]:
+    """Links between two acausal ports (both ends carry the acausal variant)."""
+    nodes = {n["uuid"]: n for n in document["diagram"]["nodes"]}
+
+    def _is_acausal(end):
+        port = nodes[end["node"]][end["port_side"] or "outputs"][end["port"]]
+        return (port.get("variant") or {}).get("variant_kind") == "acausal"
+
+    return [
+        link for link in document["diagram"]["links"]
+        if _is_acausal(link["src"]) and _is_acausal(link["dst"])
+    ]
+
+
+def _assert_acausal_round_trip(diagram, kinds, n_connections, port_of):
+    document = _assert_load_save_load_is_byte_identical(diagram)
+    nodes = {n["name"]: n for n in document["diagram"]["nodes"]}
+    assert {name: nodes[name]["type"] for name in kinds} == kinds
+    assert len(_acausal_links(document)) == n_connections
+    reloaded = load_model(document).diagram
+    # the component documents hold literals only, so the strict loader
+    # compiles the same network
+    strict = load_model_strict(document).diagram
+    for other in (reloaded, strict):
+        assert type(_acausal_system(other)) is AcausalSystem
+        _assert_same_simulation(diagram, port_of(diagram), other, port_of(other))
+    return document
+
+
+def test_round_trip_acausal_rc_circuit():
+    """The RC circuit is written as five component nodes and its links, loads
+    back to a network that simulates the same, and reaches a byte-identical
+    fixed point in one load -> save -> load."""
+    document = _assert_acausal_round_trip(
+        _rc_circuit(), _RC_KINDS, 6, lambda d: d["gain"].output_ports[0]
+    )
+    nodes = {n["name"]: n for n in document["diagram"]["nodes"]}
+    assert nodes["r"]["parameters"]["R"]["value"] == "2.0"
+    assert nodes["c"]["parameters"]["C"]["value"] == "0.5"
+    assert nodes["c"]["parameters"]["initial_voltage_fixed"]["value"] == "True"
+    assert [p["name"] for p in nodes["vs"]["outputs"]] == ["n", "v"]
+    # the sensor's causal output feeds the Gain
+    sensor_links = [
+        link for link in document["diagram"]["links"]
+        if link["src"]["node"] == nodes["vs"]["uuid"] and link["src"]["port"] == 1
+    ]
+    assert [link["dst"]["node"] for link in sensor_links] == [nodes["gain"]["uuid"]]
+
+
+def test_round_trip_acausal_mass_spring_damper():
+    _assert_acausal_round_trip(
+        _mass_spring_damper(), _MSD_KINDS, 6,
+        lambda d: _acausal_system(d).output_ports[0],
+    )
+
+
+def test_acausal_parameter_replaced_after_compilation_is_exported():
+    """`with_parameters` on the compiled system moves the component's value."""
+    replaced = _rc_circuit().with_parameters({"rc.r_R": jnp.array(4.0)})
+    document = _to_dict(replaced)
+    nodes = {n["name"]: n for n in document["diagram"]["nodes"]}
+    assert nodes["r"]["parameters"]["R"]["value"] == "4.0"
+    system = _acausal_system(load_model(document).diagram)
+    assert float(Parameter.unwrap(system.dynamic_parameters["r_R"])) == 4.0
+
+
+def test_acausal_component_without_a_kind_cannot_be_exported():
+    ev = EqnEnv()
+    v = elec.ACVoltageSource(ev, name="v")
+    r = elec.Resistor(ev, name="r", R=1.0)
+    c = elec.Capacitor(ev, name="c", C=1.0, initial_voltage=0.0, initial_voltage_fixed=True)
+    g = elec.Ground(ev, name="g")
+    ad = AcausalDiagram()
+    ad.connect(v, "p", r, "p")
+    ad.connect(r, "n", c, "p")
+    ad.connect(c, "n", v, "n")
+    ad.connect(v, "n", g, "p")
+    builder = DiagramBuilder()
+    builder.add(AcausalCompiler(ev, ad)(name="ac"))
+    with pytest.raises(AcausalExportError, match="'v' is a ACVoltageSource"):
+        convert(builder.build(name="d"))
 
 
 # ---------------------------------------------------------------------------
