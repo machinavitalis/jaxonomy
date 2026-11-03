@@ -15,6 +15,10 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Changed
+
+- **The provenance system fingerprint is a handle over a canonical JSON document** (`ProvenanceManifest.system["hash"]`, new `fingerprint_algorithm` field, `system_fingerprint_document`): the document holds each block's type and parameter values — dtype, shape and values, or a digest of the bytes for an array above 64 elements — and is hashed as `blake2b-256:<hex>` over its canonical bytes (`jaxonomy.simulation.canonical`), in place of a SHA-256 of a Python `repr`. A parameter value change now moves the fingerprint, and a verifier can recompute it from the printed document. Manifests written before this release load with `fingerprint_algorithm="sha256-repr"`, which `compute_provenance(..., fingerprint_algorithm=...)` still computes for comparison. `config_hash` keeps its format and moves with the fingerprint. The byte form is the one Jaxterity and Jaxility hash with, pinned by the shared vectors in `test/simulation/canonical_hash_vectors.json`.
+
 ## [3.5.0] - 2026-10-27
 
 ### Changed

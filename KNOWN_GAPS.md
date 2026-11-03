@@ -262,6 +262,23 @@ Each entry has the same shape:
   a goal but not guaranteed, and the deviations are not yet
   systematically documented
 
+### Provenance fingerprint — digest algorithm
+
+- **Area**: `ProvenanceManifest.system["hash"]`
+- **Status**: known limitation
+- **What works**: the fingerprint is a handle over the canonical bytes of
+  a JSON document of block types and parameter values, the same byte form
+  Jaxterity and Jaxility hash with (`test/simulation/canonical_hash_vectors.json`);
+  manifests written before it still load and the old form can be recomputed
+- **What doesn't**: the digest is BLAKE2b-256 (`hashlib`), not the BLAKE3
+  the rest of the stack uses, because `blake3` is not a dependency of this
+  package; the bytes under the two are identical, so moving to BLAKE3 is a
+  one-constant change once the dependency is accepted. `config_hash` still
+  hashes the older tagged canonicalisation (`canonicalize_for_hash`) with
+  SHA-256.
+- **Workaround**: hash `system_fingerprint_document(system)` with
+  `canonical_handle(..., algorithm="blake3")` where `blake3` is installed
+
 ### Notable absences
 
 - **Area**: legacy "missing capability" list

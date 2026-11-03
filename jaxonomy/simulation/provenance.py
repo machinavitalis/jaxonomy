@@ -20,17 +20,40 @@ Public surface:
   ``to_json()`` serialisers.
 * :func:`compute_provenance` — gather all fields from a system + options
   pair.
+* :func:`system_fingerprint_document` — the JSON document whose canonical
+  bytes ``manifest.system["hash"]`` digests.
+
+The system fingerprint is a ``blake2b-256:<hex>`` handle over the
+canonical bytes (:mod:`jaxonomy.simulation.canonical`) of a document that
+holds every block's type and parameter values — dtype, shape and values,
+or a digest of the bytes for large arrays — never a ``repr()``.
+``ProvenanceManifest.fingerprint_algorithm`` names the form; manifests
+written before it load as :data:`FINGERPRINT_ALGORITHM_LEGACY` and can be
+recomputed for comparison with
+``compute_provenance(..., fingerprint_algorithm=FINGERPRINT_ALGORITHM_LEGACY)``.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import datetime
+import enum
 import hashlib
 import json
+import math
 import os
 import subprocess
+import sys
 from typing import TYPE_CHECKING, Any, Optional
+
+from .canonical import (
+    CANONICAL_FORM_VERSION,
+    DEFAULT_ALGORITHM,
+    canonical_dumps,
+    canonical_handle,
+    coerce,
+    handle as _handle,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..framework import SystemBase
@@ -38,12 +61,15 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 
 __all__ = [
+    "FINGERPRINT_ALGORITHM",
+    "FINGERPRINT_ALGORITHM_LEGACY",
     "ProvenanceManifest",
     "ResultsWithProvenance",
     "bundle_results",
     "canonicalize_for_hash",
     "compute_provenance",
     "gather_git_info",
+    "system_fingerprint_document",
 ]
 
 
@@ -467,7 +493,10 @@ def _capture_git_head(start: Optional[str] = None) -> Optional[str]:
 
 
 def _structural_fingerprint(system: "SystemBase") -> tuple:
-    """Recursive structural fingerprint of ``system``.
+    """Recursive structural fingerprint of ``system`` — the legacy form.
+
+    Only :data:`FINGERPRINT_ALGORITHM_LEGACY` hashes this tuple (through
+    ``repr``); new manifests hash :func:`system_fingerprint_document`.
 
     Returns an immutable, JSON-friendly tuple that captures the
     structural shape of ``system`` *without* dependence on the
@@ -504,13 +533,183 @@ def _structural_fingerprint(system: "SystemBase") -> tuple:
     return (type_name, param_names)
 
 
-def _system_fingerprint(system: Optional["SystemBase"]) -> dict[str, Any]:
-    """Deterministic, JAX-tracer-safe fingerprint of ``system``.
+# ---------------------------------------------------------------------
+# System fingerprint: canonical JSON document + handle
+# ---------------------------------------------------------------------
 
-    We avoid touching parameter *values* (which may be tracers or
-    arrays whose ``__hash__`` is not stable) and instead key off the
-    type name + sorted parameter names — recursively for diagrams via
-    :func:`_structural_fingerprint`.
+FINGERPRINT_ALGORITHM_LEGACY = "sha256-repr"
+"""``system["hash"]`` of manifests written before the canonical form: the
+SHA-256 hex digest of ``repr()`` of the ``(type, parameter names,
+children)`` tuple from :func:`_structural_fingerprint`. Still readable
+and recomputable; never written by a new manifest."""
+
+FINGERPRINT_ALGORITHM = f"canonical-json-v{CANONICAL_FORM_VERSION}/{DEFAULT_ALGORITHM}"
+"""``system["hash"]`` of new manifests: a ``<algorithm>:<hex>`` handle over
+the canonical bytes of :func:`system_fingerprint_document`."""
+
+FINGERPRINT_DOCUMENT_VERSION = 2
+"""Layout version of the fingerprint document (the legacy tuple was v1).
+Bump on any change to what :func:`system_fingerprint_document` emits."""
+
+
+def _nonfinite_or_float(value: float) -> Any:
+    """The canonical form rejects NaN/Inf; a document carries them as the
+    strings ``"nan"`` / ``"inf"`` / ``"-inf"`` in a field it declares numeric."""
+    if math.isnan(value):
+        return "nan"
+    if math.isinf(value):
+        return "inf" if value > 0 else "-inf"
+    return value
+
+
+def _fingerprint_array(array: Any, np: Any) -> Any:
+    """An ndarray leaf: numeric kinds go to the canonical form as-is (inlined
+    or digested there); other dtypes get a tagged object the form can carry."""
+    if array.dtype.kind in "biufc":
+        # Already the ``{"$nd": ...}`` form, so the document is plain JSON.
+        return coerce(array)
+    shape = [int(dim) for dim in array.shape]
+    if array.dtype.kind in "OUS":
+        # Object / string arrays: the elements, not their (pointer) bytes.
+        return {
+            "$object_array": {
+                "dtype": str(array.dtype),
+                "shape": shape,
+                "values": _fingerprint_value(array.tolist()),
+            }
+        }
+    # bfloat16, structured, datetime: well-defined bytes, no inline form.
+    contiguous = np.ascontiguousarray(array)
+    return {
+        "$raw": {
+            "dtype": str(array.dtype),
+            "shape": shape,
+            "digest": _handle(contiguous.tobytes(), algorithm=DEFAULT_ALGORITHM),
+        }
+    }
+
+
+def _fingerprint_value(value: Any) -> Any:
+    """Map one parameter value onto the canonical value model.
+
+    Total: every Python value lands somewhere, and nothing lands in
+    ``repr()``. Values the canonical form cannot carry get a tagged
+    object that names what was there — ``{"$opaque": {"type": ...}}``
+    for a callable or foreign object, ``{"$abstract": ...}`` for a JAX
+    tracer — so the fingerprint stays a function of the structure even
+    where it cannot be a function of the value.
+    """
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return _nonfinite_or_float(float(value))
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    # Lazy import to dodge the framework→simulation cycle.
+    from ..framework.parameter import Parameter
+
+    if isinstance(value, Parameter):
+        try:
+            resolved = value.get()
+        except Exception:
+            return {"$opaque": {"type": _qualname(value)}}
+        return _fingerprint_value(resolved)
+    np = sys.modules.get("numpy")
+    if np is not None:
+        if isinstance(value, np.dtype):
+            return str(value)
+        if isinstance(value, np.generic):
+            return _fingerprint_value(value.item())
+        if isinstance(value, np.ndarray):
+            return _fingerprint_array(value, np)
+    jax = sys.modules.get("jax")
+    if jax is not None and np is not None and isinstance(value, jax.Array):
+        try:
+            host = np.asarray(value)
+        except Exception:
+            # A tracer: the value is abstract; its dtype and shape are not.
+            return {
+                "$abstract": {
+                    "dtype": str(value.dtype),
+                    "shape": [int(dim) for dim in value.shape],
+                }
+            }
+        return _fingerprint_array(host, np)
+    if isinstance(value, enum.Enum):
+        return {"$enum": {"type": _qualname(value), "name": value.name}}
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        fields = {
+            f.name: _fingerprint_value(getattr(value, f.name))
+            for f in dataclasses.fields(value)
+        }
+        return {"$dataclass": {"type": _qualname(value), "fields": fields}}
+    if _is_namedtuple_instance(value):
+        fields = {k: _fingerprint_value(v) for k, v in value._asdict().items()}
+        return {"$namedtuple": {"type": _qualname(value), "fields": fields}}
+    if isinstance(value, (list, tuple)):
+        return [_fingerprint_value(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        items = [_fingerprint_value(item) for item in value]
+        return {"$set": sorted(items, key=canonical_dumps)}
+    if isinstance(value, dict):
+        if all(isinstance(key, str) for key in value):
+            return {key: _fingerprint_value(item) for key, item in value.items()}
+        pairs = [[_fingerprint_value(k), _fingerprint_value(v)] for k, v in value.items()]
+        return {"$items": sorted(pairs, key=canonical_dumps)}
+    return {"$opaque": {"type": _qualname(value)}}
+
+
+def system_fingerprint_document(system: "SystemBase") -> dict[str, Any]:
+    """The JSON document whose canonical bytes the fingerprint digests.
+
+    ``{"version": 2, "type": <class name>, "parameters": {name: value},
+    "children": [...]}`` — ``children`` only for a diagram, in
+    registration order; each parameter value per :func:`_fingerprint_value`
+    (arrays carry dtype, shape and either their values or a digest of
+    their bytes). Independent of the per-process ``system_id`` counter,
+    so two builds of the same script in two processes produce the same
+    document. Serialisable with ``json.dumps`` for inspection; the hash
+    is ``canonical_handle(document)``.
+    """
+    # Lazy import to dodge the framework→simulation cycle.
+    from ..framework.diagram import Diagram
+
+    try:
+        parameters = dict(system.parameters)
+    except Exception:
+        parameters = {}
+    document: dict[str, Any] = {
+        "version": FINGERPRINT_DOCUMENT_VERSION,
+        "type": type(system).__name__,
+        "parameters": {
+            str(name): _fingerprint_value(value) for name, value in parameters.items()
+        },
+    }
+    if isinstance(system, Diagram):
+        try:
+            children = list(system.nodes)
+        except Exception:
+            children = []
+        document["children"] = [system_fingerprint_document(child) for child in children]
+    return document
+
+
+def _system_fingerprint(
+    system: Optional["SystemBase"],
+    *,
+    algorithm: str = FINGERPRINT_ALGORITHM,
+) -> dict[str, Any]:
+    """Deterministic fingerprint of ``system``.
+
+    ``algorithm`` selects the form of the ``hash`` field:
+    :data:`FINGERPRINT_ALGORITHM` (default) digests the canonical bytes of
+    :func:`system_fingerprint_document`, which carries parameter values;
+    :data:`FINGERPRINT_ALGORITHM_LEGACY` reproduces the old SHA-256 of
+    ``repr`` over type name + sorted parameter names
+    (:func:`_structural_fingerprint`), for comparison with a manifest
+    written before the canonical form.
 
     T-110-followup-stable-fingerprint: ``system_id`` (a per-process
     auto-incrementing counter assigned at ``LeafSystem`` construction
@@ -545,8 +744,16 @@ def _system_fingerprint(system: Optional["SystemBase"]) -> dict[str, Any]:
     except Exception:
         system_id_repr = None
     type_name = type(system).__name__
-    structural = _structural_fingerprint(system)
-    digest = hashlib.sha256(repr(structural).encode("utf-8")).hexdigest()
+    if algorithm == FINGERPRINT_ALGORITHM_LEGACY:
+        structural = _structural_fingerprint(system)
+        digest = hashlib.sha256(repr(structural).encode("utf-8")).hexdigest()
+    elif algorithm == FINGERPRINT_ALGORITHM:
+        digest = canonical_handle(system_fingerprint_document(system))
+    else:
+        raise ValueError(
+            f"unknown fingerprint algorithm {algorithm!r}; expected "
+            f"{FINGERPRINT_ALGORITHM!r} or {FINGERPRINT_ALGORITHM_LEGACY!r}"
+        )
     return {
         # Informational only — NOT folded into ``hash``. Useful for
         # diagnosing which leaf instance produced a given fingerprint
@@ -640,6 +847,11 @@ class ProvenanceManifest:
     across runs and across git commits (timestamp and git HEAD are
     deliberately excluded).
 
+    ``fingerprint_algorithm`` names the form of ``system["hash"]``:
+    :data:`FINGERPRINT_ALGORITHM` for a manifest computed by this
+    version, :data:`FINGERPRINT_ALGORITHM_LEGACY` for one loaded from a
+    file written before the canonical form (the field is absent there).
+
     The dataclass is frozen so a recorded manifest can't be silently
     mutated downstream.
     """
@@ -659,6 +871,7 @@ class ProvenanceManifest:
     git_head_commit_time: Optional[str] = None
     # T-110-followup-config-hash: deterministic run-identity hash.
     config_hash: str = ""
+    fingerprint_algorithm: str = FINGERPRINT_ALGORITHM
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -676,6 +889,7 @@ class ProvenanceManifest:
             "git_dirty": self.git_dirty,
             "git_head_commit_time": self.git_head_commit_time,
             "config_hash": self.config_hash,
+            "fingerprint_algorithm": self.fingerprint_algorithm,
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -703,6 +917,10 @@ class ProvenanceManifest:
             git_dirty=git_dirty,
             git_head_commit_time=data.get("git_head_commit_time"),
             config_hash=str(data.get("config_hash", "") or ""),
+            # Absent in files written before the canonical form.
+            fingerprint_algorithm=str(
+                data.get("fingerprint_algorithm") or FINGERPRINT_ALGORITHM_LEGACY
+            ),
         )
 
 
@@ -712,6 +930,7 @@ def compute_provenance(
     *,
     include_git: bool = True,
     timestamp: Optional[str] = None,
+    fingerprint_algorithm: str = FINGERPRINT_ALGORITHM,
 ) -> ProvenanceManifest:
     """Build a :class:`ProvenanceManifest` for ``system`` + ``options``.
 
@@ -729,6 +948,10 @@ def compute_provenance(
         timestamp: optional override (ISO-8601 string).  Defaults to the
             current UTC time.  Override is useful for deterministic
             tests.
+        fingerprint_algorithm: form of ``system["hash"]``; pass
+            :data:`FINGERPRINT_ALGORITHM_LEGACY` to recompute the old
+            ``sha256(repr(...))`` fingerprint for comparison with a
+            manifest written before the canonical form.
 
     Returns:
         A populated :class:`ProvenanceManifest`.
@@ -736,7 +959,7 @@ def compute_provenance(
     versions = _capture_versions()
     precision = _capture_precision_info()
     options_dict = _capture_options(options)
-    sys_fp = _system_fingerprint(system)
+    sys_fp = _system_fingerprint(system, algorithm=fingerprint_algorithm)
     if timestamp is None:
         timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
     # T-110-followup-git-revision: gather richer git metadata in a single
@@ -769,6 +992,7 @@ def compute_provenance(
         git_dirty=git_info.get("dirty"),
         git_head_commit_time=git_info.get("commit_time"),
         config_hash=config_hash,
+        fingerprint_algorithm=fingerprint_algorithm,
     )
 
 
