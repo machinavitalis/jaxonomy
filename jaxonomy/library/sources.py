@@ -776,17 +776,24 @@ class UniformRandomNumber(LeafSystem):
         self._shape = tuple(int(s) for s in shape) if shape else ()
         self._fold_in_batch_index = bool(fold_in_batch_index)
 
+        self._initial_low = float(low)
+        self._initial_high = float(high)
+        self.unseeded = seed is None
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
-        key = _jrandom.PRNGKey(int(seed))
-        key, subkey = _jrandom.split(key)
+        self.declare_discrete_state(
+            default_value=self.rng_state_for_seed(seed), as_array=False
+        )
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
+        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
         # Build initial sample with the same shape/dtype the update
         # function will produce, so the discrete-state pytree is
         # stable across periodic updates.
-        u0 = _jrandom.uniform(subkey, self._shape)
-        val0 = float(low) + (float(high) - float(low)) * u0
-        default_state = _PRNGState(key=key, val=val0)
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+        u0 = self._jrandom.uniform(subkey, self._shape)
+        val0 = self._initial_low + (self._initial_high - self._initial_low) * u0
+        return _PRNGState(key=key, val=val0)
 
     def _output(self, _time, state, *_inputs, **_parameters):
         return state.discrete_state.val
@@ -887,16 +894,21 @@ class PRBS(LeafSystem):
         self._jnp = _jnp
         self._fold_in_batch_index = bool(fold_in_batch_index)
 
+        self._initial_amplitude = float(amplitude)
+        self.unseeded = seed is None
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
-        key = _jrandom.PRNGKey(int(seed))
-        key, subkey = _jrandom.split(key)
-        bit0 = _jrandom.bernoulli(subkey, p=0.5)
+        self.declare_discrete_state(
+            default_value=self.rng_state_for_seed(seed), as_array=False
+        )
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
+        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        bit0 = self._jrandom.bernoulli(subkey, p=0.5)
         # Map {False, True} -> {-1.0, +1.0} as float.
-        sel0 = _jnp.where(bit0, 1.0, -1.0)
-        val0 = float(amplitude) * sel0
-        default_state = _PRNGState(key=key, val=val0)
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+        sel0 = self._jnp.where(bit0, 1.0, -1.0)
+        return _PRNGState(key=key, val=self._initial_amplitude * sel0)
 
     def _output(self, _time, state, *_inputs, **_parameters):
         return state.discrete_state.val
@@ -1047,18 +1059,23 @@ class BandLimitedNoise(LeafSystem):
         self._shape = tuple(int(s) for s in shape) if shape else ()
         self._fold_in_batch_index = bool(fold_in_batch_index)
 
+        self._initial_sigma = float(sigma)
+        self.unseeded = seed is None
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
-        key = _jrandom.PRNGKey(int(seed))
+        self.declare_discrete_state(
+            default_value=self.rng_state_for_seed(seed), as_array=False
+        )
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
         # The *initial* OU sample is drawn from the steady-state
         # distribution N(0, sigma^2): this avoids a transient spin-up
         # artefact at t=0 and makes the steady-state variance test pass
         # immediately.  Equivalent to the ``a = 0`` limit of the update.
-        key, subkey = _jrandom.split(key)
-        z0 = _jrandom.normal(subkey, self._shape)
-        x0 = float(sigma) * z0
-        default_state = _PRNGState(key=key, val=x0)
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        z0 = self._jrandom.normal(subkey, self._shape)
+        return _PRNGState(key=key, val=self._initial_sigma * z0)
 
     def _output(self, _time, state, *_inputs, **parameters):
         # Output is mean + x; gradients flow through ``mean`` directly
@@ -1479,18 +1496,21 @@ class RandomSource(LeafSystem):
         else:
             self._values_table = None
 
+        self.unseeded = seed is None
         if seed is None:
             seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
-        key = _jrandom.PRNGKey(int(seed))
+        self.declare_discrete_state(
+            default_value=self.rng_state_for_seed(seed), as_array=False
+        )
 
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
         # Build the initial sample using the *default* parameter values
         # captured at construction.  This keeps the discrete-state
         # pytree shape stable across periodic updates regardless of
         # later context-time parameter overrides.
-        key, subkey = _jrandom.split(key)
-        val0 = self._sample_initial(subkey)
-        default_state = _PRNGState(key=key, val=val0)
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        return _PRNGState(key=key, val=self._sample_initial(subkey))
 
     # ------------------------------------------------------------------ #
     # Per-distribution sampling                                          #

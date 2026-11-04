@@ -176,6 +176,32 @@ def test_white_noise_seeded_bit_exact():
     assert_bitwise_reproducible(run, label="Stochastic/WhiteNoise(seed=7)")
 
 
+def _job_seeded_run(seed):
+    """Two blocks that were given no seed of their own; only `seed=` reaches them."""
+    bld = jaxonomy.DiagramBuilder()
+    rn = bld.add(RandomNumber(dt=0.1, shape=(3,), name="rn"))
+    wn = bld.add(WhiteNoise(correlation_time=0.01, shape=(1,), name="wn"))
+    ri = bld.add(Integrator(jnp.zeros(3), name="ri"))
+    wi = bld.add(Integrator(jnp.zeros(1), name="wi"))
+    bld.connect(rn.output_ports[0], ri.input_ports[0])
+    bld.connect(wn.output_ports[0], wi.input_ports[0])
+    diagram = bld.build()
+    ctx = diagram.create_context()
+    opts = jaxonomy.SimulatorOptions(math_backend="jax", max_major_steps=100)
+    res = jaxonomy.simulate(diagram, ctx, (0.0, 0.5), options=opts, seed=seed)
+    return (
+        res.context[ri.system_id].continuous_state,
+        res.context[wi.system_id].continuous_state,
+    )
+
+
+def test_job_seed_reaches_unseeded_blocks_bit_exact():
+    """simulate(seed=N) makes unseeded random blocks reproducible."""
+    assert_bitwise_reproducible(
+        lambda: _job_seeded_run(2024), label="Stochastic/job seed=2024"
+    )
+
+
 # ── simulate_batch — both execution paths ───────────────────────────────────
 
 

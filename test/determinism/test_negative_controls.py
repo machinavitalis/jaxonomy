@@ -116,3 +116,13 @@ def test_negative_white_noise_seed_changes_output():
     assert_not_bitwise_equal(
         lambda: run(7), lambda: run(11), label="wn_seed_changes_output",
     )
+
+
+def test_negative_job_seed_changes_output():
+    """simulate(seed=1) vs seed=2 must change unseeded random blocks' output."""
+    from .test_determinism_coverage import _job_seeded_run
+
+    assert_not_bitwise_equal(
+        lambda: _job_seeded_run(1), lambda: _job_seeded_run(2),
+        label="job_seed_changes_output",
+    )

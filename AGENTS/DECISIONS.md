@@ -23,6 +23,66 @@ format.
 
 <!-- Newest first. When adding, insert above existing entries. -->
 
+## DEC-034: One job seed; each unseeded random block derives its seed from it and its id
+
+**Status**: Accepted
+
+### Context
+
+A random block built with `seed=None` drew a seed from `numpy.random`, so two
+runs of one model differed, which the determinism contract (CONTEXT.md
+invariant 5) cannot cover. A service that must reproduce a run needs one
+integer to fix it.
+
+### Decision
+
+`simulate(..., seed=N)` replaces the initial random state of every random
+block that has no seed of its own with one derived from `N` and the block's
+id. A block the author seeded keeps its seed. `require_seed=True` refuses a
+run that would still draw from `numpy.random`. Without either, nothing
+changes (the interactive path keeps a fresh draw per context).
+
+The block seed is the first four bytes, little-endian, of the BLAKE2b-256
+digest of the canonical JSON `{"index": <id>, "scope": "block", "seed": N}`
+(`simulation/canonical.py`). The id is the block's model-document id
+(`ui_id`, else what the exporter derives from the name path), joined with
+`/` through groups, so a diagram and its exported, reloaded copy draw the
+same streams and renaming a loaded block moves nothing.
+
+### Rationale
+
+- Four bytes: `jax.random.PRNGKey(seed)` differs for a seed of 2**32 or more
+  between `jax_enable_x64` on and off; a seed must not depend on precision.
+- The digest is pinned to BLAKE2b-256, not "BLAKE3 where importable": the
+  algorithm decides the seed, so it cannot vary with what a host has
+  installed. `blake3` is not a dependency (see KNOWN_GAPS, provenance
+  fingerprint); switching changes every derived seed and is a major change.
+- The held output of each sample-and-hold port is refreshed after the state
+  is replaced; otherwise the solver's first step estimate sees the discarded
+  draw.
+
+### Alternatives considered
+
+- The job seed overrides explicit block seeds: rejected, it silently ignores
+  a deliberate pin and cannot express a frozen disturbance next to varying
+  ones.
+- A seed field on `Context`: rejected, a context is created before the seed
+  is known and every runner would have to carry it; the discrete state
+  already is where a block's key lives.
+
+### Consequences
+
+`simulate_batch` and the other runners take no `seed`; `seed_context` seeds a
+context for them. An `MLP` block's initial weights are not a stream and are
+not reached (KNOWN_GAPS, job-level seeding).
+
+### References
+
+`jaxonomy/simulation/seeding.py`, `test/simulation/test_job_seed.py`,
+`test/determinism/POLICY.md`.
+
+---
+
 ## DEC-032: FMU import dispatches per-port at step time, batched per type
 
 **Status**: Accepted

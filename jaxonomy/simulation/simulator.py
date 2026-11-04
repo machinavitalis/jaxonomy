@@ -52,6 +52,7 @@ from ..framework import (
 from ..framework.diagram import Diagram
 from .. import backend
 from .errors import remap_simulation_errors
+from .seeding import apply_seed, check_job_seed, find_random_blocks, require_seeded
 from .zero_crossing_handler import (
     ZeroCrossingHandler,
     guard_interval_start,
@@ -862,6 +863,8 @@ def simulate(
     flatten: bool = False,
     *,
     tspan: tuple[float, float] = None,
+    seed: int = None,
+    require_seed: bool = False,
 ) -> SimulationResults:
     """Simulate the hybrid dynamical system defined by `system`.
 
@@ -948,6 +951,20 @@ def simulate(
             buffer_length``) fills mid-run, the series is kept at reduced
             resolution (uniform decimation, still spanning the whole run) and
             a ``UserWarning`` recommends a larger ``buffer_length``.
+        seed (int): The job seed, a Python integer in ``[0, 2**63 - 1]``. Each
+            random block that was not given a seed of its own (``seed=None``,
+            which otherwise draws one from ``numpy.random``) starts from a
+            seed derived from this one and the block's id, so the run is a
+            function of the model and this integer: the same seed gives
+            bit-identical outputs, a different seed different noise. A block
+            seeded by its author keeps its seed. See
+            :mod:`jaxonomy.simulation.seeding` for the derivation.
+        require_seed (bool): Refuse to run, with
+            :class:`~jaxonomy.simulation.seeding.UnseededRandomBlockError`,
+            when no ``seed`` is given and a random block would draw its seed
+            from ``numpy.random``. Services that must reproduce a run set
+            this; the default ``False`` keeps the interactive behaviour of
+            a fresh draw per context.
 
     Returns:
         SimulationResults: A named tuple containing the recorded signals
@@ -975,6 +992,14 @@ def simulate(
 
         Set ``SimulatorOptions(reuse_compiled_kernel=False)`` to opt out per
         call, or call :func:`clear_simulate_cache` to drop the memo.
+
+        Precision is one per process at a time. ``SimulatorOptions(precision=
+        "float32")`` or ``"float64"`` sets JAX's process-wide ``jax_enable_x64``
+        flag for the duration of the call and restores it afterwards; it is
+        not scoped to the call. Another thread running JAX, or a second
+        ``simulate`` at a different precision, sees the flag change under it.
+        Run simulations that need different precisions one after another, or
+        in separate processes.
     """
 
     # Backward-compatibility shim: accept legacy `tspan` keyword argument.
@@ -1013,10 +1038,23 @@ def simulate(
         if isinstance(system, Diagram):
             detect_rate_mismatches(system, on_mismatch=_rate_check)
 
+    # Random blocks are found on the tree as built: flattening re-parents the
+    # leaves, and a block's id is derived from where it sits in that tree.
+    random_blocks = []
+    if seed is not None:
+        seed = check_job_seed(seed)
+    if seed is not None or require_seed:
+        random_blocks = find_random_blocks(system)
+        if seed is None:
+            require_seeded(random_blocks)
+
     # Optionally flatten nested Diagrams to a single depth for reduced overhead.
     if flatten and isinstance(system, Diagram):
         system = flatten_diagram(system)
         context = system.create_context(time=t_span[0])
+
+    if seed is not None:
+        context = apply_seed(random_blocks, context, seed)
 
     # Opt-in initial-consistency projection: a caller-supplied context
     # whose algebraic entries are stale (e.g. after

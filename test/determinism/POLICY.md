@@ -34,8 +34,10 @@ the reference test matrix:
 - Hybrid CT + DT systems.
 - Systems with zero-crossing events and mode transitions.
 - Acausal DAE systems solved by BDF with a mass matrix.
-- Systems containing stochastic blocks (`RandomNumber`, `WhiteNoise`)
-  **when an explicit seed is provided**.
+- Systems containing stochastic blocks (`RandomNumber`, `WhiteNoise`, the
+  stochastic sources) **when an explicit seed is provided**: a seed on each
+  block, or one job seed, `simulate(..., seed=N)`, from which every block
+  that has no seed of its own derives one.
 - Ensembles run through `simulate_batch` / `jax.vmap`.
 - `StateMachineBuilder`-constructed blocks.
 
@@ -64,9 +66,15 @@ rather than asserting bit-exactness.
 
 ### Unseeded stochastic blocks
 
-`RandomNumber(seed=None)` and `WhiteNoise(seed=None)` are **not**
-reproducible — they consume system entropy at context creation. The test
-suite uses explicit seeds.
+A random block built with `seed=None` (`RandomNumber`, `WhiteNoise`,
+`UniformRandomNumber`, `PRBS`, `BandLimitedNoise`, `RandomSource`) draws
+its seed from `numpy.random` when its context is created, so a run is **not**
+reproducible unless `simulate(..., seed=N)` is given (the block's seed is then
+derived from `N` and the block's id) or the block is seeded by hand. A caller
+that must reproduce a run passes `require_seed=True`, which refuses to run
+when neither holds. The default stays the interactive convenience: no seed, a
+fresh draw per context. The blocks that are not covered are listed in
+`KNOWN_GAPS.md`.
 
 ### External I/O and wall-clock
 

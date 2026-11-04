@@ -34,6 +34,67 @@ def test_list_blocks_returns_valid_json():
     assert len(data["blocks"]) > 0
 
 
+def _listed_kinds() -> dict[str, dict]:
+    return {entry["kind"]: entry for entry in json.loads(list_blocks())["blocks"]}
+
+
+def test_list_blocks_returns_the_kinds_the_strict_loader_accepts():
+    from jaxonomy.dashboard.serialization.block_interface import STRICT_KINDS
+
+    assert set(_listed_kinds()) == set(STRICT_KINDS)
+
+
+def test_list_blocks_names_kinds_not_python_classes():
+    kinds = _listed_kinds()
+    assert "core.Gain" in kinds
+    assert "Gain" not in kinds
+    assert all(kind.startswith(("core.", "acausal.", "quanser.")) for kind in kinds)
+    assert kinds["core.Gain"]["doc"]
+
+
+def test_list_blocks_includes_the_acausal_blocks():
+    kinds = _listed_kinds()
+    for domain in ("electrical", "hydraulic", "rotational", "thermal", "translational"):
+        assert any(k.startswith(f"acausal.{domain}.") for k in kinds), domain
+    assert "acausal.electrical.Resistor" in kinds
+
+
+def test_list_blocks_leaves_out_what_the_strict_loader_refuses():
+    kinds = _listed_kinds()
+    for refused in ("core.PythonScript", "core.CustomLeafSystem", "core.StateMachine"):
+        assert refused not in kinds
+
+
+def test_list_blocks_marks_legacy_aliases():
+    kinds = _listed_kinds()
+    assert kinds["core.CosineWave"]["alias"] is True
+    assert "alias" not in kinds["core.SineWave"]
+
+
+def test_every_kind_a_model_uses_is_listed():
+    document = json.loads(build_and_serialize_simple_model())
+    used = {node["type"] for node in document["diagram"]["nodes"]}
+    assert used <= set(_listed_kinds())
+
+
+def test_list_blocks_points_only_at_tools_that_exist():
+    import re
+
+    from jaxonomy.mcp.tools import analysis_tools, model_tools, simulate_tools
+
+    doc = list_blocks.__doc__
+    assert "create_diagram" not in doc
+    tools = {
+        name
+        for module in (model_tools, simulate_tools, analysis_tools)
+        for name in vars(module)
+    }
+    for name in re.findall(r"\b[a-z]+_[a-z_]+\b", doc):
+        if name in ("list_blocks",):
+            continue
+        assert name in tools, f"{name} is mentioned but is not a tool"
+
+
 def test_validate_valid_model():
     model_json = build_and_serialize_simple_model()
     result = validate_model(model_json)

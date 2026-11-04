@@ -248,13 +248,13 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 128 of the 143 registered kinds round-trip through
+  registry, and 137 of the 145 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 125 kinds and refuses the 18
+  deterministic; the strict loader accepts 127 kinds and refuses the 18
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`)
 - **What doesn't**:
@@ -276,13 +276,14 @@ Each entry has the same shape:
     diagram was built exports as the parameter's own name (`"gain"`)
     rather than its value; an acausal component's replaced value does
     export
-  - `Mux` and `Demux` (the stack-semantics blocks) have no JSON kind;
-    `core.Mux` and `core.Demux` are `Multiplexer` and `Demultiplexer`.
-    They export as `core.CustomLeafSystem`, which only the permissive
-    loader accepts
-  - ROS 2 blocks export under their kinds but with `msg_type` as a
-    Python class rather than the `pkg/msg/Type` string the loader
-    expects, so they do not load back
+  - eight registered kinds do not round-trip, each with its reason in the
+    conformance test: two legacy aliases (`core.CosineWave`,
+    `acausal.electrical.BLDC`), the `core.CustomLeafSystem` fallback, the
+    Kalman filters built from Python callables, a `ModelicaFMU` built with
+    pythonfmu (one instance per process), `PyTwin` and `QuanserHAL`
+  - the MCP tools (`validate_model`, `run_simulation`, ...) load
+    documents with `load_model`, which runs code from the document;
+    `list_blocks` lists the kinds `load_model_strict` accepts
   - `load_model_strict` refuses `core.StateMachine` nodes (guards and
     actions are Python source it would have to evaluate),
     `core.ReferenceSubmodel` nodes (registered submodels come from the
@@ -296,6 +297,53 @@ Each entry has the same shape:
   the rest; author state machines with `StateMachineBuilder`; inline
   reference submodels as groups and write literal values before sending
   a document to the strict loader
+
+### Job-level seeding
+
+- **Area**: `simulate(..., seed=)`, `jaxonomy.simulation.seeding`
+- **Status**: partial
+- **What works**: one job seed reaches every random block built without a
+  seed of its own (`RandomNumber`, `WhiteNoise`, `UniformRandomNumber`,
+  `PRBS`, `BandLimitedNoise`, `RandomSource`); the same seed gives
+  bit-identical outputs and `require_seed=True` refuses a run that would
+  draw from `numpy.random`
+  (`test/simulation/test_job_seed.py`, `test/determinism/`)
+- **What doesn't**:
+  - `simulate_batch`, `simulate_distributed` and `Simulator.advance_to`
+    take no `seed`; `seed_context(system, context, seed)` seeds a context
+    for them
+  - the initial weights of an `MLP` block built without `seed` or
+    `file_name` are drawn from `numpy.random` when the block is built, so
+    the job seed does not reach them and `require_seed` does not refuse
+    them
+  - a block seeded by its author keeps its seed whatever the job seed
+    is, and `PRBSLFSR` (default seed 1) is always seeded
+  - a block's id for the derivation is its model-document id where it has
+    one, otherwise the id the exporter would write; a diagram built in
+    Python with reference submodels draws other streams than its exported
+    and reloaded copy, because the document names a submodel's blocks by
+    the submodel's path
+  - block seeds are the first four bytes of a BLAKE2b-256 digest of the
+    canonical JSON of `{"index", "scope", "seed"}`, not BLAKE3 (see
+    "Provenance fingerprint"): moving to BLAKE3 changes every derived
+    seed; four bytes because a `jax.random.PRNGKey` seed of 2**32 or
+    more differs with `jax_enable_x64`
+  - randomness inside a `CustomPythonBlock` or a user `LeafSystem` that
+    does not come from a block's key is outside the contract
+- **Workaround**: pass `seed=` to the blocks the list above leaves out,
+  or load the weights from a file
+
+### Precision is process-wide while `simulate` runs
+
+- **Area**: `SimulatorOptions(precision=...)`
+- **Status**: known limitation
+- **What works**: `precision="float32"` or `"float64"` runs the call at
+  that precision and restores the previous setting afterwards
+- **What doesn't**: the setting is JAX's process-wide `jax_enable_x64`
+  flag, not scoped to the call: another thread running JAX, or a second
+  `simulate` at a different precision, sees it change
+- **Workaround**: run simulations at different precisions one after
+  another, or in separate processes
 
 ### Backends
 

@@ -150,20 +150,30 @@ class RandomNumber(LeafSystem):
 
         if hasattr(self, "_explicit_key"):
             key = self._explicit_key
+            self.unseeded = False
         else:
+            self.unseeded = seed is None
             key = random.PRNGKey(
                 np.random.randint(0, 2**32, dtype=np.int64) if seed is None else seed
             )
 
+        self.declare_discrete_state(
+            default_value=self._initial_state(key), as_array=False
+        )
+
+    def _initial_state(self, key):
         # The discrete state is a tuple of (key, val) pairs.  Because of the way that
         # JAX maintains RNG state, we need to keep track of the key as well as the
         # most recently generated value.
         key, subkey = random.split(key)
-        default_state = self.RNGState(
+        return self.RNGState(
             key=key,
             val=self.rng(subkey),  # Initial random number with the right data type
         )
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
+        return self._initial_state(random.PRNGKey(int(seed)))
 
     def _output(self, _time, state, *_inputs, **_parameters):
         return state.discrete_state.val
@@ -297,17 +307,27 @@ class WhiteNoise(LeafSystem):
         # output signal is reconstructed from the samples using a sinc interpolation.
         if hasattr(self, "_explicit_key"):
             key = self._explicit_key
+            self.unseeded = False
         else:
+            self.unseeded = seed is None
             seed = (
                 np.random.randint(0, 2**32, dtype=np.int64) if seed is None else int(seed)
             )
             key = random.PRNGKey(int(seed))
+        self.declare_discrete_state(
+            default_value=self._initial_state(key), as_array=False
+        )
+
+    def _initial_state(self, key):
         key, subkey = random.split(key)
-        default_state = self.RNGState(
+        return self.RNGState(
             key=key,
             samples=self.sample(subkey, shape=(self.N, *self.shape)),
         )
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
+        return self._initial_state(random.PRNGKey(int(seed)))
 
     def sample(self, key, shape):
         return jnp.sqrt(self.noise_power) * self.rng(key, shape)

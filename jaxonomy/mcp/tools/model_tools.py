@@ -3,7 +3,6 @@
 import json
 import traceback
 
-from jaxonomy.framework import LeafSystem
 from jaxonomy.mcp._helpers import collect_blocks
 from jaxonomy.mcp.server import mcp
 
@@ -11,30 +10,27 @@ from jaxonomy.mcp.server import mcp
 @mcp.tool()
 def list_blocks() -> str:
     """
-    List all available block types in the Jaxonomy library.
+    List the block kinds a model document may use.
 
-    Returns JSON with block names, descriptions, and
-    key parameters.
-
-    Use this before create_diagram to know what blocks
-    are available.
+    Returns JSON with one entry per kind: the `kind` string that goes in a
+    node's `type` field (for example `core.Gain` or
+    `acausal.electrical.Resistor`) and the first line of the block's
+    description. These are the kinds the strict loader accepts, so a model
+    built from them can be passed to validate_model, explain_model,
+    run_simulation and linearize_model. An entry marked `alias` is a legacy
+    spelling that loads as another block.
     """
     try:
-        from jaxonomy import library
+        from jaxonomy.dashboard.serialization import block_interface
 
         blocks = []
-        for name in sorted(dir(library)):
-            if name.startswith("_"):
-                continue
-            obj = getattr(library, name, None)
-            if not isinstance(obj, type):
-                continue
-            if not issubclass(obj, LeafSystem):
-                continue
-            if obj is LeafSystem:
-                continue
-            doc = (obj.__doc__ or "").strip().split("\n")[0] if obj.__doc__ else ""
-            blocks.append({"name": name, "doc": doc})
+        for kind in sorted(block_interface.STRICT_KINDS):
+            cls = block_interface.class_for_kind(kind)
+            doc = ((cls.__doc__ or "").strip().split("\n")[0]) if cls else ""
+            entry = {"kind": kind, "doc": doc}
+            if cls is None:
+                entry["alias"] = True
+            blocks.append(entry)
         return json.dumps({"blocks": blocks}, indent=2)
     except Exception as e:
         return json.dumps({"error": str(e), "traceback": traceback.format_exc()})

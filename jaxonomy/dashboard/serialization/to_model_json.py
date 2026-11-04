@@ -25,6 +25,8 @@ import logging
 import warnings
 from uuid import NAMESPACE_OID, uuid5
 
+import numpy as np
+
 from jaxonomy.dashboard.serialization.model_json import (
     Configuration,
     Diagram,
@@ -45,6 +47,7 @@ from jaxonomy.dashboard.serialization.from_model_json import CURRENT_SCHEMA_VERS
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.acausal.acausal_compiler import AcausalSystem
 from jaxonomy.acausal.component_library.base import SymKind
+from jaxonomy.library.ros2 import _attr2name
 from jaxonomy.framework import (
     Diagram as JaxonomyDiagram,
     Parameter as SystemParameter,
@@ -54,15 +57,19 @@ from jaxonomy.framework import (
 from jaxonomy.library import (
     CustomJaxBlock,
     Demultiplexer,
+    Demux,
     PyTorch,
     TensorFlow,
     IOPort,
     PID,
     ReduceBlock,
     ReferenceSubdiagram,
+    Ros2Publisher,
+    Ros2Subscriber,
     StateMachine,
     TransferFunction,
     TransferFunctionDiscrete,
+    VideoSink,
 )
 
 logger = logging.getLogger(__name__)
@@ -87,6 +94,8 @@ _PARAM_NAME_MAP = {
 
 _NODE_NAMESPACE = uuid5(NAMESPACE_OID, "jaxonomy.model_json.node")
 
+_VIDEO_SINK_DIRECTORY = "artifacts/"
+
 
 class IOPortExportError(Exception):
     pass
@@ -98,6 +107,10 @@ class StateMachineExportError(Exception):
 
 class AcausalExportError(Exception):
     """A compiled acausal network cannot be written as component nodes."""
+
+
+class Ros2ExportError(Exception):
+    """A ROS 2 block's message type cannot be written as ``package/msg/Type``."""
 
 
 def _derive_uuid(*path: str) -> str:
@@ -156,6 +169,34 @@ def _api_parameter(value) -> Parameter:
     return Parameter(value=str(value), is_string=is_string)
 
 
+def _ros2_msg_type(block) -> str:
+    """The ``package/msg/Type`` string the loader resolves a message class from.
+
+    A ROS 2 Python message class lives in ``<package>.msg._<name>`` and is
+    re-exported from ``<package>.msg``.
+    """
+    msg_type = block.msg_type
+    package, sep, _ = msg_type.__module__.partition(".msg")
+    if not sep or not package:
+        raise Ros2ExportError(
+            f"{block.name_path_str}: {msg_type.__module__}.{msg_type.__qualname__} "
+            "is not a ROS 2 message class (expected <package>.msg.<Type>)"
+        )
+    return f"{package}/msg/{msg_type.__name__}"
+
+
+def _ros2_port_parameters(block) -> dict[str, dict[str, Parameter]]:
+    """Each port's message field and data type, which is where the loader reads
+    them from: the block's ``fields`` map in port order."""
+    return {
+        _attr2name(field): {
+            "field_name": Parameter(value=field, is_string=True),
+            "dtype": Parameter(value=np.dtype(dtype).name, is_string=True),
+        }
+        for field, dtype in block.fields.items()
+    }
+
+
 def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     """Parse parameters of a jaxonomy block to a Jaxonomy-compatible format"""
 
@@ -193,6 +234,22 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     for k, p in all_parameters.items():
         params[_param_name(block, k)] = _api_parameter(p)
 
+    if isinstance(block, VideoSink):
+        # The loader puts a sink's file under `artifacts/`; writing the prefix
+        # back would stack another one on every load.
+        name = params["file_name"].value
+        if name.startswith(_VIDEO_SINK_DIRECTORY):
+            params["file_name"] = Parameter(
+                value=name[len(_VIDEO_SINK_DIRECTORY):], is_string=True
+            )
+
+    if isinstance(block, (Ros2Publisher, Ros2Subscriber)):
+        # The message class and the field map are not literals: the first is a
+        # name, the second lives on the ports.
+        del params["fields"]
+        params["msg_type"] = Parameter(value=_ros2_msg_type(block), is_string=True)
+        params["dt"] = _api_parameter(block.dt)
+
     return params
 
 
@@ -216,14 +273,16 @@ def _jaxonomy_to_model_iports(node: SystemBase) -> list[dict]:
     """Parse input ports of a Jaxonomy block to a Jaxonomy-compatible format"""
     dyn_blocks = (ReduceBlock, PyTorch, TensorFlow)
     kind = "dynamic" if isinstance(node, dyn_blocks) else "static"
-    return _jaxonomy_to_model_ports(node.input_ports, kind)
+    params = _ros2_port_parameters(node) if isinstance(node, Ros2Publisher) else None
+    return _jaxonomy_to_model_ports(node.input_ports, kind, params)
 
 
 def _jaxonomy_to_model_oports(node: SystemBase) -> list[dict]:
     """Parse input ports of a Jaxonomy block to a Jaxonomy-compatible format"""
-    dyn_blocks = (Demultiplexer, CustomJaxBlock, PyTorch, TensorFlow)
+    dyn_blocks = (Demultiplexer, Demux, CustomJaxBlock, PyTorch, TensorFlow)
     kind = "dynamic" if isinstance(node, dyn_blocks) else "static"
-    return _jaxonomy_to_model_ports(node.output_ports, kind)
+    params = _ros2_port_parameters(node) if isinstance(node, Ros2Subscriber) else None
+    return _jaxonomy_to_model_ports(node.output_ports, kind, params)
 
 
 def _get_block_type(node: SystemBase) -> str:

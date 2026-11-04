@@ -47,6 +47,12 @@ from .provenance import (
     ResultsWithProvenance,
     verify_manifest,
 )
+from .seeding import (
+    derive_block_seed,
+    seed_context,
+    unseeded_random_blocks,
+    UnseededRandomBlockError,
+)
 from .types import (
     ResultsOptions,
     SimulationResults,
@@ -63,6 +69,7 @@ __all__ = [
     "compute_constraint_residual",
     "compute_provenance",
     "constraint_residual_norm",
+    "derive_block_seed",
     "estimate_max_major_steps",
     "event_time_gradient",
     "event_time_jacobian",
@@ -80,6 +87,7 @@ __all__ = [
     "ResultsOptions",
     "ResultsMode",
     "ResultsWithProvenance",
+    "seed_context",
     "SimulationError",
     "SimulationResults",
     "simulate",
@@ -93,6 +101,8 @@ __all__ = [
     "simulate_with_event_time_grad",
     "Simulator",
     "SimulatorOptions",
+    "unseeded_random_blocks",
+    "UnseededRandomBlockError",
     "verify_manifest",
     "vmap_event_time_gradient",
     "vmap_event_times_gradient",

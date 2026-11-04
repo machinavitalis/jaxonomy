@@ -129,6 +129,12 @@ notebooks — prefer those over guessing an API.
 - **Differentiability is the default and the point.** If a construct would
   break gradients (Python-side branching on traced values, in-place mutation),
   reach for the block/pattern that preserves them.
+- **Random blocks are not reproducible unless seeded.** A `RandomNumber`,
+  `WhiteNoise` or stochastic source built without `seed=` draws one from
+  `numpy.random`, so two runs differ. Pass `seed=N` to `simulate` to fix every
+  such block from one integer (`simulate(..., seed=7)`: same `N`, same
+  bits), or `require_seed=True` to refuse a run that is not fixed. A block
+  given its own `seed=` keeps it.
 
 ## Common pitfalls & idioms
 

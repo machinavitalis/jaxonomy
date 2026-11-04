@@ -71,7 +71,7 @@ agent what it has to work with.
 
 | Tool | What it does |
 |---|---|
-| `list_blocks` | Catalogue of available library block types, with descriptions and key parameters. |
+| `list_blocks` | The block kinds a model document may use (`core.Gain`, `acausal.electrical.Resistor`, …), each with a one-line description. These are the kinds the strict loader accepts. |
 | `validate_model` | Checks a model JSON for structural and validation problems; returns `valid`, `errors`, `warnings`. |
 | `explain_model` | Plain-English description of a model's blocks, parameters, and signal flow. |
 | `run_simulation` | Runs a simulation over `[t_start, t_stop]`, recording named signals (e.g. `integrator.out_0`). Selectable `jax` or `numpy` backend. |

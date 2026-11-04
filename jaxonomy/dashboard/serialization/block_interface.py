@@ -142,6 +142,15 @@ def DemuxBlock(block_spec, **kwargs):
     )
 
 
+@_loads(library.Demux)
+def StackDemuxBlock(block_spec, **kwargs):
+    n_out = len(block_spec.outputs)
+    return _wrap(library.Demux)(
+        n_out,
+        **kwargs,
+    )
+
+
 @_loads(library.Stack)
 def StackBlock(block_spec, axis, **kwargs):
     n_in = len(block_spec.inputs)
@@ -1271,6 +1280,8 @@ _fcn_map = MappingProxyType(
         "core.Slice": _wrap(library.Slice),
         "core.SquareRoot": _wrap(library.SquareRoot),
         "core.Stack": StackBlock,
+        "core.StackDemux": StackDemuxBlock,
+        "core.StackMux": _wrap_reducer(library.Mux),
         "core.StateMachine": StateMachineBlock,
         "core.StateSpace": StateSpaceBlock,
         "core.Step": _wrap(library.Step),
@@ -1387,6 +1398,13 @@ def kind_for_class(block_cls: type) -> str | None:
 
 def registered_kinds() -> list[str]:
     return list(_fcn_map)
+
+
+def class_for_kind(kind: str) -> type | None:
+    """The block class the loader builds for ``kind``; ``None`` for a legacy
+    alias, which has no class of its own."""
+    classes = getattr(_fcn_map[kind], "block_classes", ())
+    return classes[0] if classes else None
 
 
 # Kinds the strict loader (from_model_json.load_model_strict) accepts: blocks

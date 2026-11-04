@@ -24,6 +24,10 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shutil
+import sys
+import types
+from unittest import mock
 
 import jax.numpy as jnp
 import numpy as np
@@ -67,15 +71,11 @@ CANNOT_ROUND_TRIP: dict[str, str] = {
         "built from Python callables (forward/observation); the JSON form "
         "needs a registered plant submodel"
     ),
-    "core.ModelicaFMU": "needs an FMU binary built for the host",
-    "core.PyTorch": "needs a saved TorchScript model file",
-    "core.TensorFlow": "needs a TensorFlow SavedModel directory",
+    "core.ModelicaFMU": (
+        "an FMU built with pythonfmu allows one instance per process, and the "
+        "round trip holds three; no other FMU is shipped to test with"
+    ),
     "core.PyTwin": "needs pytwin and a .twin file",
-    "core.VideoSink": "needs OpenCV and writes a video file",
-    "core.VideoSource": "needs OpenCV and a video file",
-    "core.Ros2Publisher": "needs rclpy and a ROS 2 message type",
-    "core.Ros2Subscriber": "needs rclpy and a ROS 2 message type",
-    "core.SINDy": "needs a training data file or a pretrained model",
     "quanser.QuanserHAL": "hardware I/O (Quanser QLabs or a physical Qube)",
 }
 
@@ -633,6 +633,8 @@ FACTORIES = _single_kinds({
     "core.Slice": (lambda: library.Slice(slice_="[0:1]", name="blk")),
     "core.SquareRoot": (lambda: library.SquareRoot(name="blk")),
     "core.Stack": (lambda: library.Stack(2, axis=0, name="blk")),
+    "core.StackDemux": (lambda: library.Demux(3, name="blk")),
+    "core.StackMux": (lambda: library.Mux(3, name="blk")),
     "core.StateMachine": _state_machine,
     "core.StateSpace": (lambda: library.LTISystem(_A, _B, _C, _D, name="blk")),
     "core.Step": (lambda: library.Step(step_time=0.5, name="blk")),
@@ -652,6 +654,123 @@ FACTORIES = _single_kinds({
     "core.ZeroOrderHold": (lambda: library.ZeroOrderHold(dt=0.05, name="blk")),
     "quanser.QubeServoModel": (lambda: library.QubeServoModel(name="blk")),
 })
+# ROS 2 is not installed here, and the blocks only touch `rclpy` when a node is
+# made. A stand-in `rclpy` and a message package in the shape ROS 2 generates
+# (`<package>.msg._<name>.<Type>`, re-exported from `<package>.msg`) let the
+# exporter and the loader run against the real block classes.
+
+
+class _Pose:
+    pass
+
+
+_Pose.__module__ = "fake_ros_msgs.msg._pose"
+_Pose.__name__ = "Pose"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _fake_ros2():
+    from jaxonomy.library import ros2
+
+    package = types.ModuleType("fake_ros_msgs")
+    messages = types.ModuleType("fake_ros_msgs.msg")
+    messages.Pose = _Pose
+    package.msg = messages
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(sys.modules, "fake_ros_msgs", package)
+        patch.setitem(sys.modules, "fake_ros_msgs.msg", messages)
+        patch.setattr(ros2, "rclpy", mock.MagicMock())
+        patch.setattr(block_interface, "try_import", lambda name: object())
+        yield
+
+
+def _ros2_publisher(tmp_path):
+    return _wire(
+        library.Ros2Publisher(
+            dt=0.05,
+            topic="/cmd_vel",
+            msg_type=_Pose,
+            # numpy type names, the form a document holds
+            fields={"linear.x": "float64", "angular.z": "float64", "count": "int64"},
+            name="blk",
+        ),
+        "core.Ros2Publisher",
+    )
+
+
+def _ros2_subscriber(tmp_path):
+    return _wire(
+        library.Ros2Subscriber(
+            dt=0.05,
+            topic="/pose",
+            msg_type=_Pose,
+            fields={"x": "float64", "theta": "float64", "moving": "bool"},
+            read_before_start=False,
+            name="blk",
+        ),
+        "core.Ros2Subscriber",
+    )
+
+
+def _pytorch(tmp_path):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "linear.pt"
+    torch.jit.script(torch.nn.Linear(2, 1)).save(str(path))
+    return _wire(library.PyTorch(file_name=str(path), name="torch"), "core.PyTorch")
+
+
+def _tensorflow(tmp_path):
+    tf = pytest.importorskip("tensorflow")
+    inputs = tf.keras.Input(shape=(2,))
+    model = tf.keras.Model(inputs, tf.keras.layers.Dense(1)(inputs))
+    model.export(str(tmp_path / "saved_model"))
+    archive = shutil.make_archive(
+        str(tmp_path / "saved_model"), "zip", str(tmp_path / "saved_model")
+    )
+    return _wire(library.TensorFlow(file_name=archive, name="tf"), "core.TensorFlow")
+
+
+def _video_sink(tmp_path):
+    pytest.importorskip("cv2")
+    # The loader puts a sink's file under artifacts/; build it the way a load does.
+    return _wire(
+        library.VideoSink(dt=0.1, file_name="artifacts/out", name="sink"),
+        "core.VideoSink",
+    )
+
+
+def _video_source(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    path = tmp_path / "in.mp4"
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (8, 8)
+    )
+    for _ in range(3):
+        writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
+    writer.release()
+    return _wire(library.VideoSource(file_name=str(path), name="src"), "core.VideoSource")
+
+
+def _sindy(tmp_path):
+    pytest.importorskip("pysindy")
+    t = np.linspace(0.0, 2.0, 41)
+    csv = tmp_path / "decay.csv"
+    csv.write_text(
+        "t,x\n" + "\n".join(f"{a},{np.exp(-a)}" for a in t) + "\n"
+    )
+    return _wire(
+        library.Sindy(
+            file_name=str(csv),
+            header_as_first_row=True,
+            state_columns="x",
+            time_column="t",
+            has_control_input=False,
+            name="sindy",
+        ),
+        "core.SINDy",
+    )
+
+
 FACTORIES.update({
     "core.DataSource": _data_source,
     "core.Inport": _ioports,
@@ -659,6 +778,13 @@ FACTORIES.update({
     "core.ONNX": _onnx,
     "core.Outport": _ioports,
     "core.PythonScript": _python_script,
+    "core.Ros2Publisher": _ros2_publisher,
+    "core.Ros2Subscriber": _ros2_subscriber,
+    "core.PyTorch": _pytorch,
+    "core.SINDy": _sindy,
+    "core.TensorFlow": _tensorflow,
+    "core.VideoSink": _video_sink,
+    "core.VideoSource": _video_source,
 })
 FACTORIES.update(_ACAUSAL_FACTORIES)
 
@@ -669,6 +795,7 @@ FACTORIES.update(_ACAUSAL_FACTORIES)
 
 _KINDS = sorted(block_interface._fcn_map)
 _RESULTS: dict[str, bool] = {}
+_UNVERIFIED: dict[str, str] = {}
 
 
 def _dumps(diagram) -> str:
@@ -726,7 +853,11 @@ def _same_value(a, b) -> bool:
 def test_kind_round_trips(kind, tmp_path):
     if kind in CANNOT_ROUND_TRIP:
         pytest.skip(CANNOT_ROUND_TRIP[kind])
-    diagram, expected = FACTORIES[kind](tmp_path)
+    try:
+        diagram, expected = FACTORIES[kind](tmp_path)
+    except pytest.skip.Exception as skipped:
+        _UNVERIFIED[kind] = str(skipped)
+        raise
     assert kind in expected.values()
     originals = _compared(diagram, expected)
     first = _dumps(diagram)
@@ -758,15 +889,22 @@ def test_kind_round_trips(kind, tmp_path):
 
 
 def test_round_trip_share():
-    """Runs last: reports which share of registered kinds round-trips."""
+    """Runs last: reports which share of registered kinds round-trips.
+
+    A kind whose factory needs a package that is not installed is counted as
+    unverified, not as passed: the share of an environment that lacks an
+    optional extra is lower than the share of one that has it, and says so.
+    """
     total = len(_KINDS)
     excused = len(CANNOT_ROUND_TRIP)
+    unverified = len(_UNVERIFIED)
     passed = sum(_RESULTS.values())
     failed = sorted(k for k, ok in _RESULTS.items() if not ok)
     share = passed / total
     print(
         f"\nround-trip share: {passed}/{total} registered kinds "
-        f"({100 * share:.0f}%), {excused} excused, {len(failed)} failed"
+        f"({100 * share:.0f}%), {excused} excused, {unverified} unverified "
+        f"(package not installed), {len(failed)} failed"
     )
     assert not failed, f"kinds that failed to round-trip: {failed}"
-    assert passed + excused == total
+    assert passed + excused + unverified == total
