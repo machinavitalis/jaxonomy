@@ -32,10 +32,11 @@ The rules, in one screen:
 * Anything else is a ``TypeError``: ``repr()`` is never hashed.
 
 A handle is ``"<algorithm>:<lowercase hex>"`` over the canonical bytes.
-The stack's algorithm is BLAKE3; this package does not depend on
-``blake3``, so its default is the sanctioned fallback ``blake2b-256``
-(``hashlib``, 32-byte digest). The bytes under either are identical, and
-``algorithm="blake3"`` works wherever ``blake3`` is importable.
+The stack's algorithm is BLAKE3 (``algorithm="blake3"``, which is what
+the block-seed derivation uses). The default of the handle helpers is
+still ``blake2b-256`` (``hashlib``, 32-byte digest) so a handle written
+before ``blake3`` was a dependency keeps its form. The bytes under either
+are identical.
 """
 
 from __future__ import annotations

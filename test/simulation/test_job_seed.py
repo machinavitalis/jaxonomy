@@ -6,9 +6,9 @@ A random block without a seed of its own used to draw one from
 derives each such block's seed from the job seed and the block's id.
 """
 
-import hashlib
 import json
 
+import blake3
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -352,8 +352,8 @@ def test_renaming_a_loaded_block_does_not_move_its_stream():
 
 
 def test_block_seed_is_the_pinned_function_of_seed_and_id():
-    # The seed is the first four bytes, little-endian, of the BLAKE2b-256 digest
-    # of the canonical JSON of the document.
+    # The seed is the first eight bytes, little-endian, of the BLAKE3 digest of
+    # the canonical JSON of the document, masked to 63 bits.
     def reference(seed, block_id):
         text = json.dumps(
             {"index": block_id, "scope": "block", "seed": seed},
@@ -361,34 +361,90 @@ def test_block_seed_is_the_pinned_function_of_seed_and_id():
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode()
-        digest = hashlib.blake2b(text, digest_size=32).digest()
-        return int.from_bytes(digest[:4], "little")
+        digest = blake3.blake3(text).digest()
+        return int.from_bytes(digest[:8], "little") & ((1 << 63) - 1)
 
-    cases = [(0, "a"), (1, "a"), (1, "b"), (2**62, "x/y"), (7, "\u00e9")]
+    cases = [
+        (0, "a"),
+        (1, "a"),
+        (1, "b"),
+        (2**62, "x/y"),
+        (7, "\u00e9"),
+        (MAX_JOB_SEED, "a"),
+    ]
     for seed, block_id in cases:
         assert derive_block_seed(seed, block_id) == reference(seed, block_id)
+    assert all(0 <= derive_block_seed(s, i) < 2**63 for s, i in cases)
 
-    # Literal values: every host must produce these, whatever it has installed.
-    assert [derive_block_seed(s, i) for s, i in cases] == [
-        2202844287,
-        3058947967,
-        1600397630,
-        1483690136,
-        1180843529,
-    ]
+
+# Literal values: every host must produce these, whatever it has installed.
+_VECTORS = [
+    (42, "Gain_1", 8126971381036434015),
+    (0, "a", 7494375689088742481),
+    (1099511627783, "sub/noise", 8659961747517040735),
+    (123456789, "\u00fcn\u00efcode", 1889622717624771211),
+    (7, "RandomNumber_3", 3816354722259783691),
+]
+
+
+@pytest.mark.parametrize(
+    ("seed", "block_id", "expected"), _VECTORS, ids=[v[1] for v in _VECTORS]
+)
+def test_block_seed_vectors(seed, block_id, expected):
+    assert derive_block_seed(seed, block_id) == expected
+
+
+def test_the_hashed_bytes_are_the_canonical_json():
+    from jaxonomy.simulation.canonical import canonical_dumps
+
+    document = {"index": "Gain_1", "scope": "block", "seed": 42}
+    assert canonical_dumps(document) == (
+        b'{"index":"Gain_1","scope":"block","seed":42}'
+    )
 
 
 def test_block_seeds_do_not_depend_on_the_precision_flag():
-    seeds = [derive_block_seed(s, f"block-{i}") for s in range(20) for i in range(20)]
-    assert max(seeds) < 2**32
+    # A seed is up to 63 bits; ``PRNGKey`` drops the high word with x64 off, so
+    # the blocks build their key from the two 32-bit words themselves.
+    from jaxonomy.library._primitives_common import prng_key
 
-    def key(seed):
-        return np.asarray(jax.random.PRNGKey(seed))
+    seeds = [derive_block_seed(s, f"block-{i}") for s in range(5) for i in range(5)]
+    assert max(seeds) >= 2**32
 
-    before = [key(s) for s in seeds]
     with jax.enable_x64(True):
-        after = [key(s) for s in seeds]
-    assert all(np.array_equal(a, b) for a, b in zip(before, after))
+        kept = [np.asarray(jax.random.PRNGKey(seed)) for seed in seeds]
+    with jax.enable_x64(False):
+        narrow = [np.asarray(prng_key(seed)) for seed in seeds]
+    with jax.enable_x64(True):
+        wide = [np.asarray(prng_key(seed)) for seed in seeds]
+    assert all(np.array_equal(a, b) for a, b in zip(kept, narrow))
+    assert all(np.array_equal(a, b) for a, b in zip(kept, wide))
+
+    factories = [
+        _random_number,
+        _white_noise,
+        _uniform,
+        _prbs,
+        _band_limited,
+        _random_source,
+    ]
+    for factory in factories:
+        diagram, blocks = _single(factory)
+        diagram.create_context()  # initialises the block
+        block = blocks["noise"]
+
+        def keys():
+            # The key is the first field of every block's random state; the
+            # drawn value after it differs with precision by design.
+            return [
+                np.asarray(block.rng_state_for_seed(seed).key) for seed in seeds
+            ]
+
+        with jax.enable_x64(False):
+            narrow = keys()
+        with jax.enable_x64(True):
+            wide = keys()
+        assert all(np.array_equal(a, b) for a, b in zip(narrow, wide)), factory.__name__
 
 
 @pytest.mark.parametrize(

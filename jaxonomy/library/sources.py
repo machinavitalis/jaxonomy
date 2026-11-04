@@ -39,7 +39,12 @@ else:
     jax_lax = LazyLoader("jax_lax", globals(), "jax.lax")
 
 
-from ._primitives_common import _stop_gradient, check_state_type, is_discontinuity
+from ._primitives_common import (
+    _stop_gradient,
+    check_state_type,
+    is_discontinuity,
+    prng_key,
+)
 
 
 __all__ = [
@@ -787,7 +792,7 @@ class UniformRandomNumber(LeafSystem):
 
     def rng_state_for_seed(self, seed: int):
         """The discrete state this block starts from when seeded with ``seed``."""
-        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        key, subkey = self._jrandom.split(prng_key(seed))
         # Build initial sample with the same shape/dtype the update
         # function will produce, so the discrete-state pytree is
         # stable across periodic updates.
@@ -904,7 +909,7 @@ class PRBS(LeafSystem):
 
     def rng_state_for_seed(self, seed: int):
         """The discrete state this block starts from when seeded with ``seed``."""
-        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        key, subkey = self._jrandom.split(prng_key(seed))
         bit0 = self._jrandom.bernoulli(subkey, p=0.5)
         # Map {False, True} -> {-1.0, +1.0} as float.
         sel0 = self._jnp.where(bit0, 1.0, -1.0)
@@ -1073,7 +1078,7 @@ class BandLimitedNoise(LeafSystem):
         # distribution N(0, sigma^2): this avoids a transient spin-up
         # artefact at t=0 and makes the steady-state variance test pass
         # immediately.  Equivalent to the ``a = 0`` limit of the update.
-        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        key, subkey = self._jrandom.split(prng_key(seed))
         z0 = self._jrandom.normal(subkey, self._shape)
         return _PRNGState(key=key, val=self._initial_sigma * z0)
 
@@ -1509,7 +1514,7 @@ class RandomSource(LeafSystem):
         # captured at construction.  This keeps the discrete-state
         # pytree shape stable across periodic updates regardless of
         # later context-time parameter overrides.
-        key, subkey = self._jrandom.split(self._jrandom.PRNGKey(int(seed)))
+        key, subkey = self._jrandom.split(prng_key(seed))
         return _PRNGState(key=key, val=self._sample_initial(subkey))
 
     # ------------------------------------------------------------------ #

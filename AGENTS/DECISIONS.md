@@ -42,21 +42,23 @@ id. A block the author seeded keeps its seed. `require_seed=True` refuses a
 run that would still draw from `numpy.random`. Without either, nothing
 changes (the interactive path keeps a fresh draw per context).
 
-The block seed is the first four bytes, little-endian, of the BLAKE2b-256
+The block seed is the first eight bytes, little-endian, of the BLAKE3
 digest of the canonical JSON `{"index": <id>, "scope": "block", "seed": N}`
-(`simulation/canonical.py`). The id is the block's model-document id
+(`simulation/canonical.py`), masked to 63 bits. The id is the block's model-document id
 (`ui_id`, else what the exporter derives from the name path), joined with
 `/` through groups, so a diagram and its exported, reloaded copy draw the
 same streams and renaming a loaded block moves nothing.
 
 ### Rationale
 
-- Four bytes: `jax.random.PRNGKey(seed)` differs for a seed of 2**32 or more
-  between `jax_enable_x64` on and off; a seed must not depend on precision.
-- The digest is pinned to BLAKE2b-256, not "BLAKE3 where importable": the
-  algorithm decides the seed, so it cannot vary with what a host has
-  installed. `blake3` is not a dependency (see KNOWN_GAPS, provenance
-  fingerprint); switching changes every derived seed and is a major change.
+- One hash across the stack: BLAKE3 over canonical bytes, with shared test
+  vectors, so a seed derived here is the seed any other implementation of
+  the derivation derives. `blake3` is a dependency; the digest is pinned,
+  not "BLAKE3 where importable", because the algorithm decides the seed.
+- Eight bytes masked to 63 bits (a non-negative `int64`). `jax.random.PRNGKey`
+  drops the high 32 bits of a seed while `jax_enable_x64` is off, so the
+  blocks build their key from the seed's two 32-bit words
+  (`library/_primitives_common.prng_key`); a seed does not depend on precision.
 - The held output of each sample-and-hold port is refreshed after the state
   is replaced; otherwise the solver's first step estimate sees the discarded
   draw.

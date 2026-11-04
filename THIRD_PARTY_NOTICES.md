@@ -27,6 +27,7 @@ license.
 | brax | Apache-2.0 |
 | jaxopt | Apache-2.0 |
 | evosax | Apache-2.0 |
+| blake3 | CC0-1.0 OR Apache-2.0 |
 | requests | Apache-2.0 |
 | opencv-python | MIT (wrapper) / Apache-2.0 (OpenCV) |
 | numpy | BSD-3-Clause |

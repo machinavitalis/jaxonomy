@@ -26,6 +26,8 @@ brax ~= 0.14.1; platform_system != "Emscripten"
 jaxopt ~= 0.8.5; platform_system != "Emscripten"
 
 # Other dependencies not compatible with WASM
+# blake3 derives each random block's seed from the job seed (simulation/seeding.py)
+blake3 ~= 1.0; platform_system != "Emscripten"
 requests ~= 2.32; platform_system != "Emscripten"
 cloudpickle ~= 3.0; platform_system != "Emscripten"
 evosax ~= 0.1.6; platform_system != "Emscripten"

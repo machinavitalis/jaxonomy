@@ -15,14 +15,14 @@ that one integer.
   with ``/``. Renaming a block that came from a document does not change
   its stream; a diagram built in Python and the same diagram exported and
   reloaded draw the same streams.
-* The block seed is the first four bytes (little-endian) of the digest of
-  the canonical JSON ``{"index": <block id>, "scope": "block", "seed":
-  <job seed>}``, under the digest :mod:`~jaxonomy.simulation.canonical`
-  names as its default. Four bytes, not eight: ``jax.random.PRNGKey``
-  gives a different key for a seed of 2**32 or more depending on
-  ``jax_enable_x64``, and a seed must not depend on a precision flag. The
-  digest is pinned, not picked by what is importable, because the
-  algorithm decides the seed.
+* The block seed is the first eight bytes (little-endian) of the BLAKE3
+  digest of the canonical JSON ``{"index": <block id>, "scope": "block",
+  "seed": <job seed>}``, masked to 63 bits so it is a non-negative
+  ``int64``: for job seed 42 and block id ``"Gain_1"`` the hashed bytes
+  are ``{"index":"Gain_1","scope":"block","seed":42}``. The digest is
+  pinned, not picked by what is importable, because the algorithm decides
+  the seed; the blocks turn the seed into a PRNG key through its two
+  32-bit words, so the key does not depend on ``jax_enable_x64`` either.
 * A block the author seeded (``seed=`` or ``with_key``) keeps its seed:
   the job seed fills in the blocks that would otherwise draw entropy.
 """
@@ -39,7 +39,7 @@ from ..framework.diagram import Diagram
 from ..framework.error import JaxonomyError
 from ..framework.port import OutputPort
 from ..framework.system_base import UpstreamEvalError
-from .canonical import DEFAULT_ALGORITHM, canonical_dumps, digest
+from .canonical import canonical_dumps, digest
 
 if TYPE_CHECKING:
     from ..framework import ContextBase, SystemBase
@@ -56,7 +56,9 @@ MAX_JOB_SEED = 2**63 - 1
 """Largest job seed; a seed is a non-negative integer of at most 63 bits."""
 
 _BLOCK_SCOPE = "block"
-_BLOCK_SEED_BYTES = 4
+_BLOCK_SEED_ALGORITHM = "blake3"
+_BLOCK_SEED_BYTES = 8
+_BLOCK_SEED_MASK = (1 << 63) - 1
 
 
 class UnseededRandomBlockError(JaxonomyError):
@@ -97,12 +99,15 @@ def check_job_seed(seed: Any) -> int:
 def derive_block_seed(seed: int, block_id: str) -> int:
     """The seed of the block ``block_id`` under the job seed ``seed``.
 
-    A 32-bit integer that is a pure function of its two arguments: the same
-    on every host, process and precision setting.
+    A non-negative 63-bit integer that is a pure function of its two
+    arguments: the same on every host, process and precision setting.
     """
     document = {"index": block_id, "scope": _BLOCK_SCOPE, "seed": check_job_seed(seed)}
-    raw = digest(canonical_dumps(document), algorithm=DEFAULT_ALGORITHM)
-    return int.from_bytes(raw[:_BLOCK_SEED_BYTES], "little")
+    raw = digest(
+        canonical_dumps(document, algorithm=_BLOCK_SEED_ALGORITHM),
+        algorithm=_BLOCK_SEED_ALGORITHM,
+    )
+    return int.from_bytes(raw[:_BLOCK_SEED_BYTES], "little") & _BLOCK_SEED_MASK
 
 
 def find_random_blocks(system: "SystemBase") -> list[RandomBlock]:

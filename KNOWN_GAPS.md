@@ -323,11 +323,9 @@ Each entry has the same shape:
     Python with reference submodels draws other streams than its exported
     and reloaded copy, because the document names a submodel's blocks by
     the submodel's path
-  - block seeds are the first four bytes of a BLAKE2b-256 digest of the
-    canonical JSON of `{"index", "scope", "seed"}`, not BLAKE3 (see
-    "Provenance fingerprint"): moving to BLAKE3 changes every derived
-    seed; four bytes because a `jax.random.PRNGKey` seed of 2**32 or
-    more differs with `jax_enable_x64`
+  - block seeds need `blake3`, which `requirements.in` does not install
+    on Pyodide/WASM; a seeded run there fails on the missing module
+    rather than derive another seed
   - randomness inside a `CustomPythonBlock` or a user `LeafSystem` that
     does not come from a block's key is outside the contract
 - **Workaround**: pass `seed=` to the blocks the list above leaves out,
@@ -374,13 +372,13 @@ Each entry has the same shape:
   Jaxterity and Jaxility hash with (`test/simulation/canonical_hash_vectors.json`);
   manifests written before it still load and the old form can be recomputed
 - **What doesn't**: the digest is BLAKE2b-256 (`hashlib`), not the BLAKE3
-  the rest of the stack uses, because `blake3` is not a dependency of this
-  package; the bytes under the two are identical, so moving to BLAKE3 is a
-  one-constant change once the dependency is accepted. `config_hash` still
-  hashes the older tagged canonicalisation (`canonicalize_for_hash`) with
-  SHA-256.
+  the rest of the stack uses and this package now depends on (block seeds
+  use it); the bytes under the two are identical, so moving the
+  fingerprint to BLAKE3 is a one-constant change that moves every
+  `system["hash"]`. `config_hash` still hashes the older tagged
+  canonicalisation (`canonicalize_for_hash`) with SHA-256.
 - **Workaround**: hash `system_fingerprint_document(system)` with
-  `canonical_handle(..., algorithm="blake3")` where `blake3` is installed
+  `canonical_handle(..., algorithm="blake3")`
 
 ### Notable absences
 

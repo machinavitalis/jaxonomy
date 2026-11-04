@@ -21,6 +21,24 @@ from ..framework import (
 from ..backend import numpy_api as npa
 from ..lazy_loader import LazyLoader
 
+def prng_key(seed: int):
+    """The key ``jax.random.PRNGKey(seed)`` makes with x64 enabled, at any precision.
+
+    ``PRNGKey`` drops the high 32 bits of a seed while ``jax_enable_x64`` is
+    off, so one seed would start two different streams depending on the
+    precision a run is set to. A seed in ``[0, 2**64)`` is split into its two
+    32-bit words here instead; the result is the key ``PRNGKey`` returns with
+    x64 on, and the same one with it off. Any other seed goes to ``PRNGKey``.
+    """
+    import jax
+    import jax.numpy as jnp
+
+    seed = int(seed)
+    if 0 <= seed < 2**64:
+        return jnp.array([seed >> 32, seed & 0xFFFFFFFF], dtype=jnp.uint32)
+    return jax.random.PRNGKey(seed)
+
+
 if TYPE_CHECKING:
     from jax import lax as jax_lax
     from ..framework.port import OutputPort

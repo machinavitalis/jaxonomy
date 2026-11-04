@@ -70,7 +70,8 @@ A random block built with `seed=None` (`RandomNumber`, `WhiteNoise`,
 `UniformRandomNumber`, `PRBS`, `BandLimitedNoise`, `RandomSource`) draws
 its seed from `numpy.random` when its context is created, so a run is **not**
 reproducible unless `simulate(..., seed=N)` is given (the block's seed is then
-derived from `N` and the block's id) or the block is seeded by hand. A caller
+derived from `N` and the block's id: BLAKE3 over canonical JSON) or the block is
+seeded by hand. A caller
 that must reproduce a run passes `require_seed=True`, which refuses to run
 when neither holds. The default stays the interactive convenience: no seed, a
 fresh draw per context. The blocks that are not covered are listed in

@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..framework import LeafSystem, parameters
+from ._primitives_common import prng_key
 
 if TYPE_CHECKING:
     from ..backend.typing import Array, DTypeLike, ShapeLike
@@ -173,7 +174,7 @@ class RandomNumber(LeafSystem):
 
     def rng_state_for_seed(self, seed: int):
         """The discrete state this block starts from when seeded with ``seed``."""
-        return self._initial_state(random.PRNGKey(int(seed)))
+        return self._initial_state(prng_key(seed))
 
     def _output(self, _time, state, *_inputs, **_parameters):
         return state.discrete_state.val
@@ -327,7 +328,7 @@ class WhiteNoise(LeafSystem):
 
     def rng_state_for_seed(self, seed: int):
         """The discrete state this block starts from when seeded with ``seed``."""
-        return self._initial_state(random.PRNGKey(int(seed)))
+        return self._initial_state(prng_key(seed))
 
     def sample(self, key, shape):
         return jnp.sqrt(self.noise_power) * self.rng(key, shape)
