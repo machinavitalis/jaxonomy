@@ -23,6 +23,51 @@ format.
 
 <!-- Newest first. When adding, insert above existing entries. -->
 
+## DEC-035: The strict loader reads state machine guards and actions through a literal-only grammar
+
+**Status**: Accepted
+
+### Context
+
+`load_model_strict` refused every `core.StateMachine` because the permissive
+loader turns each guard and action string into Python source it evaluates in
+the `block_interface` module's namespace. A service that lowers its own model
+to a state machine could therefore never use the strict path.
+
+### Decision
+
+`strict_state_machine` parses each guard and action with `ast`, checks the tree
+against a small grammar, and compiles it into closures that walk the checked
+tree; no source text is built or run. Names are the machine's declared inputs
+and outputs only. A guard is comparisons of numeric expressions with
+`and` / `or` / `not`; an action is one line of `output = expression`
+statements; numeric expressions are literals, names, unary `+` / `-` and
+`+ - * /`. Anything else (a call, an attribute, an undeclared name, `**`, `%`,
+`//`, a comparison chain, augmented assignment, assignment to an input or to a
+local) is refused with the reason, the state, the transition and the text, as
+a `StrictLoadError`. `core.StateMachine` leaves `STRICT_EXCLUDED`.
+
+### Rationale
+
+- The grammar is a subset of what the permissive loader accepts, and the
+  closures take the same arguments, return the same shapes, use the same
+  operators and, when the machine runs traced, the same logical functions, so
+  a machine behaves bit for bit the same whichever loader built it (tested in
+  both time modes and with `accelerate_with_jax`).
+- A walked tree keeps `eval` and `exec` out of the strict path altogether;
+  the static test that pins where they may appear is unchanged.
+- Locals and calls are left out on purpose: an action's value is a function of
+  the machine's ports, so a reader (or a lowering) can check it by sight.
+
+### Alternatives considered
+
+- `eval` with restricted globals: rejected, a sandboxed `eval` is not a
+  boundary.
+- `compile()` of the checked tree and `types.FunctionType` on the code object:
+  rejected, it runs generated code and sidesteps the static pin for no gain.
+- Allowing calls to a fixed list (`abs`, `min`, `max`): deferred; each one is
+  a new semantic to match under tracing. Recorded in KNOWN_GAPS.
+
 ## DEC-034: One job seed; each unseeded random block derives its seed from it and its id
 
 **Status**: Accepted

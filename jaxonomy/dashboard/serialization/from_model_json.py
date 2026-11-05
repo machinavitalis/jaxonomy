@@ -41,6 +41,7 @@ from jaxonomy.library import ReferenceSubdiagram
 from jaxonomy.simulation import ResultsMode, ResultsOptions, SimulatorOptions
 
 from . import block_interface, model_json
+from .strict_state_machine import StateMachineGrammarError
 
 control = LazyLoader("control", globals(), "control")
 
@@ -164,11 +165,18 @@ def load_model_strict(model_json_obj: dict) -> SimulationContext:
     - an init script named in the configuration is refused, not run.
     - a block kind resolves through ``block_interface.STRICT_KINDS`` only.
       Kinds that run code or open files named by the document
-      (``core.CustomLeafSystem``, ``core.PythonScript``,
-      ``core.StateMachine``, file-backed blocks, ROS 2) are refused with the
-      reason from ``block_interface.STRICT_EXCLUDED``; so is a
+      (``core.CustomLeafSystem``, ``core.PythonScript``, file-backed blocks,
+      ROS 2) are refused with the reason from
+      ``block_interface.STRICT_EXCLUDED``; so is a
       ``core.ReferenceSubmodel`` node, since registered submodels come from
       the permissive path.
+    - a ``core.StateMachine`` loads when every guard and action is inside
+      the literal-only grammar of ``strict_state_machine`` (comparisons of
+      the machine's ports with numbers, ``and`` / ``or`` / ``not``, and
+      ``output = <arithmetic>`` assignments); a call, an attribute, a name
+      the machine does not declare or any other syntax is refused naming
+      the state, transition and text. Nothing is passed to ``eval`` or
+      ``exec``.
     - a node carrying a ``file_path``, ``class_name``, ``source_code``,
       ``init_script``, ``user_statements`` or ``finalize_script`` field is
       refused whatever its kind.
@@ -1113,15 +1121,44 @@ def make_subdiagram(
                 if is_phealf_block:
                     pass
                 elif block_spec.type == "core.StateMachine":
-                    block = block_fcn(
-                        block_spec=block_spec,
-                        discrete_interval=global_discrete_interval,
-                        state_machine_diagram=state_machines[
-                            block_spec.state_machine_diagram_id
-                        ],
-                        **common_kwargs,
-                        **parameters,
+                    state_machine = state_machines.get(
+                        block_spec.state_machine_diagram_id
                     )
+                    if strict:
+                        if state_machine is None:
+                            raise StrictLoadError(
+                                f"block {'.'.join(block_name_path)!r} names a "
+                                "state machine definition that the document "
+                                "does not hold",
+                                name_path=block_name_path,
+                                ui_id_path=block_ui_id_path,
+                            )
+                        try:
+                            block = block_fcn(
+                                block_spec=block_spec,
+                                discrete_interval=global_discrete_interval,
+                                state_machine_diagram=state_machine,
+                                strict=True,
+                                **common_kwargs,
+                                **parameters,
+                            )
+                        except StateMachineGrammarError as error:
+                            raise StrictLoadError(
+                                f"block {'.'.join(block_name_path)!r} "
+                                f"(core.StateMachine): {error}",
+                                name_path=block_name_path,
+                                ui_id_path=block_ui_id_path,
+                            ) from None
+                    else:
+                        block = block_fcn(
+                            block_spec=block_spec,
+                            discrete_interval=global_discrete_interval,
+                            state_machine_diagram=state_machines[
+                                block_spec.state_machine_diagram_id
+                            ],
+                            **common_kwargs,
+                            **parameters,
+                        )
                 elif block_spec.type == "core.ModelicaFMU":
                     block = block_fcn(
                         block_spec=block_spec,

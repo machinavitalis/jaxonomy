@@ -254,7 +254,8 @@ Each entry has the same shape:
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 127 kinds and refuses the 18
+  deterministic; the strict loader accepts 128 kinds (a `StateMachine` whose guards and
+  actions fit the literal-only grammar among them) and refuses the 17
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`)
 - **What doesn't**:
@@ -284,17 +285,25 @@ Each entry has the same shape:
   - the MCP tools (`validate_model`, `run_simulation`, ...) load
     documents with `load_model`, which runs code from the document;
     `list_blocks` lists the kinds `load_model_strict` accepts
-  - `load_model_strict` refuses `core.StateMachine` nodes (guards and
-    actions are Python source it would have to evaluate),
-    `core.ReferenceSubmodel` nodes (registered submodels come from the
-    permissive path), init scripts, and any parameter that is not a
-    literal, so a document whose block parameters refer to model
-    parameters by name does not load strictly
+  - `load_model_strict` refuses `core.ReferenceSubmodel` nodes
+    (registered submodels come from the permissive path), init scripts,
+    and any parameter that is not a literal, so a document whose block
+    parameters refer to model parameters by name does not load strictly
+  - the strict state machine grammar is narrower than the permissive
+    loader's Python: no function calls (`abs`, `min`, `max`, `np.*`),
+    `**`, `%`, `//`, conditional expressions, chained comparisons,
+    local variables, and no names beyond the machine's own ports; an
+    action is `output = expression` statements on one line, `x += 1` is
+    refused (the permissive loader drops it without a word), and an
+    entry action reads only names it has already assigned. A machine
+    that uses one loads permissively only; the refusal names the state,
+    transition and text
   - the original parameter text is not kept on a loaded block: neither
     `SystemBase` nor `Parameter` has a display-only field for it
 - **Workaround**: build acausal components the registry lacks from
   registered ones, or keep that network in Python and the document for
-  the rest; author state machines with `StateMachineBuilder`; inline
+  the rest; write a state machine's guards in the strict grammar or load
+  it permissively; inline
   reference submodels as groups and write literal values before sending
   a document to the strict loader
 

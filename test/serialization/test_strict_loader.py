@@ -4,8 +4,9 @@
 Three lines of evidence:
 
 - documents carrying code (an `eval` payload, an init script, a
-  `core.PythonScript` or `core.CustomLeafSystem` node, a `file_path` field)
-  are refused with an error that names the node, and the payload never runs;
+  `core.PythonScript` or `core.CustomLeafSystem` node, a `file_path` field, a
+  state machine guard or action outside the literal grammar) are refused with
+  an error that names the node, and the payload never runs;
 - every example document under `test/app` that uses literal parameters only
   loads, with the same block parameters the permissive loader produces, and
   so does the exporter's output for every kind the strict loader accepts;
@@ -135,7 +136,6 @@ def _text(value):
         ("core.CustomLeafSystem", {"file_path": _text("x.py"), "class_name": _text("X")}),
         ("core.CustomLeafSystem", {"inline": "true", "source_code": _text(""), "class_name": _text("X")}),
         ("core.PythonScript", {"init_script": _text(""), "user_statements": _text("y = 1")}),
-        ("core.StateMachine", {}),
         ("core.ModelicaFMU", {"file_name": _text("x.fmu")}),
         ("core.DataSource", {"file_name": _text("x.csv")}),
         ("core.Ros2Subscriber", {"topic": _text("/t"), "msg_type": _text("os/system")}),
@@ -149,16 +149,15 @@ def test_kinds_that_run_code_or_open_files_are_refused(kind, parameters):
     assert kind in str(info.value) or "carries" in str(info.value)
 
 
-def test_exported_state_machine_is_refused(tmp_path):
-    """The exporter writes a state machine's guards and actions as Python
-    source under `state_machines`; the strict loader refuses the node rather
-    than evaluating them."""
+def test_exported_state_machine_loads_and_runs_no_source(tmp_path):
+    """The exporter writes a state machine's guards and actions as text under
+    `state_machines`; the strict loader parses them under a literal-only
+    grammar (see test_strict_state_machine) instead of evaluating them."""
     diagram, _ = FACTORIES["core.StateMachine"](tmp_path)
     model, _ = convert(diagram)
     document = json.loads(json.dumps(model.to_dict()))
     assert document["state_machines"]
-    with pytest.raises(StrictLoadError, match="block 'blk' has kind 'core.StateMachine'"):
-        load_model_strict(document)
+    assert load_model_strict(document).diagram["blk"] is not None
 
 
 @pytest.mark.parametrize(
@@ -456,7 +455,7 @@ def test_strict_kinds_are_classified():
     kinds = set(block_interface.registered_kinds())
     assert block_interface.STRICT_KINDS | set(block_interface.STRICT_EXCLUDED) == kinds
     assert not (block_interface.STRICT_KINDS & set(block_interface.STRICT_EXCLUDED))
-    for kind in ("core.CustomLeafSystem", "core.PythonScript", "core.StateMachine"):
+    for kind in ("core.CustomLeafSystem", "core.PythonScript"):
         assert kind in block_interface.STRICT_EXCLUDED
 
 

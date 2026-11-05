@@ -11,6 +11,7 @@ import numpy as np
 from jaxonomy import Parameter, library, LeafSystem
 from jaxonomy.dashboard.serialization import model_json
 import jaxonomy.library.state_machine as sm_lib
+from jaxonomy.dashboard.serialization import strict_state_machine
 from jaxonomy.logging import logger
 from jaxonomy.acausal import (
     electrical,
@@ -876,6 +877,7 @@ def StateMachineBlock(
     dt: str = None,
     discrete_interval: float = None,
     state_machine_diagram: model_json.StateMachine = None,
+    strict: bool = False,
     **kwargs,
 ):
     inputs_, outputs_ = _process_user_define_ports(block_spec)
@@ -888,13 +890,22 @@ def StateMachineBlock(
     trace_safe_bool_ops = (
         accelerate_with_jax or block_spec.time_mode == "agnostic"
     )
-    sm_data = _create_state_machine_data(
-        state_machine_diagram,
-        inputs_,
-        outputs_,
-        accelerate_with_jax,
-        trace_safe_bool_ops=trace_safe_bool_ops,
-    )
+    if strict:
+        # literal-only guards and actions, compiled without running source
+        sm_data = strict_state_machine.create_state_machine_data(
+            state_machine_diagram,
+            inputs_,
+            outputs_,
+            trace_safe_bool_ops=trace_safe_bool_ops,
+        )
+    else:
+        sm_data = _create_state_machine_data(
+            state_machine_diagram,
+            inputs_,
+            outputs_,
+            accelerate_with_jax,
+            trace_safe_bool_ops=trace_safe_bool_ops,
+        )
 
     return _wrap(library.StateMachine)(
         sm_data=sm_data,
@@ -1415,7 +1426,6 @@ STRICT_EXCLUDED = MappingProxyType(
     {
         "core.CustomLeafSystem": "imports or execs user code named by the document",
         "core.PythonScript": "runs the document's Python source",
-        "core.StateMachine": "guards and actions are Python source the loader evals",
         "core.DataSource": "reads a file named by the document",
         "core.ModelicaFMU": "loads a native FMU binary named by the document",
         "core.MuJoCo": "reads a model file named by the document; port scripts are Python source",

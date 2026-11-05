@@ -61,8 +61,10 @@ def test_list_blocks_includes_the_acausal_blocks():
 
 def test_list_blocks_leaves_out_what_the_strict_loader_refuses():
     kinds = _listed_kinds()
-    for refused in ("core.PythonScript", "core.CustomLeafSystem", "core.StateMachine"):
+    for refused in ("core.PythonScript", "core.CustomLeafSystem"):
         assert refused not in kinds
+    # a state machine with literal-only guards and actions loads strictly
+    assert "core.StateMachine" in kinds
 
 
 def test_list_blocks_marks_legacy_aliases():
