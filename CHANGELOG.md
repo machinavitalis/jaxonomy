@@ -25,6 +25,7 @@ Pure internal refactors live in commits, not here.
 - **A job seed for simulations** (`simulate(..., seed=N)`, `seed_context`, `derive_block_seed`): a random block built without a seed (`RandomNumber`, `WhiteNoise`, `UniformRandomNumber`, `PRBS`, `BandLimitedNoise`, `RandomSource`) starts from a seed derived from `N` and the block's id (BLAKE3 over canonical JSON; `blake3` is now a dependency), so one integer fixes the run: the same `N` gives bit-identical outputs, another `N` other noise. A block seeded by its author keeps its seed, and a diagram exported and loaded back draws the same streams. `simulate(..., require_seed=True)` raises `UnseededRandomBlockError`, naming the blocks, when no seed is given and one would draw from `numpy.random`; `unseeded_random_blocks(system)` lists them. Without either, nothing changes.
 - **`core.StackMux` and `core.StackDemux` block kinds**: `Mux` and `Demux` (stacking along a new axis, unlike `Multiplexer` and `Demultiplexer` which keep `core.Mux` and `core.Demux`) export and load back, strictly too. 137 of the 145 registered kinds now round-trip through export and load with their class and parameter values (`test/serialization/test_registry_conformance.py` lists the rest with a reason each).
 - **ROS 2 blocks export** (`Ros2Publisher`, `Ros2Subscriber`): the message class is written as `package/msg/Type`, the fields on the ports and the period as `dt`, and the document loads back where `rclpy` is installed. A class that is not a ROS 2 message raises `Ros2ExportError`.
+- **An MLP's parameters as a literal** (`MLP(weights=...)`, `jaxonomy.library.nn.mlp_weights`): one flat vector, per layer the weight matrix (out x in, row-major) then the bias; nothing is drawn from the seed, and the vector survives export and the strict loader byte for byte. `load_model_strict` now refuses an MLP that names a `file_name`.
 
 ### Changed
 
@@ -35,6 +36,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
+- **BDF no longer aborts after an input jump under tight tolerances**: a sampled input that changes the right-hand side at a discrete update (no event) could drive the step below the float resolution of `t` and poison the state with NaN; the solver now restarts once at first order from the last accepted point before it gives up on a step. A run that ends non-finite also warns when no final context is returned.
 - **Strings inside list and tuple parameters are quoted on export** (`Parameter.value_as_api_param`): `('CPUExecutionProvider',)` was written without quotes and could not be read back.
 
 ## [3.5.0] - 2026-10-27
