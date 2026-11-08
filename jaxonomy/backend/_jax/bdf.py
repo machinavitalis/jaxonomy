@@ -620,9 +620,48 @@ class BDFSolver(ODESolverImpl):
         LU = (LU[0].astype(dtype), LU[1])
         return dataclasses.replace(state, n_equal_steps=0, dt=h, D=D, LU=LU)
 
+    def _restart_state(self, func, state, boundary_time):
+        """The solver restarted at first order from the last accepted point.
+
+        The backward differences carry the derivative from before the
+        current step; when the right-hand side jumps without an event (a
+        sampled input changed at a discrete update), the predictor
+        extrapolates the old derivative, the error estimate stays of order
+        ``h * jump`` and the step can be driven below the floating-point
+        resolution of ``t``. A first-order start from the current point
+        with a fresh derivative, Jacobian and initial step is what the
+        solver does at an event. Reached only on the path that would
+        otherwise abort the step, so every step that is accepted on its
+        own is unchanged.
+        """
+        dtype = state.y.dtype
+        y, t = state.y, state.t
+        f0 = func(y, t).astype(dtype)
+        h = self.initial_step_size(func, y, t, 1, f0).astype(dtype)
+        h = jnp.minimum(h, jnp.asarray(boundary_time - t, dtype=dtype))
+        D = jnp.zeros_like(state.D)
+        D = D.at[0].set(y)
+        D = D.at[1].set(f0 * h)
+        J = jax.jacfwd(func, argnums=0)(y, t).astype(state.J.dtype)
+        c = (h / ALPHA[1]).astype(dtype)
+        LU = self._lu_factor(state.M - c * J)
+        LU = (LU[0].astype(state.LU[0].dtype), LU[1].astype(state.LU[1].dtype))
+        return dataclasses.replace(
+            state,
+            f=f0,
+            dt=h,
+            D=D,
+            J=J,
+            LU=LU,
+            order=jnp.asarray(1, dtype=jnp.asarray(state.order).dtype),
+            n_equal_steps=jnp.zeros_like(jnp.asarray(state.n_equal_steps)),
+            updated_jacobian=jnp.ones_like(jnp.asarray(state.updated_jacobian)),
+        )
+
     def attempt_bdf_step(self, func, boundary_time, carry):
         state = carry[0]
         fail_diag = carry[5]
+        restarted = carry[6]
 
         converged, n_iter, y_new, d, state = self.newton_iteration(
             state, func, boundary_time
@@ -712,7 +751,20 @@ class BDFSolver(ODESolverImpl):
         # would be accepted forever without advancing time, so it counts as
         # a stall too.
         stalled = (state.dt == 0) & (state.t < boundary_time)
-        force_accept = (would_retry | nonfinite | stalled) & ~dt_above_floor
+        terminal = (would_retry | nonfinite | stalled) & ~dt_above_floor
+        # Before giving up, restart once at first order from the last
+        # accepted point (see ``_restart_state``); only a restarted step
+        # that still cannot be satisfied aborts.
+        restart = terminal & ~restarted
+        state = lax.cond(
+            restart,
+            lambda s: self._restart_state(func, s, boundary_time),
+            lambda s: s,
+            state,
+        )
+        restarted = restarted | restart
+        factor = jnp.where(restart, jnp.asarray(1.0, dtype=dtype), factor)
+        force_accept = terminal & ~restart
         factor = jnp.where(
             force_accept, jnp.asarray(-jnp.inf, dtype=dtype), factor
         )
@@ -739,13 +791,18 @@ class BDFSolver(ODESolverImpl):
         # If the factor is negative, then the step is accepted.  Otherwise, we have to
         # update the step size and LU factorization for the next iteration.
         state, accepted = lax.cond(
-            factor > 0,
-            lambda s: (self._update_dt(s, factor), jnp.asarray(False)),
-            lambda s: (s, jnp.asarray(True)),
+            restart,
+            lambda s: (s, jnp.asarray(False)),
+            lambda s: lax.cond(
+                factor > 0,
+                lambda s: (self._update_dt(s, factor), jnp.asarray(False)),
+                lambda s: (s, jnp.asarray(True)),
+                s,
+            ),
             state,
         )
 
-        return state, accepted, y_new, d, n_iter, fail_diag
+        return state, accepted, y_new, d, n_iter, fail_diag, restarted
 
     def _update_difference_matrix(self, state, d):
         D, order = state.D, state.order
@@ -844,10 +901,10 @@ class BDFSolver(ODESolverImpl):
             jnp.asarray(jnp.nan, dtype=dtype),
             jnp.zeros_like(solver_state.y, dtype=bool),
         )
-        (solver_state, _accepted, y_new, d, n_iter, fail_diag) = lax.while_loop(
+        (solver_state, _accepted, y_new, d, n_iter, fail_diag, _restarted) = lax.while_loop(
             cond_fun,
             partial(self.attempt_bdf_step, func, boundary_time),
-            (solver_state, False, y, d, -1, fail_diag),
+            (solver_state, False, y, d, -1, fail_diag, jnp.asarray(False)),
         )
 
         # T-005/T-008/T-134 diagnosability: if the retry loop exited through
