@@ -66,6 +66,36 @@ def _mlp_apply():
         _MLP_APPLY["f"] = eqx.filter_jit(lambda mlp, inputs: mlp(inputs))
     return _MLP_APPLY["f"]
 
+def _with_weights(mlp, weights, name):
+    """``mlp`` with its array leaves replaced by the flat vector ``weights``, in leaf order."""
+    params, static = eqx.partition(mlp, eqx.is_array)
+    leaves, treedef = jax.tree_util.tree_flatten(params)
+    flat = np.asarray(weights, dtype=np.float64).reshape(-1)
+    expected = sum(int(np.size(leaf)) for leaf in leaves)
+    if flat.size != expected:
+        raise ValueError(
+            f"MLP block {name!r}: weights has {flat.size} numbers; this "
+            f"architecture has {expected} parameters (layer by layer, each "
+            f"weight matrix out x in, row-major, then its bias)."
+        )
+    if not np.isfinite(flat).all():
+        raise ValueError(f"MLP block {name!r}: weights must be finite numbers.")
+    out, at = [], 0
+    for leaf in leaves:
+        size = int(np.size(leaf))
+        chunk = flat[at:at + size].reshape(np.shape(leaf))
+        out.append(jnp.asarray(chunk, dtype=leaf.dtype))
+        at += size
+    return eqx.combine(jax.tree_util.tree_unflatten(treedef, out), static)
+
+
+def mlp_weights(mlp) -> np.ndarray:
+    """The flat ``weights`` vector of an ``eqx.nn.MLP`` (the inverse of the ``weights`` parameter)."""
+    params, _ = eqx.partition(mlp, eqx.is_array)
+    leaves = jax.tree_util.tree_leaves(params)
+    return np.concatenate([np.asarray(leaf, dtype=np.float64).reshape(-1) for leaf in leaves])
+
+
 class MLP(FeedthroughBlock):
     """
     A feedforward neural network block representing an Equinox multi-layer
@@ -116,7 +146,16 @@ class MLP(FeedthroughBlock):
         file_name (str):
             Optional file name containing the serialized parameters of the MLP.
             If provided, the parameters are loaded from the file, and set as the
-            parameters of the MLP. Default is None.
+            parameters of the MLP. Default is None. The strict loader refuses
+            a document that names one; give ``weights`` instead.
+        weights (array):
+            Optional literal parameters of the MLP, as one flat vector: layer
+            by layer from the input, each layer's weight matrix (``out x in``,
+            row-major) followed by its bias when the layer has one. Its length
+            must be the architecture's parameter count. When given, the
+            parameters are exactly these numbers (cast to the network's float
+            type) and ``seed`` draws nothing (it defaults to 0), so the same
+            weights give the same outputs. Default is None.
     """
 
     @parameters(
@@ -131,6 +170,7 @@ class MLP(FeedthroughBlock):
             "use_bias",
             "use_final_bias",
             "file_name",
+            "weights",
         ],
     )
     def __init__(
@@ -145,6 +185,7 @@ class MLP(FeedthroughBlock):
         use_bias=True,
         use_final_bias=True,
         file_name=None,
+        weights=None,
         **kwargs,
     ):
         """
@@ -193,6 +234,7 @@ class MLP(FeedthroughBlock):
         use_bias=True,
         use_final_bias=True,
         file_name=None,
+        weights=None,
         mlp_params=None,
     ):
         # mlp_params is stored as a dynamic parameter.  The guard below
@@ -234,6 +276,10 @@ class MLP(FeedthroughBlock):
                 )
             return activation_mapping.get(activation_str, lambda x: x)
 
+        if weights is not None and file_name is not None:
+            raise ValueError("Give the MLP's parameters as weights or as file_name, not both.")
+        if weights is not None and seed is None:
+            seed = 0  # the literal weights replace every drawn parameter
         seed = (
             np.random.randint(0, 2**32, dtype=np.int64) if seed is None else int(seed)
         )
@@ -256,6 +302,9 @@ class MLP(FeedthroughBlock):
         if file_name is not None:
             with open(file_name, "rb") as fp:
                 self._mlp = eqx.tree_deserialise_leaves(fp, self._mlp)
+
+        if weights is not None:
+            self._mlp = _with_weights(self._mlp, weights, self.name)
 
         # partition into a pytree of params and static components
         mlp_params, self.mlp_static = eqx.partition(self._mlp, eqx.is_array)

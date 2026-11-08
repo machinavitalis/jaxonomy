@@ -328,7 +328,15 @@ def _is_literal_document(document: dict) -> bool:
             for p in (node.get("parameters") or {}).values():
                 if not (p.get("is_string") or _is_literal(p.get("value"))):
                     return False
+            if _names_a_file(node):
+                return False
     return True
+
+
+def _names_a_file(node: dict) -> bool:
+    """An MLP whose parameters come from a file named by the document (refused: give ``weights``)."""
+    named = ((node.get("parameters") or {}).get("file_name") or {}).get("value")
+    return named not in (None, "", "None")
 
 
 def _is_literal(value) -> bool:

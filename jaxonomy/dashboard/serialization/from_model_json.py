@@ -644,7 +644,14 @@ def _resolve_block_fcn(
 def _check_strict_fields(
     block_spec: model_json.Node, name_path: list[str], ui_id_path: list[str]
 ):
-    forbidden = [f for f in _FORBIDDEN_FIELDS if f in (block_spec.parameters or {})]
+    parameters = block_spec.parameters or {}
+    forbidden = [f for f in _FORBIDDEN_FIELDS if f in parameters]
+    # A file name is refused when it names a file; the exporter writes an
+    # empty one for a block that loads nothing (an MLP built from its seed
+    # or its literal ``weights``).
+    named = parameters.get("file_name")
+    if named is not None and str(getattr(named, "value", named)).strip() not in ("", "None", '""', "''"):
+        forbidden.append("file_name")
     if forbidden:
         raise StrictLoadError(
             f"block {'.'.join(name_path)!r} carries {forbidden}; "
