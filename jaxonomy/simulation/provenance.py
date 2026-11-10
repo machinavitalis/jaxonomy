@@ -368,6 +368,13 @@ def _capture_options(options: Optional["SimulatorOptions"]) -> dict[str, Any]:
     for name in _RECORDED_OPTION_FIELDS:
         if hasattr(options, name):
             captured[name] = _json_safe(getattr(options, name))
+    # ResultsMode.fixed_interval changes the recorded rows, so its grid
+    # ``(t0_ns, interval_ns, n)`` is part of the run's identity. Recorded only
+    # when set, so the snapshot (and ``config_hash``) of every other run is
+    # unchanged.
+    grid = getattr(options, "_fixed_results_grid", None)
+    if grid is not None:
+        captured["fixed_results_grid"] = _json_safe(grid)
     return captured
 
 

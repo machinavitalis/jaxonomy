@@ -93,6 +93,112 @@ def maybe_warn_recording_truncation(
     return True
 
 
+_NS_PER_S = 1_000_000_000
+# Rows are addressed by an int32 grid index.
+_MAX_FIXED_ROWS = 2**31 - 1
+
+
+def _ravel(tree):
+    """Concatenate a state pytree's leaves, as the solvers' ``ravel`` does."""
+    from jax import tree_util
+
+    from ..backend import numpy_api as npa
+
+    return npa.concatenate([npa.ravel(x) for x in tree_util.tree_leaves(tree)])
+
+
+def fixed_results_grid_spec(
+    t_span: tuple[float, float], interval: float
+) -> tuple[int, int, int]:
+    """Return ``(t0_ns, interval_ns, n)`` for ``ResultsMode.fixed_interval``.
+
+    The grid is ``t0_ns + k * interval_ns`` for ``k = 0..n``, with ``n`` the
+    number of whole intervals that fit in ``t_span``.  ``t0`` and the interval
+    must each be a whole number of nanoseconds, so every instant is one too.
+    """
+    import math
+
+    if interval is None or isinstance(interval, bool):
+        raise ValueError(
+            "ResultsMode.fixed_interval needs "
+            "ResultsOptions.fixed_results_interval (seconds, > 0)."
+        )
+    try:
+        t0, tf, dt = float(t_span[0]), float(t_span[1]), float(interval)
+    except TypeError as exc:  # a traced t_span or interval
+        raise ValueError(
+            "ResultsMode.fixed_interval needs a concrete t_span and "
+            "fixed_results_interval: the number of output instants sets the "
+            "shape of the results."
+        ) from exc
+    if not (math.isfinite(dt) and dt > 0):
+        raise ValueError(
+            f"fixed_results_interval must be a positive, finite number of "
+            f"seconds; got {interval!r}."
+        )
+
+    def _whole_ns(value, what):
+        x = value * _NS_PER_S
+        ns = round(x)
+        # Float rounding of the literal (a few ulps of ``x``) is not a
+        # fractional nanosecond.
+        if abs(x - ns) > max(1e-3, 8 * abs(x) * 2.0**-52):
+            raise ValueError(
+                f"ResultsMode.fixed_interval records on integer nanoseconds; "
+                f"{what}={value!r} s is not a whole number of nanoseconds."
+            )
+        return int(ns)
+
+    dt_ns = _whole_ns(dt, "fixed_results_interval")
+    if dt_ns < 1:
+        raise ValueError(
+            f"fixed_results_interval must be at least 1 ns; got {interval!r}."
+        )
+    t0_ns = _whole_ns(t0, "t_span[0]")
+    if not math.isfinite(tf) or tf < t0:
+        raise ValueError(f"t_span must be finite and increasing; got {t_span!r}.")
+    # Whole intervals that fit: compare in exact integers, allowing ``tf`` to
+    # sit a hair below a grid instant from float rounding of its literal.
+    n = max((int(math.floor(tf * _NS_PER_S + 1e-3)) - t0_ns) // dt_ns, 0)
+    if n + 1 > _MAX_FIXED_ROWS:
+        raise ValueError(
+            f"fixed_results_interval={interval!r} over t_span={t_span!r} is "
+            f"{n + 1} rows; at most {_MAX_FIXED_ROWS} are supported."
+        )
+    return t0_ns, dt_ns, int(n)
+
+
+class FixedResultsGrid:
+    """The output instants of ``ResultsMode.fixed_interval``.
+
+    ``times[k]`` is the float nearest ``(t0_ns + k * interval_ns) / 1e9``
+    (an exact integer divided once, so it is the same on every platform);
+    ``int_times[k]`` is the same instant on the simulator's integer clock,
+    which is what decides whether an instant coincides with a discrete update
+    or a major-step boundary.
+    """
+
+    def __init__(self, t0_ns: int, dt_ns: int, n: int):
+        import numpy as np
+
+        from ..framework.event import IntegerTime
+
+        self.n = int(n)
+        ns = int(t0_ns) + np.arange(self.n + 1, dtype=np.int64) * int(dt_ns)
+        self.times = ns / float(_NS_PER_S)
+
+        # Integer clock ticks per nanosecond (1000 at the default picosecond
+        # scale). Exact when the clock is at least as fine as a nanosecond;
+        # a coarser clock (very long horizons) rounds to its nearest tick.
+        ratio = 1.0 / (_NS_PER_S * IntegerTime.time_scale)
+        r = round(ratio)
+        if r >= 1 and abs(ratio - r) <= 1e-9 * r:
+            int_times = ns * np.int64(r)
+        else:
+            int_times = np.rint(ns * ratio).astype(np.int64)
+        self.int_times = int_times.astype(np.dtype(IntegerTime.dtype))
+
+
 class ResultsRecorder:
     """Manages simulation results initialization and recording.
 
@@ -115,8 +221,13 @@ class ResultsRecorder:
         buffer_length: int | None,
         per_signal_buffers_classifications: dict[str, dict] | None = None,
         record_solver_states: bool = False,
+        fixed_grid: FixedResultsGrid | None = None,
     ):
         self.save_time_series = save_time_series
+        # ResultsMode.fixed_interval: when set, ``save`` is a no-op and rows
+        # are written only by the ``save_fixed_*`` methods, one per grid
+        # instant, into a buffer of exactly ``fixed_grid.n + 1`` rows.
+        self.fixed_grid = fixed_grid
         self.recorded_outputs = recorded_outputs
         self.buffer_length = buffer_length
         self.per_signal_buffers_classifications = per_signal_buffers_classifications
@@ -167,6 +278,14 @@ class ResultsRecorder:
             return None
 
         from ..backend import ResultsData
+
+        if self.fixed_grid is not None:
+            results_data = ResultsData.initialize(
+                context, self.recorded_outputs, self.fixed_grid.n + 1
+            )
+            return ResultsData(
+                results_data._solution_data.with_fixed_interval_state()
+            )
 
         interp_template = None
         if self.record_solver_states:
@@ -227,7 +346,7 @@ class ResultsRecorder:
         Returns:
             Updated ResultsData, or the original if recording is disabled.
         """
-        if not self.save_time_series:
+        if not self.save_time_series or self.fixed_grid is not None:
             return results_data
         if self.record_solver_states and ode_solver_state is not None:
             try:
@@ -236,6 +355,174 @@ class ResultsRecorder:
                 # Backend doesn't accept the kwarg — drop silently.
                 pass
         return results_data.update(context)
+
+    # ------------------------------------------------------------------
+    # ResultsMode.fixed_interval
+    #
+    # The grid instants are written in time order through a pointer
+    # (``fixed_index``, the next instant to write). Each call writes every
+    # instant from the pointer that lies in the interval it covers, so the
+    # intervals partition the run: a minor step covers ``[t_a, t_b)``, the
+    # held state of a system without continuous state covers its major step,
+    # and the final save covers the end time. An instant on a major-step
+    # boundary therefore falls to the step that starts there, after its
+    # discrete update or reset. Whether an instant is before a boundary is
+    # decided on the integer clock (``fixed_bound`` is the current major
+    # step's integer end), so float rounding cannot put it on the wrong side.
+    # ------------------------------------------------------------------
+
+    def _fixed_enabled(self, results_data) -> bool:
+        return (
+            self.save_time_series
+            and self.fixed_grid is not None
+            and results_data is not None
+        )
+
+    def begin_fixed_interval(self, results_data, int_tf):
+        """Record the integer end of the major step about to be integrated."""
+        if not self._fixed_enabled(results_data):
+            return results_data
+        from ..backend import ResultsData
+        from ..framework.event import IntegerTime
+        import dataclasses
+        from ..backend import numpy_api as npa
+
+        inner = results_data._solution_data
+        bound = npa.asarray(int_tf, dtype=IntegerTime.dtype)
+        return ResultsData(dataclasses.replace(inner, fixed_bound=bound))
+
+    def _write_instants(self, results_data, include, sample):
+        """Write grid instants from the pointer while ``include(t, int_t)``.
+
+        ``sample(t)`` returns the context to evaluate the recorded signals in.
+        """
+        import dataclasses
+        from .. import backend
+        from ..backend import ResultsData
+        from ..backend import numpy_api as npa
+
+        grid = self.fixed_grid
+        n = grid.n
+        times = npa.asarray(grid.times)
+        int_times = npa.asarray(grid.int_times)
+        inner = results_data._solution_data
+
+        def _cond(carry):
+            k, _ = carry
+            kc = npa.minimum(k, n)
+            return (k <= n) & include(times[kc], int_times[kc], inner.fixed_bound)
+
+        def _body(carry):
+            k, rd = carry
+            t = times[k]
+            context = sample(t).refresh_port_cache()
+            return k + 1, rd.write_at(k, context, t)
+
+        k, inner = backend.while_loop(_cond, _body, (inner.fixed_index, inner))
+        return ResultsData(dataclasses.replace(inner, fixed_index=k))
+
+    def save_fixed_step(
+        self,
+        results_data,
+        context_t0,
+        step_state,
+        t_end,
+        tf,
+        triggered,
+    ):
+        """Write the instants a minor step covers, from its continuous extension.
+
+        Args:
+            results_data: The results buffer.
+            context_t0: The context at the start of the step; its discrete
+                state is held for every instant in the step.
+            step_state: The solver state after the step; its interpolant is
+                valid on ``[context_t0.time, step_state.t]``.
+            t_end: Where the step's trajectory stops being valid: the
+                localized zero-crossing time if one triggered (the state after
+                it is the reset state), else ``step_state.t``.
+            tf: The float end of the major step.
+            triggered: Whether a zero crossing ended the step.
+        """
+        if not self._fixed_enabled(results_data):
+            return results_data
+        from ..backend import numpy_api as npa
+        from ..framework.event import IntegerTime
+
+        dense = getattr(step_state, "eval_dense_output", None)
+        if dense is None:
+            dense = step_state.eval_interpolant
+        t_a = context_t0.time
+        t_b = step_state.t
+        y_a = _ravel(context_t0.continuous_state)
+        y_b = step_state.y
+        # A triggered step covers the instants before the crossing on the
+        # integer clock, which is where the next major step (the reset state)
+        # starts. The step that reaches the end of the major step covers every
+        # instant before the major step's integer end. Any other step covers
+        # the instants before its own (float) end.
+        triggered = npa.asarray(triggered)
+        reached_end = (~triggered) & (t_b >= tf)
+        int_zc = npa.where(
+            triggered,
+            IntegerTime.from_decimal(t_end),
+            npa.asarray(IntegerTime.max_int_time, dtype=IntegerTime.dtype),
+        )
+
+        def _include(t, int_t, bound):
+            before_end = (int_t < bound) & (int_t < int_zc)
+            return before_end & (triggered | reached_end | (t < t_end))
+
+        def _sample(t):
+            t = npa.asarray(t, dtype=npa.asarray(t_b).dtype)
+            y = _ravel(dense(t))
+            # The step's own endpoint states exactly, not the interpolant's
+            # rounding of them.
+            y = npa.where(t == t_b, y_b, npa.where(t == t_a, y_a, y))
+            return context_t0.with_time(t).with_continuous_state(
+                step_state.unravel(y)
+            )
+
+        return self._write_instants(results_data, _include, _sample)
+
+    def save_fixed_held(self, results_data, context, int_tf):
+        """Write the instants of a major step without continuous state.
+
+        The state is held at its value at the step's start; the recorded
+        signals are evaluated at each instant's own time.
+        """
+        if not self._fixed_enabled(results_data):
+            return results_data
+        from ..backend import numpy_api as npa
+        from ..framework.event import IntegerTime
+
+        int_tf = npa.asarray(int_tf, dtype=IntegerTime.dtype)
+
+        def _include(t, int_t, bound):
+            return int_t < int_tf
+
+        def _sample(t):
+            return context.with_time(t)
+
+        return self._write_instants(results_data, _include, _sample)
+
+    def save_fixed_final(self, results_data, context, int_time):
+        """Write the instants up to and including the end of the run."""
+        if not self._fixed_enabled(results_data):
+            return results_data
+        from ..backend import numpy_api as npa
+        from ..framework.event import IntegerTime
+
+        int_time = npa.asarray(int_time, dtype=IntegerTime.dtype)
+        time = context.time
+
+        def _include(t, int_t, bound):
+            return int_t <= int_time
+
+        def _sample(t):
+            return context.with_time(npa.asarray(t, dtype=npa.asarray(time).dtype))
+
+        return self._write_instants(results_data, _include, _sample)
 
     @staticmethod
     def classify_signal_cadence(

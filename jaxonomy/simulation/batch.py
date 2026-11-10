@@ -42,7 +42,7 @@ from ..framework.port import OutputPort
 from .errors import remap_simulation_errors
 from .provenance import ProvenanceManifest, compute_provenance
 from .results_recorder import maybe_warn_recording_truncation
-from .simulator import simulate, _check_options
+from .simulator import simulate, _apply_results_options, _check_options
 from .types import ResultsOptions, SimulationResults, SimulatorOptions
 
 __all__ = [
@@ -516,6 +516,8 @@ def simulate_batch(
             template ``diagram``; they are remapped per updated diagram for the loop
             path but used directly for the kernel / vmap path).
         results_options: Optional :class:`ResultsOptions` passed through.
+            With ``ResultsMode.fixed_interval`` every member records the same
+            time grid, so no member is resampled onto another's grid.
         use_vmap: If ``True``, attempt vectorisation via ``jax.vmap`` (pure-JAX
             diagrams only). Raises ``ValueError`` if the diagram is not pure-JAX.
         _force_loop: If ``True``, always use the loop path regardless of diagram
@@ -608,6 +610,9 @@ def _simulate_batch_kernel(
     set_backend("jax")
 
     opts_k = _check_options(diagram, opts, t_span, recorded_signals)
+    # ResultsMode.fixed_interval: every member records the same grid, so the
+    # finalize below takes its exact-slicing path instead of resampling.
+    opts_k = _apply_results_options(opts_k, results_options, t_span)
 
     # Build one base context for the original diagram
     base_ctx = diagram.create_context()

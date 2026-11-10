@@ -340,6 +340,26 @@ Each entry has the same shape:
 - **Workaround**: pass `seed=` to the blocks the list above leaves out,
   or load the weights from a file
 
+### Fixed-interval results — scope
+
+- **Area**: `ResultsOptions(mode=ResultsMode.fixed_interval)`
+- **Status**: partial
+- **What works**: `simulate` on the JAX backend (Dopri5, BDF with or
+  without a mass matrix, `rk4`) and the NumPy backend (scipy RK45), and
+  `simulate_batch` on its loop, kernel and vmap paths
+- **What doesn't**: `ResultsMode.discrete_steps_only` is not implemented
+  and raises `NotImplementedError`; `simulate_distributed` ignores
+  `results_options`. The interval and `t0` must be whole nanoseconds.
+  Changes applied to the state only at the end of a major step (the opt-in
+  DAE projections, declared state projections under Dopri5 / BDF, Zeno
+  freezing) are not reflected in the rows inside that step, which come from
+  the solver's unprojected interpolant. Under `rk4` the zero-crossing times
+  are located with a linear interpolant, so rows after an event carry that
+  location error (about 1e-5 m on a bouncing ball at a 1 ms step) even
+  though rows between events use the cubic Hermite
+- **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
+  `max_minor_step_size`
+
 ### Precision is process-wide while `simulate` runs
 
 - **Area**: `SimulatorOptions(precision=...)`

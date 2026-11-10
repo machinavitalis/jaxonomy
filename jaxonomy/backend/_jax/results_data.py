@@ -399,6 +399,42 @@ class JaxResultsData(AbstractResultsData):
     # path (record_solver_states=False) is byte-equivalent.
     interpolant_buffer: Optional[InterpolantBuffer] = None
 
+    # ResultsMode.fixed_interval: ``fixed_index`` is the next grid instant to
+    # write and ``fixed_bound`` the integer end of the current major step
+    # (see ``ResultsRecorder.save_fixed_step``).  Both stay ``None`` in auto
+    # mode, where they add no leaves to the pytree.
+    fixed_index: Optional["Array"] = None
+    fixed_bound: Optional["Array"] = None
+
+    def with_fixed_interval_state(self) -> JaxResultsData:
+        """Mark this buffer as written by grid index (fixed-interval mode)."""
+        from ...framework.event import IntegerTime
+
+        return dataclasses.replace(
+            self,
+            fixed_index=jnp.asarray(0, dtype=jnp.int32),
+            fixed_bound=jnp.asarray(0, dtype=IntegerTime.dtype),
+        )
+
+    def write_at(self, index, context: ContextBase, time) -> JaxResultsData:
+        """Write row ``index`` with the signals evaluated in ``context``.
+
+        Fixed-interval mode only: the row is addressed by its grid index, so
+        the buffer neither wraps nor decimates.
+        """
+        y = self.eval_sources(context)
+        outputs = {
+            key: self.outputs[key].at[index].set(y[key], mode="drop")
+            for key in self.source_dict
+        }
+        times = self.time.at[index].set(time, mode="drop")
+        return dataclasses.replace(
+            self,
+            outputs=outputs,
+            time=times,
+            n_steps=self.n_steps + 1,
+        )
+
     @staticmethod
     def initialize(
         context: ContextBase,
@@ -644,6 +680,8 @@ def _solution_flatten(solution: JaxResultsData):
         solution.step_count,
         solution.per_signal_buffers,
         solution.interpolant_buffer,
+        solution.fixed_index,
+        solution.fixed_bound,
     )
     aux_data = (
         solution.source_dict,
@@ -666,6 +704,8 @@ def _solution_unflatten(aux_data, children):
         step_count,
         per_signal_buffers,
         interpolant_buffer,
+        fixed_index,
+        fixed_bound,
     ) = children
     source_dict, buffer_length, np_data, per_signal_classifications, vmapped = aux_data
     return JaxResultsData(
@@ -682,6 +722,8 @@ def _solution_unflatten(aux_data, children):
         per_signal_classifications=per_signal_classifications,
         vmapped=vmapped,
         interpolant_buffer=interpolant_buffer,
+        fixed_index=fixed_index,
+        fixed_bound=fixed_bound,
     )
 
 

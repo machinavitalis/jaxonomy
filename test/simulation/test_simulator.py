@@ -671,8 +671,8 @@ def test_notimplemented_output_mode():
     print(e)
 
     assert (
-        "Simulation output mode discrete_steps_only is not supported. Only 'auto' is presently supported."
-        in str(e)
+        "Simulation output mode discrete_steps_only is not supported. "
+        "Supported modes are 'auto' and 'fixed_interval'." in str(e)
     )
 
 

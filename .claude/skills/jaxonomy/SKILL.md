@@ -85,6 +85,41 @@ print(results.time.shape, results.outputs["x"].shape)
   `None`. This is the most common reason a first Jaxonomy script appears to
   produce nothing.
 
+### Results options: the solver's steps or a fixed grid
+
+By default (`ResultsMode.auto`) a row is recorded at every solver step and
+event, so `results.time` is wherever the solver chose to step — it changes
+with `rtol`, the solver, and even the machine. To compare runs, or to key
+rows on time, ask for a fixed grid:
+
+```python
+from jaxonomy.simulation import ResultsMode, ResultsOptions
+
+results = jx.simulate(
+    diagram, context, (0.0, 10.0),
+    recorded_signals={"x": plant.output_ports[0]},
+    results_options=ResultsOptions(
+        mode=ResultsMode.fixed_interval, fixed_results_interval=0.01,
+    ),
+)
+# results.time is t0 + k * 0.01 for k = 0..1000, exact on integer nanoseconds
+```
+
+- Rows are evaluated from the solver's own continuous extension (Dopri5 /
+  scipy RK45 dense output, the BDF interpolating polynomial; a cubic Hermite
+  for fixed-step `rk4`), so their error is of the solver's own order rather
+  than a linear interpolation's, and the solver takes exactly the steps it
+  takes in `auto` mode.
+- An instant on a discrete update or a zero-crossing reset gets the state
+  after it; rows are never interpolated across an event. A terminal event
+  ends the grid at the last instant reached.
+- The interval (and `t0`) must be whole nanoseconds; `t_end` is a row only
+  when it falls on the grid. `max_results_interval` (which caps the step in
+  `auto` mode) is ignored here, with a warning.
+- The row count is static, so with `postprocess=False` `results.time` and
+  `results.outputs` are fixed-shape `(N + 1, ...)` arrays under `jax.jit`,
+  `jax.vmap` and `jax.jacfwd`; `simulate_batch` members share the grid.
+
 ### Library blocks
 
 Standard blocks live under `jx.library`, split by category (sources, math_ops,

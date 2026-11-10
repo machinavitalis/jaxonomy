@@ -59,6 +59,9 @@ class RK4State(ODESolverState):
     """
 
     y_prev: Array = None
+    # Time derivative at ``(t_prev, y_prev)``; with ``f`` at ``(t, y)`` it
+    # gives the cubic Hermite dense output used for fixed-interval results.
+    f_prev: Array = None
     unravel: Callable = None
 
     def __post_init__(self):
@@ -66,6 +69,8 @@ class RK4State(ODESolverState):
             self.t_prev = self.t
         if self.y_prev is None:
             self.y_prev = self.y
+        if self.f_prev is None:
+            self.f_prev = self.f
 
     def eval_interpolant(self, t_eval: float) -> Array:
         if self.unravel is None:
@@ -77,6 +82,25 @@ class RK4State(ODESolverState):
         alpha = jnp.where(span == 0, 0.0, (t_eval - self.t_prev) / span)
         alpha = alpha.astype(self.y.dtype)
         y_interp = self.y_prev + alpha * (self.y - self.y_prev)
+        return self.unravel(y_interp)
+
+    def eval_dense_output(self, t_eval: float) -> Array:
+        """Cubic Hermite interpolant through the step's endpoint states and slopes.
+
+        RK4 has no native continuous extension; this is the lower-order
+        fallback that ``ResultsMode.fixed_interval`` samples.  Its error is
+        O(dt**4), the same order as RK4's global error.  Zero-crossing
+        localisation keeps using the linear ``eval_interpolant``.
+        """
+        if self.unravel is None:
+            raise ValueError("Unravel function not set: cannot evaluate interpolant.")
+        h = (self.t - self.t_prev).astype(self.y.dtype)
+        s = jnp.where(h == 0, 0.0, (t_eval - self.t_prev) / jnp.where(h == 0, 1.0, h))
+        s = s.astype(self.y.dtype)
+        dy = self.y - self.y_prev
+        c2 = 3.0 * dy - h * (2.0 * self.f_prev + self.f)
+        c3 = -2.0 * dy + h * (self.f_prev + self.f)
+        y_interp = self.y_prev + s * (h * self.f_prev + s * (c2 + s * c3))
         return self.unravel(y_interp)
 
     @property
@@ -94,11 +118,14 @@ class RK4State(ODESolverState):
             dt=self.dt,
             t_prev=self.t,
             y_prev=self.y,
+            f_prev=self.f,
             unravel=self.unravel,
         )
 
     def tree_flatten(self):
-        children = (self.y, self.t, self.f, self.dt, self.t_prev, self.y_prev)
+        children = (
+            self.y, self.t, self.f, self.dt, self.t_prev, self.y_prev, self.f_prev,
+        )
         aux_data = (self.unravel,)
         return children, aux_data
 

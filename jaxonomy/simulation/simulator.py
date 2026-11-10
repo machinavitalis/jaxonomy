@@ -59,7 +59,11 @@ from .zero_crossing_handler import (
     guard_interval_end,
     determine_triggered_guards,
 )
-from .results_recorder import ResultsRecorder
+from .results_recorder import (
+    FixedResultsGrid,
+    ResultsRecorder,
+    fixed_results_grid_spec,
+)
 
 # T-137: modest floor for the auto-sized time-series recording buffer. The old
 # default (= max_major_steps, ~200 for a continuous system) far undershot the
@@ -851,6 +855,33 @@ def _check_options(
     )
 
 
+def _apply_results_options(
+    options: SimulatorOptions,
+    results_options: ResultsOptions | None,
+    t_span: tuple[float, float],
+) -> SimulatorOptions:
+    """Stamp the fixed-interval output grid onto ``options``, if requested.
+
+    ``ResultsMode.fixed_interval`` with ``fixed_results_interval = dt`` records
+    at ``t0 + k * dt`` for ``k = 0..n`` (see ``ResultsOptions``).  The grid is
+    an option field so the compiled-kernel cache keys on it.  Any other mode
+    returns ``options`` unchanged.
+    """
+    if results_options is None or results_options.mode != ResultsMode.fixed_interval:
+        return options
+    if results_options.max_results_interval:
+        warnings.warn(
+            "ResultsOptions.max_results_interval is ignored in fixed_interval "
+            "mode: rows are sampled from the solver's continuous extension at "
+            "fixed_results_interval and the solver step is not capped. Set "
+            "SimulatorOptions.max_minor_step_size to cap the step.",
+            UserWarning,
+            stacklevel=3,
+        )
+    spec = fixed_results_grid_spec(t_span, results_options.fixed_results_interval)
+    return dataclasses.replace(options, _fixed_results_grid=spec)
+
+
 @remap_simulation_errors
 def simulate(
     system: SystemBase,
@@ -942,7 +973,11 @@ def simulate(
         tspan (tuple[float, float]): The start and end times of the simulation.
         options (SimulatorOptions): Options for the simulation process and ODE solver.
         results_options (ResultsOptions): Options related to how the outputs are
-            stored, interpolated, and returned.
+            stored, interpolated, and returned. With
+            ``ResultsMode.fixed_interval`` the rows are at ``t0 + k * dt``
+            (see ``ResultsOptions``), and with ``postprocess=False``
+            ``results.time`` and ``results.outputs`` are the fixed-shape
+            ``(n + 1, ...)`` buffers, usable under ``jit`` and ``vmap``.
         recorded_signals (dict[str, OutputPort]):
             Dictionary of ports for which the time series should be recorded.
             Each recorded series is read back as ``results.outputs[name]``,
@@ -1075,11 +1110,13 @@ def simulate(
     if results_options is None:
         results_options = ResultsOptions()
 
-    if results_options.mode != ResultsMode.auto:
+    fixed_interval = results_options.mode == ResultsMode.fixed_interval
+    if results_options.mode != ResultsMode.auto and not fixed_interval:
         raise NotImplementedError(
             f"Simulation output mode {results_options.mode.name} is not supported. "
-            "Only 'auto' is presently supported."
+            "Supported modes are 'auto' and 'fixed_interval'."
         )
+    options = _apply_results_options(options, results_options, t_span)
 
     if system.has_dirty_static_parameters:
         raise ValueError(
@@ -1089,8 +1126,11 @@ def simulate(
     # HACK: Jaxonomy presently does not use interpolant to produce
     # results sample between minor_step end times, so we clamp
     # the minor step size to the max_results_interval instead.
+    # (``fixed_interval`` mode samples the interpolant instead and never
+    # caps the step; ``_apply_results_options`` warns if both are set.)
     if (
-        results_options.max_results_interval is not None
+        not fixed_interval
+        and results_options.max_results_interval is not None
         and results_options.max_results_interval > 0
         # max_minor_step_size is None by default (unbounded), which is
         # always larger than any finite results interval, so it needs
@@ -1326,6 +1366,14 @@ def simulate(
                 _per_signal_times_from_buffers = per_times
             else:
                 _per_signal_times_from_buffers = None
+        elif fixed_interval and results_data is not None:
+            # Fixed-interval rows have a static count, so the raw buffers are
+            # already the results: ``(n + 1, ...)`` arrays that stay traced
+            # under jit / vmap / jacfwd. Rows a terminal event never reached
+            # keep ``time = inf``.
+            time, outputs = results_data.time, dict(results_data.outputs)
+            _per_signal_times_from_buffers = None
+            _interpolant_finalized = None
         else:
             time, outputs = None, None
             _per_signal_times_from_buffers = None
@@ -1446,6 +1494,7 @@ def simulate(
     # at ``t_span[0]``.
     if (
         _final_stride in (None, 1)
+        and not fixed_interval  # starts at t0 by construction
         and time is not None
         and len(time) >= 1
         and not getattr(options, "enable_autodiff", False)
@@ -2143,12 +2192,19 @@ class Simulator:
             )
         else:
             recorder_buffer_length = _MIN_AUTO_BUFFER_LENGTH
+        # ResultsMode.fixed_interval: one row per grid instant, sampled from
+        # the solver's continuous extension (see ``ResultsRecorder``).
+        fixed_grid = None
+        if getattr(options, "_fixed_results_grid", None) is not None:
+            fixed_grid = FixedResultsGrid(*options._fixed_results_grid)
+            per_signal_buffers_classifications = None
         self.results_recorder = ResultsRecorder(
             save_time_series=options.save_time_series,
             recorded_outputs=options.recorded_signals,
             buffer_length=recorder_buffer_length,
             per_signal_buffers_classifications=per_signal_buffers_classifications,
             record_solver_states=self.record_solver_states,
+            fixed_grid=fixed_grid,
         )
 
         # Zero-crossing handler encapsulates guard evaluation and bisection logic
@@ -2433,6 +2489,13 @@ class Simulator:
         # bit-equivalent to the original path because ``triggered``
         # would always be False in that case.
         has_zero_crossings = self.system.has_zero_crossing_events
+        # Fixed-interval rows are written per minor step; the autodiff
+        # forward pass integrates with ``results_data=None`` and records
+        # nothing.
+        record_fixed = (
+            self.results_recorder.fixed_grid is not None
+            and results_data is not None
+        )
 
         def _ode_step(carry):
             _, solver_state, context_t0, results_data, zc_events = carry
@@ -2477,7 +2540,16 @@ class Simulator:
             if not has_zero_crossings:
                 # No-ZC fast path: skip both ``check_triggered`` and the
                 # ``cond(_localize_zc_minor, _no_events_fun)`` branch.
+                if record_fixed:
+                    results_data = self.results_recorder.save_fixed_step(
+                        results_data, context_t0, solver_state,
+                        solver_state.t, tf, False,
+                    )
                 return (False, solver_state, context, results_data, zc_events)
+
+            # The step's own solver state: its continuous extension is what
+            # fixed-interval results sample, up to any zero crossing.
+            step_state = solver_state
 
             # Check for zero-crossing events
             zc_events = self.zc_handler.check_triggered(zc_events, context)
@@ -2500,6 +2572,14 @@ class Simulator:
             solver_state, context, zc_events, results_data = backend.cond(
                 triggered, _localize_zc_minor, _no_events_fun, *args
             )
+
+            if record_fixed:
+                # A triggered step is valid only up to the localized crossing;
+                # the instants after it belong to the reset trajectory.
+                t_end = npa.where(triggered, context.time, step_state.t)
+                results_data = self.results_recorder.save_fixed_step(
+                    results_data, context_t0, step_state, t_end, tf, triggered,
+                )
 
             return (triggered, solver_state, context, results_data, zc_events)
 
@@ -2551,6 +2631,9 @@ class Simulator:
         if self.system.has_continuous_state:
             solver_state = cdata.ode_solver_state
             tf = IntegerTime.as_decimal(int_tf)
+            results_data = self.results_recorder.begin_fixed_interval(
+                results_data, int_tf
+            )
 
             # T-027a-followup-multi-leaf-cascade-architecture (candidate (c)):
             # plumb the per-event ``recovery_just_cleared`` mask down into
@@ -2623,6 +2706,10 @@ class Simulator:
 
             zc_events = self.zc_handler.record_interval_start(zc_events, context)
             results_data = self.results_recorder.save(results_data, context)
+            # Fixed-interval mode: the state is held over the major step.
+            results_data = self.results_recorder.save_fixed_held(
+                results_data, context, int_tf
+            )
 
             # Advance time to the end of the interval
             context = context.with_time(IntegerTime.as_decimal(int_tf))
@@ -3885,6 +3972,11 @@ class Simulator:
                 context,
                 ode_solver_state=sim_state.ode_solver_state,
             )
+            # Fixed-interval mode: the instant at the end time, if it is on
+            # the grid, takes the state after the final discrete update.
+            results_data = self.results_recorder.save_fixed_final(
+                results_data, context, sim_state.int_time
+            )
             sim_state = sim_state._replace(
                 context=context,
                 results_data=results_data,
@@ -3932,6 +4024,9 @@ def _recording_while_loop(
             isinstance(r, JaxResultsData)
             and r.per_signal_buffers is None
             and r.interpolant_buffer is None
+            # Fixed-interval rows are written by index, not by the stride
+            # gate that masks members that are done; select over them.
+            and r.fixed_index is None
         )
 
     is_rd = lambda x: isinstance(x, JaxResultsData)  # noqa: E731

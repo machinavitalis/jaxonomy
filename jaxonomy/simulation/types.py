@@ -627,6 +627,15 @@ class SimulatorOptions:
         default=False, repr=False, compare=False
     )
 
+    # Internal: ``(t0_ns, interval_ns, n)`` when ``simulate`` was asked for
+    # ``ResultsMode.fixed_interval``; the recorder then samples the solver's
+    # continuous extension at ``t0_ns + k * interval_ns`` for ``k = 0..n``.
+    # Set by ``simulate`` / ``simulate_batch`` from ``ResultsOptions``; it is
+    # an option field so the compiled-kernel cache keys on it.
+    _fixed_results_grid: tuple | None = dataclasses.field(
+        default=None, repr=False
+    )
+
     def __post_init__(self):
         # T-A3 follow-up: reconcile the ``max_major_step_size`` alias with
         # the canonical ``max_major_step_length``. When only the alias is set it
@@ -710,6 +719,34 @@ class ResultsMode(Enum):
 @dataclass_json
 @dataclasses.dataclass
 class ResultsOptions:
+    """How ``simulate`` records the time series of ``recorded_signals``.
+
+    Attributes:
+        mode: ``ResultsMode.auto`` (default) records one row per solver step
+            and per event, at the instants the solver chose.
+            ``ResultsMode.fixed_interval`` records one row at each instant
+            ``t0 + k * fixed_results_interval`` for ``k = 0..N``, with ``N``
+            the number of whole intervals in the span (``t_end`` is a row
+            only when it falls on the grid). Instants are computed on integer
+            nanoseconds, so ``round(time * 1e9)`` is exactly ``t0_ns +
+            k * interval_ns`` on every platform, and two runs whose solvers
+            took different steps still share the same time vector. Each row
+            evaluates the recorded signals at the solver's own continuous
+            extension (Dopri5 and scipy RK45 dense output, the BDF
+            interpolating polynomial; a cubic Hermite through the step's
+            endpoint states and derivatives for fixed-step RK4), with the
+            discrete state held from the step's start. The solver's steps are
+            not capped. An instant that coincides with a discrete update or a
+            zero-crossing reset takes the state after it; no row is
+            interpolated across one.
+        max_results_interval: ``auto`` mode only: caps the solver's minor
+            step size so rows are at most this far apart. Ignored, with a
+            warning, in ``fixed_interval`` mode, which never caps the step.
+        fixed_results_interval: the grid spacing in seconds for
+            ``fixed_interval`` mode; a positive whole number of nanoseconds.
+            Ignored in ``auto`` mode.
+    """
+
     mode: Optional[ResultsMode] = ResultsMode.auto
     max_results_interval: Optional[float] = None
     fixed_results_interval: Optional[float] = None
