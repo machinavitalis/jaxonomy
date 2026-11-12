@@ -381,11 +381,11 @@ class TestTerminalEvents:
 
         dt = 0.1  # Effective discrete step length
 
-        # Trigger the event between the first and second major steps.
-        # Since the system doesn't have continuous events, the zero-crossing
-        # is only localized to within one major step.
+        # Trigger the event between the first and second major steps.  The
+        # system has no continuous state, so the crossing is localized by
+        # bisection on time alone and the run ends at the crossing.
         terminal_time = 1.5 * dt
-        t_final = 2 * dt  # Expected actual end time
+        t_final = terminal_time  # Expected actual end time
 
         builder = jaxonomy.DiagramBuilder()
         terminator = builder.add(Terminator(terminal_value=terminal_time))

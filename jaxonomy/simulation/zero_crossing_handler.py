@@ -163,6 +163,45 @@ class ZeroCrossingHandler:
             search_data = backend.fori_loop(*bounds, _body_fun, carry)
         return search_data.context, search_data.guards
 
+    def localize_in_time(self, context_tf, zc_events, int_t0, int_t1):
+        """Localize zero-crossing events by bisection on time alone.
+
+        For a system without continuous state, where no ODE step bounds the
+        interval: without this, an event on a time-driven signal would fire
+        at the end of the major step. The guards are evaluated at each
+        midpoint time with the (empty) continuous state held.
+
+        Returns:
+            tuple: (context_at_zc, updated_zc_events, int_time_before_zc,
+            int_time_at_zc), the last two bracketing the crossing.
+        """
+        _body_fun = partial(
+            _bisection_step_fun, _HeldContinuousState(context_tf.continuous_state)
+        )
+        carry = GuardIsolationData(int_t0, int_t1, zc_events, context_tf)
+        bounds = (0, self.zc_bisection_loop_count)
+        if self.bisection_early_exit:
+            # Same early exit as `localize`.
+            def _cond(c):
+                i, d = c
+                return (i < bounds[1]) & (
+                    d.zc_after_time - d.zc_before_time > 1
+                )
+
+            def _body(c):
+                i, d = c
+                return i + 1, _body_fun(i, d)
+
+            _, search_data = backend.while_loop(_cond, _body, (bounds[0], carry))
+        else:
+            search_data = backend.fori_loop(*bounds, _body_fun, carry)
+        return (
+            search_data.context,
+            search_data.guards,
+            search_data.zc_before_time,
+            search_data.zc_after_time,
+        )
+
     def check_after_discrete_update(
         self, context: "ContextBase", timed_events: "EventCollection"
     ) -> tuple["ContextBase", bool]:
@@ -267,6 +306,16 @@ def determine_triggered_guards(
         )
 
     return jax.tree_util.tree_map(_update, events, is_leaf=_is_zc_event)
+
+
+class _HeldContinuousState:
+    """Stands in for an ODE solution when there is no continuous state."""
+
+    def __init__(self, continuous_state):
+        self._continuous_state = continuous_state
+
+    def eval_interpolant(self, _time):
+        return self._continuous_state
 
 
 def _bisection_step_fun(step_sol, i, carry: GuardIsolationData):

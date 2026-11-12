@@ -2745,6 +2745,17 @@ class Simulator:
             zc_events = self.zc_handler.record_interval_end(zc_events, context)
             zc_events = self.zc_handler.check_triggered(zc_events, context)
 
+            # No ODE step bounds this interval, so locate a crossing in time:
+            # its event then fires when it happens, not at the step's end.
+            if self.system.has_zero_crossing_events:
+                triggered = zc_events.has_triggered
+                context, zc_events, int_tf, results_data = backend.cond(
+                    triggered,
+                    self._localize_zc_in_time,
+                    lambda ctx, events, t0, t1, rd: (ctx, events, t1, rd),
+                    context, zc_events, cdata.t0, int_tf, results_data,
+                )
+
             # Handle any triggered zero-crossing events
             context = self.zc_handler.handle_events(zc_events, context)
 
@@ -2807,6 +2818,18 @@ class Simulator:
             ode_solver_state=solver_state,
             per_event_triggered=per_event_triggered,
         )
+
+    def _localize_zc_in_time(self, context, zc_events, int_t0, int_t1, results_data):
+        """Locate a crossing in a step without continuous state, and record the
+        outputs just before it (where the guards have not crossed yet)."""
+        context, zc_events, int_before, int_tc = self.zc_handler.localize_in_time(
+            context, zc_events, int_t0, int_t1
+        )
+        before = context.with_time(IntegerTime.as_decimal(int_before))
+        results_data = self.results_recorder.save(
+            results_data, before.refresh_port_cache()
+        )
+        return context, zc_events, int_tc, results_data
 
     def _extract_per_event_triggered(self, zc_events):
         """T-027a-followup-multi-leaf-cascade-architecture (candidate (c)):

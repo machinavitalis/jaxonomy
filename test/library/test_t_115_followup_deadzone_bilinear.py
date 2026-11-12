@@ -252,7 +252,6 @@ class TestDeadZoneDefaultSimulationByteEquivalence:
         ramp_arr = r.outputs["ramp"]
         dz_arr = r.outputs["dz"]
         # Legacy reference: where(|u| < hr, 0, u). Default-off behavior.
-        ref = np.zeros_like(ramp_arr)
-        ref[ramp_arr < -half_range] = ramp_arr[ramp_arr < -half_range]
-        ref[ramp_arr > half_range] = ramp_arr[ramp_arr > half_range]
+        # (The run samples the crossing itself, u = -hr exactly.)
+        ref = np.where(np.abs(ramp_arr) < half_range, 0.0, ramp_arr)
         assert np.allclose(ref, dz_arr)
