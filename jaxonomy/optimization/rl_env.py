@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 import abc
+import copy
 from functools import partial
 from typing import TYPE_CHECKING, Hashable
 
@@ -18,6 +19,8 @@ from brax.envs.base import Env as BraxEnv, State as BraxState
 import jaxonomy
 from jaxonomy.library import Constant
 from jaxonomy.framework import DiagramBuilder
+from jaxonomy.framework.error import ShapeMismatchError
+from jaxonomy.simulation import SimulatorOptions, estimate_max_major_steps
 
 if TYPE_CHECKING:
     from jaxonomy.framework import SystemBase, ContextBase
@@ -26,19 +29,21 @@ __all__ = ["RLEnv"]
 
 
 def _wrapper_diagram(
-    plant: SystemBase, act_size: int, input_name: str = "const_in"
+    plant: SystemBase, act_size: int, input_name: str = "const_in", shape=None
 ) -> SystemBase:
     """Embed the plant into a larger diagram with a constant input."""
     builder = DiagramBuilder()
     submodel = builder.add(plant)
-    const_in = builder.add(Constant(value=np.zeros(act_size), name=input_name))
+    shape = (act_size,) if shape is None else shape
+    const_in = builder.add(Constant(value=np.zeros(shape), name=input_name))
     builder.connect(const_in.output_ports[0], submodel.input_ports[0])
     return builder.build()
 
 
 def _prepare_context(input_id, context: ContextBase, u: jax.Array) -> ContextBase:
     """Prepare the context by updating the input port with the new value."""
-    u_context = context[input_id].with_parameter("value", u)
+    shape = jnp.shape(context[input_id].parameters["value"])
+    u_context = context[input_id].with_parameter("value", jnp.reshape(u, shape))
     return context.with_subcontext(input_id, u_context)
 
 
@@ -46,13 +51,14 @@ def _forward(
     system: SystemBase,
     dt: float,
     input_id: Hashable,
+    options: SimulatorOptions,
     context: ContextBase,
     u: jax.Array,
 ) -> ContextBase:
     """Simulate the system forward in time and return the final context."""
     context = _prepare_context(input_id, context, u)
     t0 = context.time
-    results = jaxonomy.simulate(system, context, (t0, t0 + dt))
+    results = jaxonomy.simulate(system, context, (t0, t0 + dt), options=options)
     return results.context
 
 
@@ -73,9 +79,22 @@ class RLState(BraxState):
 
 
 class RLEnv(BraxEnv):
-    """Base class for reinforcement learning environments in Jaxonomy."""
+    """Base class for reinforcement learning environments in Jaxonomy.
 
-    def __init__(self, plant: SystemBase, act_size: int, dt: float):
+    ``step`` is differentiable: ``jax.grad`` of a reward through it works, as
+    the simulation runs with ``enable_autodiff=True`` and a major-step bound
+    estimated for one ``dt`` unless ``sim_options`` says otherwise.  The action
+    is a vector of ``act_size`` entries; a plant whose input is a scalar gets
+    the single entry of a one-entry action.
+    """
+
+    def __init__(
+        self,
+        plant: SystemBase,
+        act_size: int,
+        dt: float,
+        sim_options: SimulatorOptions = None,
+    ):
         if len(plant.input_ports) != 1:
             raise ValueError("Plant must have exactly one input port.")
 
@@ -87,15 +106,33 @@ class RLEnv(BraxEnv):
         self._plant_id = plant.system_id
         self.dt = dt
 
-        # Embed the plant within a simple wrapper diagram that has a constant input
+        # Embed the plant within a simple wrapper diagram that has a constant
+        # input: a vector of ``act_size``, or a scalar for a one-entry action
+        # into a plant that takes a scalar.
         input_name = "const_in"
-        self.diagram = _wrapper_diagram(plant, act_size, input_name=input_name)
+        shape = None
+        if act_size == 1:
+            # Probed on a copy: a failed context creation leaves shapes
+            # inferred from the wrong input in the blocks it touched.
+            try:
+                _wrapper_diagram(copy.deepcopy(plant), 1).create_context()
+            except ShapeMismatchError:
+                shape = ()
+        self.diagram = _wrapper_diagram(
+            plant, act_size, input_name=input_name, shape=shape
+        )
+        self._static_context = self.diagram.create_context()
         input_id = self.diagram[input_name].system_id
 
-        self._forward = partial(_forward, self.diagram, dt, input_id)
-        self._get_obs = partial(_get_obs, plant, input_id)
+        if sim_options is None:
+            sim_options = SimulatorOptions(
+                enable_autodiff=True,
+                max_major_steps=estimate_max_major_steps(self.diagram, (0.0, dt)),
+            )
+        self.sim_options = sim_options
 
-        self._static_context = self.diagram.create_context()
+        self._forward = partial(_forward, self.diagram, dt, input_id, sim_options)
+        self._get_obs = partial(_get_obs, plant, input_id)
         obs = self._get_obs(self._static_context, jnp.zeros(self._act_size))
         self._obs_size = obs.size
 

@@ -123,3 +123,44 @@ def test_randomization(env, rng):
 
     assert randomized_context is not None
     assert isinstance(randomized_context, jaxonomy.framework.ContextBase)
+
+
+def _first_order_plant(adapter):
+    """x' = -x + u, built from a Gain and an Integrator (scalar signals)."""
+    b = jaxonomy.DiagramBuilder()
+    x = b.add(library.Integrator(0.0, name="x"))
+    k = b.add(library.Gain(-1.0, name="k"))
+    s = b.add(library.Adder(2, operators="++", name="s"))
+    b.connect(x.output_ports[0], k.input_ports[0])
+    b.connect(k.output_ports[0], s.input_ports[0])
+    b.connect(s.output_ports[0], x.input_ports[0])
+    if adapter:
+        a = b.add(library.FeedthroughBlock(lambda u: u[0], name="adapter"))
+        b.connect(a.output_ports[0], s.input_ports[1])
+        b.export_input(a.input_ports[0], "u")
+    else:
+        b.export_input(s.input_ports[1], "u")
+    b.export_output(x.output_ports[0], "y")
+    return b.build(name="plant")
+
+
+class _TrackOne(RLEnv):
+    def get_reward(self, pipeline_state, obs, act):
+        return -jnp.sum((obs - 1.0) ** 2)
+
+
+@requires_jax()
+@pytest.mark.parametrize("adapter", [True, False], ids=["adapter", "scalar_input"])
+def test_reward_is_differentiable_through_step(adapter):
+    env = _TrackOne(_first_order_plant(adapter), 1, 0.1)
+    state = env.reset(jax.random.PRNGKey(0))
+
+    def reward(a):
+        return env.step(state, a).reward
+
+    grad = jax.grad(reward)(jnp.array([0.5]))
+    # y(dt) = u (1 - e^-dt) from y(0) = 0, so d/du -(y - 1)^2 = -2 (y - 1)(1 - e^-dt)
+    g = 1.0 - jnp.exp(-0.1)
+    expected = -2.0 * (0.5 * g - 1.0) * g
+    assert grad.shape == (1,)
+    assert float(grad[0]) == pytest.approx(float(expected), rel=1e-4)
