@@ -15,8 +15,9 @@ last-digit change while catching nothing a plain execution does not. Notebooks
 that need to assert something specific do it with an ``assert`` cell in the
 notebook itself, which this gate then enforces for free.
 
-The executed notebook is never written back — this only ever reads from
-``docs/``.
+The executed notebook is never written back, and a tracked file a notebook
+rewrites while it runs (a figure it saves under ``media/``) is put back
+afterwards, so running the gate leaves the checkout clean.
 
 Notebooks run with their own directory as the working directory, which means
 the repository root is *not* on the kernel's path and ``import jaxonomy``
@@ -36,8 +37,11 @@ every pull request, everything else carries the ``notebook`` marker that
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -71,6 +75,39 @@ def _execute(nb: Notebook) -> None:
         allow_errors=False,
     )
     client.execute()
+
+
+def _git(*args: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(REPO_ROOT), *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
+
+
+@contextlib.contextmanager
+def _tracked_files_restored(directory: Path):
+    """Put back every tracked file under ``directory`` that changed while the body ran."""
+
+    def modified() -> set[str]:
+        out = _git("diff", "--name-only", "--", str(directory))
+        return (
+            set(out.stdout.split())
+            if out is not None and out.returncode == 0
+            else set()
+        )
+
+    before = modified()
+    try:
+        yield
+    finally:
+        rewritten = sorted(modified() - before)
+        if rewritten:
+            _git("checkout", "--", *rewritten)
 
 
 @pytest.fixture
@@ -151,7 +188,8 @@ def test_notebook_executes(nb: Notebook, repo_under_test, headless_matplotlib):
         if not (nb.run_dir / artifact).exists():
             pytest.skip(f"missing input artifact {artifact} (not tracked in the repo)")
 
-    _execute(nb)
+    with _tracked_files_restored(nb.run_dir):
+        _execute(nb)
 
 
 def test_manifest_covers_every_discovered_notebook():
