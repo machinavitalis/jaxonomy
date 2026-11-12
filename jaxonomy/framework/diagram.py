@@ -28,7 +28,7 @@ from collections import OrderedDict
 
 from ..logging import logger
 from .event import DiagramEventCollection, FlatEventCollection
-from .error import InputNotConnectedError, StaticError
+from .error import InputNotConnectedError, LoopItem, StaticError
 from .system_base import SystemBase, UpstreamEvalError, next_system_id
 from .leaf_system import _check_values_compatible, LeafSystem
 from .context_factory import DiagramContextFactory
@@ -110,17 +110,126 @@ def _diagram_rebuild_leaf_systems(d: "Diagram") -> None:
 
 
 class AlgebraicLoopError(StaticError):
-    def __init__(self, name: str, loop: list[DirectedPortLocator]):
-        # `loop` is a list of ports that form a cycle. From there, we can recover
-        # system, direction and index as port[0], port[1], port[2] respectively.
-        str_loop = " \u2192 ".join(
-            f"{port[0].name_path_str}.{port[1]}[{port[2]}]" for port in loop
-        )
+    """An algebraic loop: a cycle of direct feedthrough with no state on it.
+
+    ``loop`` lists the ports of one cycle in order, from its canonical port
+    (the smallest by block name path, direction and index) back to that
+    port, and ``loops`` holds one such cycle for every independent loop of
+    the diagram (every strongly connected component of the feedthrough graph).
+    """
+
+    def __init__(
+        self,
+        name: str,
+        loop: list[DirectedPortLocator],
+        loops: list[list[DirectedPortLocator]] = None,
+    ):
+        # Each loop is a list of ports that form a cycle. From there, we can
+        # recover system, direction and index as port[0], port[1], port[2].
+        loops = [loop] if loops is None else loops
+
+        def _str(cycle):
+            return " \u2192 ".join(
+                f"{port[0].name_path_str}.{port[1]}[{port[2]}]" for port in cycle
+            )
+
+        if len(loops) == 1:
+            message = f"Algebraic loop detected in {name}: {_str(loops[0])}"
+        else:
+            message = f"Algebraic loop detected in {name}: {len(loops)} algebraic loops: " + "; ".join(
+                f"({i}) {_str(c)}" for i, c in enumerate(loops, 1)
+            )
         super().__init__(
-            f"Algebraic loop detected in {name}: {str_loop}",
-            loop=loop,
+            message,
+            loop=loops[0],
             system=None,  # Not applicable since this involves multiple systems
         )
+        self.loops = [
+            [LoopItem(
+                name_path=loc[0].name_path,
+                ui_id_path=loc[0].ui_id_path,
+                port_direction=loc[1],
+                port_index=loc[2],
+            ) for loc in cycle]
+            for cycle in loops
+        ]
+        self.loop = self.loops[0]
+
+
+def _canonical_loops(nodes, edges) -> list[list[DirectedPortLocator]]:
+    """One cycle per strongly connected component of the port graph, each
+    from its canonical port (smallest by name path, direction, index) back to
+    it along a shortest path, components ordered by that port. Independent of
+    set iteration order, so the report is the same in every interpreter."""
+
+    def key(port):
+        return (port.system.name_path_str, port.direction, port.index)
+
+    order = sorted(nodes, key=key)
+    succ = {n: sorted(edges.get(n, ()), key=key) for n in order}
+
+    # Tarjan's algorithm, iterative (diagrams can be deep).
+    index, low, on_stack, stack, sccs, counter = {}, {}, set(), [], [], [0]
+    for root in order:
+        if root in index:
+            continue
+        work = [(root, iter(succ[root]))]
+        index[root] = low[root] = counter[0]
+        counter[0] += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, it = work[-1]
+            advanced = False
+            for nxt in it:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = counter[0]
+                    counter[0] += 1
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(succ[nxt])))
+                    advanced = True
+                    break
+                if nxt in on_stack:
+                    low[node] = min(low[node], index[nxt])
+            if advanced:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == index[node]:
+                comp = set()
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    comp.add(member)
+                    if member is node:
+                        break
+                if len(comp) > 1 or node in succ[node]:
+                    sccs.append(comp)
+
+    loops = []
+    for comp in sccs:
+        start = min(comp, key=key)
+        parent, queue, last = {}, [start], None
+        while queue and last is None:
+            node = queue.pop(0)
+            for nxt in succ[node]:
+                if nxt not in comp:
+                    continue
+                if nxt is start:
+                    last = node
+                    break
+                if nxt not in parent:
+                    parent[nxt] = node
+                    queue.append(nxt)
+        path = [last]  # walk back from the port that closes the cycle
+        while path[-1] is not start:
+            path.append(parent[path[-1]])
+        cycle = path[::-1] + [start]
+        loops.append((key(start), [p.directed_locator for p in cycle]))
+    return [cycle for _, cycle in sorted(loops, key=lambda item: item[0])]
 
 
 @dataclasses.dataclass
@@ -1031,7 +1140,8 @@ class Diagram(SystemBase):
             if node.directed_locator in visited:
                 continue
             if _graph_has_cycle(node, visited, stack):
-                raise AlgebraicLoopError(self.name, stack)
+                loops = _canonical_loops(nodes, edges)
+                raise AlgebraicLoopError(self.name, loops[0], loops=loops)
 
     @property
     def has_dirty_static_parameters(self) -> bool:
