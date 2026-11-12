@@ -50,6 +50,7 @@ from ..framework import (
     flatten_diagram,
 )
 from ..framework.diagram import Diagram
+from ..framework.unit_propagation import recorded_signal_units
 from .. import backend
 from .errors import remap_simulation_errors
 from .seeding import apply_seed, check_job_seed, find_random_blocks, require_seeded
@@ -1696,6 +1697,7 @@ def simulate(
         dae_drift_trace=dae_drift_trace,
         event_times=event_times,
         early_stop=early_stop,
+        units=recorded_signal_units(options.recorded_signals) if outputs is not None else None,
         timings=clock.finish(),
     )
 

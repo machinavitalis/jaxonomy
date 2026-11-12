@@ -837,6 +837,13 @@ class SimulationResults(NamedTuple):
     # not made by ``simulate``.
     timings: Optional[Any] = None
 
+    # The physical unit of each recorded signal, keyed like ``outputs``: a
+    # ``framework.units.Unit``, or ``None`` for a signal whose unit nothing
+    # declares or determines.  Units come from declared port units and
+    # parameter units, carried through the diagram by
+    # ``propagate_diagram_units``.  ``None`` when nothing was recorded.
+    units: Optional[dict] = None
+
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.
 
@@ -929,6 +936,11 @@ class SimulationResults(NamedTuple):
             provenance=self.provenance,
             dae_drift_trace=self.dae_drift_trace,
             event_times=self.event_times,
+            units=(
+                {name: self.units.get(name) for name in signals}
+                if self.units is not None
+                else None
+            ),
         )
 
     def query(self, t, signal: Optional[str] = None):

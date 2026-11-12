@@ -31,6 +31,7 @@ from .diagram_builder import DiagramBuilder
 from .diagram import Diagram
 from .flatten import flatten_diagram, leaf_connections
 from .parameter import Parameter, ParameterCache
+from .parameter_table import ParameterInfo
 from .submodel import submodel_function
 from .error import (
     JaxonomyError,
@@ -151,6 +152,7 @@ __all__ = [
     "BlockRuntimeError",
     "ErrorCollector",
     "Parameter",
+    "ParameterInfo",
     "ParameterCache",
     "submodel_function",
     "DependencyTicket",

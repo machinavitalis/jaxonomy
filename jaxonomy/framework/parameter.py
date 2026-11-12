@@ -57,7 +57,7 @@ import dataclasses
 import enum
 from functools import wraps
 import threading
-from typing import Union, TYPE_CHECKING
+from typing import Any, Union, TYPE_CHECKING
 
 import jax
 from jax import Array
@@ -777,6 +777,12 @@ class Parameter:
     # is byte-equivalent to the pre-T-038a behavior.
     _dtype_hint: DTypeLike = None
 
+    # Physical unit of the value: a ``framework.units.Unit`` or a unit
+    # string such as ``"N/m"`` (parsed with ``parse_unit``).  Metadata only:
+    # it never changes the value.  ``propagate_diagram_units`` carries it to
+    # the ports it determines and ``SystemBase.parameter_table`` reports it.
+    units: Any = None
+
     def get(self):
         value = ParameterCache.get(self)
         if self.as_array and not isinstance(value, Array):
@@ -820,6 +826,11 @@ class Parameter:
 
     def __post_init__(self):
         ParameterCache._register(self)  # thread-safe registration
+
+        if isinstance(self.units, str):
+            from .units import parse_unit
+
+            self.units = parse_unit(self.units)
 
         # T-038a — apply optional dtype hint to array-like values.  Skipped
         # when the hint is None (the common path) so this remains a no-op
@@ -1062,6 +1073,101 @@ class Parameter:
             f"system={self.system.name if self.system is not None else None}"
             ")"
         )
+
+
+# A bare number inside a parameter expression: it has no unit of its own and
+# takes the one its partner needs (``x0 + 0.1`` is in x0's unit, ``1 / m`` is
+# in 1/m's).
+_LITERAL = object()
+
+
+def parameter_units(param):
+    """The unit declared for ``param``, or ``None`` if nothing declares one.
+
+    That is its own ``units``; else the unit of the parameter it wraps (a
+    block wraps the ``Parameter`` it is given); else the unit its expression
+    computes from the declared units of the parameters it uses, so
+    ``1 / m`` with ``m`` in kg is in 1/kg. A number alone has no unit.
+    """
+    units = _units_of(param)
+    return None if units is _LITERAL else units
+
+
+def _units_of(value):
+    if isinstance(value, Parameter):
+        if value.units is not None:
+            return value.units
+        if isinstance(value.value, (Parameter, ParameterExpr)):
+            return _units_of(value.value)
+        return None
+    if isinstance(value, ParameterExpr):
+        return _expr_units(value)
+    if isinstance(value, ArrayLikeTypes):
+        return _LITERAL
+    return None
+
+
+def _expr_units(expr: ParameterExpr):
+    # Evaluated left to right like ``ParameterCache._compute``.
+    acc, op, i = None, None, 0
+    have_acc = False
+    while i < len(expr):
+        token = expr[i]
+        if isinstance(token, Ops) and token not in (Ops.NEG, Ops.POS, Ops.ABS):
+            op = token
+            i += 1
+            continue
+        if isinstance(token, Ops):  # unary: the operand's unit is unchanged
+            i += 1
+            token = expr[i] if i < len(expr) else None
+        operand = _units_of(token)
+        if have_acc and op is not None:
+            acc = _combine_units(op, acc, operand, token)
+            op = None
+        else:
+            acc, have_acc = operand, True
+        i += 1
+    return acc
+
+
+def _combine_units(op: Ops, left, right, right_token):
+    from .units import Unit, are_units_compatible
+
+    if op in (Ops.EQ, Ops.NE, Ops.LT, Ops.LE, Ops.GT, Ops.GE):
+        return _LITERAL
+    if op in (Ops.ADD, Ops.SUB, Ops.MOD):
+        if left is _LITERAL or left is None:
+            return right
+        if right is _LITERAL or right is None:
+            return left
+        return left if are_units_compatible(left, right) else None
+    if left is None or right is None:
+        return None
+    if op is Ops.POW:
+        if left is _LITERAL:
+            return _LITERAL if right is _LITERAL else None
+        exponent = right_token if right is _LITERAL else None
+        if (
+            isinstance(left, Unit)
+            and left.offset == 0.0
+            and isinstance(exponent, (int, float, np.integer, np.floating))
+            and float(exponent).is_integer()
+        ):
+            return left ** int(exponent)
+        return None
+    if left is _LITERAL and right is _LITERAL:
+        return _LITERAL
+    left = Unit() if left is _LITERAL else left
+    right = Unit() if right is _LITERAL else right
+    if not (isinstance(left, Unit) and isinstance(right, Unit)):
+        return None
+    if left.offset != 0.0 or right.offset != 0.0:
+        return None
+    if op in (Ops.MUL, Ops.MATMUL):
+        return left * right
+    if op in (Ops.DIV, Ops.FLOORDIV):
+        return left / right
+    return None
 
 
 def with_resolved_parameters(func):

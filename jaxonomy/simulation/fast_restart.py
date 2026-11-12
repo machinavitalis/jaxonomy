@@ -94,6 +94,7 @@ import jax.numpy as jnp
 
 from ..framework.diagram import Diagram
 from ..framework.port import OutputPort
+from ..framework.unit_propagation import recorded_signal_units
 from .batch import _pure_patch_context
 from .errors import remap_simulation_errors
 from .simulator import _check_options
@@ -372,6 +373,7 @@ class FastRestartSimulator:
             time=time,
             outputs=outputs,
             parameters=dict(parameters) if parameters else None,
+            units=recorded_signal_units(self.recorded_signals),
         )
 
     # ------------------------------------------------------------------
@@ -725,6 +727,7 @@ class FastRestartSimulator:
             time=time,
             outputs=outputs,
             parameters=dict(parameters) if parameters else None,
+            units=recorded_signal_units(bundle["recorded_signals"]),
         )
 
     def _maybe_warn_structural_change_for_bundle(

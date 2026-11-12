@@ -39,7 +39,7 @@ from ..backend import utils
 from ..logging import logger
 from .cache import SystemCallback
 from .event import FlatEventCollection
-from .parameter import Parameter
+from .parameter import Parameter, parameter_units
 from .port import InputPort, OutputPort
 from .pprint import pprint_fancy
 from .dependency_graph import DependencyTicket, sort_trackers
@@ -1561,7 +1561,10 @@ class SystemBase:
                 )
             else:
                 self._static_parameters[name] = Parameter(
-                    value=value, system=self, is_static=True
+                    value=value,
+                    system=self,
+                    is_static=True,
+                    units=parameter_units(value),
                 )
 
     def declare_static_parameter(self, name, value):
@@ -1642,6 +1645,7 @@ class SystemBase:
                     shape=shape,
                     system=self,
                     as_array=as_array,
+                    units=parameter_units(default_value),
                 )
             else:
                 if as_array:
@@ -1702,6 +1706,22 @@ class SystemBase:
         """
         merged = {**self._static_parameters, **self._dynamic_parameters}
         return {k: Parameter.unwrap(v) for k, v in merged.items()}
+
+    def parameter_table(self) -> list:
+        """List every parameter of this system and, for a diagram, of every
+        block in it: one :class:`~jaxonomy.framework.ParameterInfo` row per
+        parameter, with its path, owner, value and unit.
+
+        A unit is the one declared on the parameter
+        (``Parameter(10.0, units="N/m")``), or, marked ``units_inferred``,
+        the one the diagram determines for it (an Integrator's
+        ``initial_state`` is in the unit its output carries). A parameter
+        nothing determines a unit for has ``units=None``. If the declared
+        units conflict, the inferred ones are left out with a warning.
+        """
+        from .parameter_table import parameter_table
+
+        return parameter_table(self)
 
     @property
     def has_dirty_static_parameters(self) -> bool:
