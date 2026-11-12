@@ -68,7 +68,10 @@ from .results_recorder import (
 )
 from .early_stop import EventStats, report_early_stop, stop_facts
 from .sliding_mode import make_sliding_modes
-from ..backend._jax.ode_solver_impl import track_last_finite
+from .step_sizes import StepSizeRecorder, state_labels
+from ..backend._jax.ode_solver_impl import (
+    close_window, keep_steps, track_last_finite, track_steps, window_open,
+)
 
 # T-137: modest floor for the auto-sized time-series recording buffer. The old
 # default (= max_major_steps, ~200 for a continuous system) far undershot the
@@ -1342,7 +1345,7 @@ def simulate(
     # Host-side accumulators live on the Simulator, which is now reused across
     # calls, so per-run state must be cleared before each run or a reused
     # kernel would report the union of every run that shared it.
-    for _monitor_attr in ("_dae_drift_monitor", "_bdf_cond_monitor"):
+    for _monitor_attr in ("_dae_drift_monitor", "_bdf_cond_monitor", "_step_recorder"):
         _monitor = getattr(sim, _monitor_attr, None)
         if _monitor is not None:
             _monitor.reset()
@@ -1443,7 +1446,13 @@ def simulate(
     # non-finite, a major-step budget that ran out, or a switching frozen or
     # dropped on the way. Host-side, once, from facts the kernel returned
     # (skipped when traced, e.g. under an outer jit or vmap).
-    early_stop = report_early_stop(system, options, t_span, final_context, stop)
+    early_stop = report_early_stop(
+        system, options, t_span, final_context, stop, initial_context=context
+    )
+    step_sizes = (
+        sim._step_recorder.finalize([lab for _, lab in state_labels(system, context)])
+        if getattr(sim, "_step_recorder", None) is not None else None
+    )
     sliding = sim._sliding.records(stop.get("sliding")) if sim._sliding else None
     if sliding is None and getattr(options, "sliding_mode", False):
         sliding = ()
@@ -1704,6 +1713,7 @@ def simulate(
         event_times=event_times,
         early_stop=early_stop,
         sliding=sliding,
+        step_sizes=step_sizes,
         units=recorded_signal_units(options.recorded_signals) if outputs is not None else None,
         timings=clock.finish(),
     )
@@ -2075,6 +2085,12 @@ class Simulator:
         )
         # Opt-in sliding motion of chattering switches (``sliding_mode``).
         self._sliding = make_sliding_modes(system, options)
+        # Opt-in record of every accepted ODE step (``record_step_sizes``).
+        self._step_recorder = (
+            StepSizeRecorder() if getattr(options, "record_step_sizes", False) else None
+        )
+        if self._step_recorder is not None:
+            ode_solver.track_limit = True  # the limiting state of every step
         # T-027a-followup-vector-tprev: count zero-crossing events at
         # construction time so ``initialize`` can allocate per-event
         # ``zeno_tprev`` / ``zeno_active`` vectors of the correct shape.
@@ -2474,6 +2490,9 @@ class Simulator:
         def _func(y, t):
             return func(y, t, context)
 
+        # Steps are measured against their major step (``close_window``).
+        h_ref = jnp.minimum(tf - solver_state.t, getattr(solver, "hmax", jnp.inf))
+
         if sliding is not None:
             # Sliding switches move with their blended vector field; the
             # solver's stored derivative is refreshed to match.
@@ -2514,7 +2533,7 @@ class Simulator:
             context_tf = self.zc_handler.handle_events(zc_events, context_tf)
 
             # Re-initialize the solver since state may have been reset
-            solver_state = solver.initialize(context_tf)
+            solver_state = keep_steps(solver_state, solver.initialize(context_tf))
             return solver_state, context_tf, zc_events, results_data
 
         def _no_events_fun(
@@ -2574,8 +2593,10 @@ class Simulator:
                 )
 
             # Advance ODE solver
-            solver_state = track_last_finite(
-                solver_state, solver.step(_func, tf, solver_state)
+            solver_state = track_steps(
+                solver_state,
+                track_last_finite(solver_state, solver.step(_func, tf, solver_state)),
+                self._step_recorder, track_forced=getattr(solver, "hmin", 0.0) > 0,
             )
             xc = solver_state.unraveled_state
             context = context_t0.with_time(solver_state.t).with_continuous_state(xc)
@@ -2660,11 +2681,19 @@ class Simulator:
             and results_data is not None
             else backend.while_loop
         )
-        triggered, solver_state, context, results_data, zc_events = loop(
-            _cond_fun,
-            _ode_step,
-            carry,
-        )
+        if getattr(solver_state, "steps", None) is not None and not self.batched:
+            # The step loop runs a window of steps at a time and the step
+            # record is closed between windows, so per step it only counts.
+            def _window(carry):
+                carry = loop(
+                    lambda c: _cond_fun(c) & window_open(c[1]), _ode_step, carry
+                )
+                return (carry[0], close_window(carry[1], h_ref), *carry[2:])
+
+            carry = backend.while_loop(_cond_fun, _window, carry)
+        else:
+            carry = loop(_cond_fun, _ode_step, carry)
+        triggered, solver_state, context, results_data, zc_events = carry
 
         return triggered, solver_state, context, results_data, zc_events
 

@@ -569,6 +569,13 @@ class SimulatorOptions:
     # :mod:`jaxonomy.simulation.sliding_mode`. Not with ``enable_autodiff``.
     sliding_mode: bool = False
 
+    # Record every accepted ODE step (start time, length, the state whose error
+    # estimate limited it) on ``SimulationResults.step_sizes``, a
+    # :class:`~jaxonomy.simulation.step_sizes.StepSizeProfile`; what
+    # :func:`~jaxonomy.simulation.step_sizes.step_size_profile` turns on. One
+    # host callback per step, so off by default.
+    record_step_sizes: bool = False
+
     # T-013a: opt-in per-signal timestamp capture.  The recording pipeline
     # stores every recorded signal at every major step (legacy global-vector
     # behaviour).  When ``per_signal_timestamps=True``, an out-of-JIT post-
@@ -865,6 +872,10 @@ class SimulationResults(NamedTuple):
     # :class:`~jaxonomy.simulation.sliding_mode.SlidingMode` records (empty
     # when none slid); ``None`` when the option is off.
     sliding: Optional[tuple] = None
+
+    # Every accepted ODE step, under ``SimulatorOptions(record_step_sizes=
+    # True)``: a :class:`~jaxonomy.simulation.step_sizes.StepSizeProfile`.
+    step_sizes: Optional[Any] = None
 
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.

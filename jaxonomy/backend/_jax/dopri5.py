@@ -125,6 +125,16 @@ class Dopri5State(ODESolverState):
     # one is kept in ``y_finite``.
     failed: bool = False
     t_window: float = None  # Time at the start of the current progress window
+    # Index of the state whose error estimate was largest relative to its
+    # tolerance on the last accepted step (kept only when the solver's
+    # ``track_limit`` is set, for a step-size profile; else -1), and whether
+    # that step was accepted at ``min_step_size`` with its error above
+    # tolerance.
+    limit: int = None
+    forced: bool = False
+    # ``StepStats`` record of the run's steps for the early-stop report;
+    # ``None`` when tracking is off (the reverse-mode adjoint).
+    steps: object = None
 
     def __post_init__(self):
         if self.t_return is None:
@@ -135,6 +145,8 @@ class Dopri5State(ODESolverState):
             self.t_prev = self.t
         if self.t_window is None:
             self.t_window = self.t
+        if self.limit is None:
+            self.limit = jnp.full((), -1, dtype=int)
 
     # Inherits docstring from `ODESolverState`
     def eval_interpolant(self, t_eval: float) -> Array:
@@ -188,6 +200,9 @@ class Dopri5State(ODESolverState):
             t_finite=self.t_finite,
             failed=self.failed,
             t_window=self.t_window,
+            limit=self.limit,
+            forced=self.forced,
+            steps=self.steps,
         )
 
     @property
@@ -214,6 +229,9 @@ class Dopri5State(ODESolverState):
             self.t_finite,
             self.failed,
             self.t_window,
+            self.limit,
+            self.forced,
+            self.steps,
         )
         aux_data = (self.unravel,)
         return children, aux_data
@@ -221,7 +239,7 @@ class Dopri5State(ODESolverState):
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         (unravel,) = aux_data
-        return cls(*children[:-4], unravel, *children[-4:])
+        return cls(*children[:-7], unravel, *children[-7:])
 
 
 jax.tree_util.register_pytree_node(
@@ -344,6 +362,19 @@ class Dopri5Solver(ODESolverImpl):
         stepped = solver_state.update(
             forced_accept_ratio, next_y, next_f, next_t, next_dt, new_interp_coeff
         )
+        # Both static opt-ins, so the default step computes neither.
+        accepted = forced_accept_ratio <= 1.0
+        if self.hmin > 0.0:
+            forced = at_step_floor & ~nan_error & (error_ratio > 1.0)
+            stepped = dataclasses.replace(
+                stepped, forced=jnp.where(accepted, forced, solver_state.forced)
+            )
+        if getattr(self, "track_limit", False):
+            err_tol = self.atol + self.rtol * jnp.maximum(jnp.abs(y), jnp.abs(next_y))
+            limit = jnp.argmax(jnp.abs(next_y_error) / err_tol).astype(solver_state.limit.dtype)
+            stepped = dataclasses.replace(
+                stepped, limit=jnp.where(accepted, limit, solver_state.limit)
+            )
         if self.enable_autodiff:
             # The adjoint's own step loop does not watch ``failed``, so it
             # keeps the force-accept above as its only termination guard.

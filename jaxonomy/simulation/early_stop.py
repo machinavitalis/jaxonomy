@@ -11,7 +11,12 @@
   (``"max_major_steps"``), possibly because zero-crossing events consumed
   them (chattering or Zeno behaviour), or
 - reached the horizon with a mode whose exit condition already holds, so a
-  switching was frozen or dropped on the way (``"switching"``).
+  switching was frozen or dropped on the way (``"switching"``),
+- accepted steps at ``min_minor_step_size`` with their error above tolerance
+  (``"min_step"``), or
+- reached the horizon through a window where its steps collapsed, because the
+  model is stiff there or its right-hand side is discontinuous
+  (``"step_collapse"``; see :mod:`jaxonomy.simulation.step_sizes`).
 
 Each case ends in one :class:`EarlyStopWarning` (a ``UserWarning``, so
 existing filters apply, and ``warnings.simplefilter("error",
@@ -33,6 +38,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 import numpy as np
 import jax
 import jax.numpy as jnp
+
+from .step_sizes import collapse_text, diagnose_steps, min_step_text
 
 if TYPE_CHECKING:
     from ..framework import ContextBase, SystemBase
@@ -69,8 +76,8 @@ class EarlyStop:
 
     Attributes:
         reason: ``"step_size"``, ``"non_finite"``, ``"max_major_steps"``,
-            ``"switching"``, or ``"no_progress"`` (the run never left its
-            start time).
+            ``"switching"``, ``"min_step"``, ``"step_collapse"``, or
+            ``"no_progress"`` (the run never left its start time).
         time: the time up to which the solution is valid: where the run
             stopped, or the last time the state was finite.
         horizon: the requested end time.
@@ -82,6 +89,10 @@ class EarlyStop:
             overflow.
         events: the zero-crossing events that fired, busiest first.
         message: the text of the warning.
+        collapse: a :class:`~jaxonomy.simulation.step_sizes.StepCollapse`
+            when the solver's steps collapsed in a window (with any reason).
+        min_step: a :class:`~jaxonomy.simulation.step_sizes.MinStep` when
+            steps were accepted at ``min_minor_step_size`` above tolerance.
     """
 
     reason: str
@@ -91,6 +102,8 @@ class EarlyStop:
     signal: Optional[str] = None
     events: tuple = ()
     message: str = ""
+    collapse: Optional[Any] = None
+    min_step: Optional[Any] = None
 
 
 class EventStats(NamedTuple):
@@ -144,6 +157,7 @@ def stop_facts(sim_state) -> dict:
         "t_finite": getattr(solver_state, "t_finite", None),
         "event_stats": sim_state.event_stats,
         "sliding": sim_state.sliding,
+        "steps": getattr(solver_state, "steps", None),
     }
 
 
@@ -450,8 +464,60 @@ def diagnose(
     t_span,
     final_context: Optional["ContextBase"],
     facts: dict,
+    initial_context: Optional["ContextBase"] = None,
 ) -> Optional[EarlyStop]:
     """Build the early-stop report from the kernel's facts, or ``None``."""
+    report = _diagnose(system, options, t_span, final_context, facts)
+    try:
+        collapse, min_step = diagnose_steps(
+            system, options,
+            final_context if final_context is not None else initial_context,
+            facts.get("steps"),
+        )
+    except Exception:
+        collapse, min_step = None, None
+    if collapse is None and min_step is None:
+        return report
+    extra = []
+    if min_step is not None:
+        extra.append(min_step_text(min_step, options))
+    if collapse is not None:
+        extra.append("Its " + collapse_text(collapse))
+    if report is None:
+        tf = float(t_span[1])
+        t_end = float(np.asarray(facts["time"]))
+        blocks = tuple(dict.fromkeys(
+            (min_step.blocks if min_step is not None else ())
+            + (collapse.blocks if collapse is not None else ())
+        ))
+        if min_step is not None:
+            head = (
+                f"Simulation reached t={_fmt(t_end)} but its solution does not "
+                f"meet the tolerances after t = {_fmt(min_step.first)} s."
+            )
+            return EarlyStop(
+                "min_step", min_step.first, tf, blocks,
+                message=" ".join([head] + extra), collapse=collapse,
+                min_step=min_step,
+            )
+        msg = f"Simulation reached t={_fmt(t_end)} but its " + collapse_text(collapse)
+        return EarlyStop(
+            "step_collapse", t_end, tf, blocks, message=msg, collapse=collapse,
+        )
+    return dataclasses.replace(
+        report, message=_insert(report.message, " ".join(extra)),
+        collapse=collapse, min_step=min_step,
+    )
+
+
+def _insert(message: str, extra: str) -> str:
+    """``extra`` after the specific part of ``message``, before its generic
+    hints (``" Also: ..."``)."""
+    head, sep, hints = message.partition(" Also: ")
+    return f"{head} {extra}" + (sep + hints if sep else "")
+
+
+def _diagnose(system, options, t_span, final_context, facts) -> Optional[EarlyStop]:
     if not _is_concrete(facts):
         return None
     t0, tf = float(t_span[0]), float(t_span[1])
@@ -679,11 +745,15 @@ def _diagnose_nonfinite(system, options, final_context, facts, t_finite, tf, met
     )
 
 
-def report_early_stop(system, options, t_span, final_context, facts):
+def report_early_stop(system, options, t_span, final_context, facts,
+                      initial_context=None):
     """Diagnose the run and emit one :class:`EarlyStopWarning`; return the
     :class:`EarlyStop` record (or ``None`` for a healthy run)."""
     try:
-        report = diagnose(system, options, t_span, final_context, facts)
+        report = diagnose(
+            system, options, t_span, final_context, facts,
+            initial_context=initial_context,
+        )
     except Exception:  # never let the diagnosis break a finished run
         return None
     if report is not None:

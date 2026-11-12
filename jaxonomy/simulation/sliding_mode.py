@@ -315,7 +315,9 @@ class SlidingModes:
         context = context.with_time(t_rel).with_continuous_state(
             solver_state.eval_interpolant(t_rel)
         )
-        return solver.initialize(context), context
+        from ..backend._jax.ode_solver_impl import keep_steps
+
+        return keep_steps(solver_state, solver.initialize(context)), context
 
     def event_mask(self, state: SlidingState):
         """Per-event mask of the events of the switches that are sliding."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 import dataclasses
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 from functools import partial
 
 import numpy as np
@@ -35,7 +35,189 @@ __all__ = [
     "norm",
     "error_step_size_too_small",
     "track_last_finite",
+    "StepStats",
+    "StepView",
+    "track_steps",
+    "window_open",
+    "close_window",
+    "keep_steps",
 ]
+
+# The solver's steps are counted in windows of WINDOW_STEPS accepted steps.
+# A window has collapsed when its steps average under COLLAPSE_FRACTION of
+# their major step (capped by max_minor_step_size), or under
+# STRADDLE_FRACTION of it with at least as many rejected steps as accepted
+# ones: the solver straddling a discontinuity, which a smooth or stiff model
+# (a rejection every few steps) does not do. A run of collapsed windows of
+# COLLAPSE_STEPS steps or more is a collapse, which the early-stop report
+# diagnoses (``jaxonomy.simulation.step_sizes``).
+#
+# Cost: an accepted step only increments a counter (``track_steps``); the
+# simulator runs its step loop a window at a time and closes each window
+# between them (``close_window``), so the record's arrays never change inside
+# the step loop. A run starts where its first window does, so its reported
+# start is at most one window, under WINDOW_STEPS * STRADDLE_FRACTION = 1/20
+# of the major step, before the steps collapsed.
+WINDOW_STEPS = 50
+COLLAPSE_STEPS = 1000
+COLLAPSE_FRACTION = 1e-6
+STRADDLE_FRACTION = 1e-3
+
+
+class StepRun(NamedTuple):
+    """A run of consecutive collapsed windows (host-side view)."""
+
+    n: Any  # windows in the run
+    t0: Any  # its start
+    t1: Any  # its end
+    rej: Any  # rejected steps in it
+    # A snapshot at the end of its 1st, 2nd, 4th, 8th, ... window, so
+    # part-way through: the state, the time, and the window's mean step.
+    y: Any
+    t_at: Any
+    h_at: Any
+
+
+class StepView(NamedTuple):
+    """Host-side view of a :class:`StepStats` record."""
+
+    run: StepRun  # the current run of collapsed windows
+    best: StepRun  # the longest finished run
+    n_forced: Any  # steps accepted at the minimum step above tolerance
+    forced_t0: Any  # start of the first of them
+    forced_t1: Any  # end of the last
+    forced_y: Any  # the state at the start of the first
+
+
+# Slots of StepStats.f (times) and StepStats.i (counts).
+W_T0, RUN_T0, RUN_T1, RUN_T_AT, RUN_H_AT = range(5)
+BEST_T0, BEST_T1, BEST_T_AT, BEST_H_AT, FORCED_T0, FORCED_T1 = range(5, 11)
+# REJ0 is the solver's rejected-step count at the start of the window
+# (shifted over a solver restart, which resets the count).
+REJ0, RUN_N, RUN_REJ, BEST_N, BEST_REJ, N_FORCED = range(6)
+
+
+class StepStats(NamedTuple):
+    """What the early-stop report needs to know about a run's steps; carried
+    on the adaptive solvers' states and updated after each accepted step."""
+
+    k: Any  # accepted steps in the current window
+    f: Any  # float[11]: times, slots above
+    i: Any  # int[6]: counts, slots above
+    y: Any  # float[3, n]: the run's, the best run's and the forced snapshot
+
+    @classmethod
+    def initial(cls, y, t) -> "StepStats":
+        t = jnp.asarray(t)
+        return cls(
+            k=jnp.zeros((), dtype=int),
+            f=jnp.zeros((11,), dtype=t.dtype).at[W_T0].set(t),
+            i=jnp.zeros((6,), dtype=int),
+            y=jnp.zeros((3,) + y.shape, y.dtype),
+        )
+
+    def view(self) -> StepView:
+        f, i, y = (np.asarray(a) for a in (self.f, self.i, self.y))
+
+        def run(n, rej, t0, t1, t_at, h_at, row):
+            return StepRun(int(i[n]), float(f[t0]), float(f[t1]), int(i[rej]),
+                           y[row], float(f[t_at]), float(f[h_at]))
+
+        return StepView(
+            run=run(RUN_N, RUN_REJ, RUN_T0, RUN_T1, RUN_T_AT, RUN_H_AT, 0),
+            best=run(BEST_N, BEST_REJ, BEST_T0, BEST_T1, BEST_T_AT, BEST_H_AT, 1),
+            n_forced=int(i[N_FORCED]), forced_t0=float(f[FORCED_T0]),
+            forced_t1=float(f[FORCED_T1]), forced_y=y[2],
+        )
+
+
+def track_steps(prev, new, recorder=None, track_forced=False):
+    """Count the accepted step ``prev -> new`` in ``new.steps``.
+    ``track_forced`` (static: the solver has a minimum step size) also
+    records a step forced at it. With a ``recorder`` (opt-in), also send the
+    step to it. A no-op for solver states that do not track steps."""
+    if getattr(new, "steps", None) is None or getattr(prev, "steps", None) is None:
+        return new
+    s = prev.steps
+    if recorder is not None:
+        jax.debug.callback(recorder.update, prev.t, new.t, jnp.asarray(getattr(new, "limit", -1)))
+    if track_forced:
+        f, i, y = s.f, s.i, s.y
+        forced = jnp.asarray(new.forced, dtype=bool)
+        first = forced & (i[N_FORCED] == 0)
+        f = f.at[FORCED_T0].set(jnp.where(first, jnp.asarray(prev.t, f.dtype), f[FORCED_T0]))
+        f = f.at[FORCED_T1].set(jnp.where(forced, jnp.asarray(new.t, f.dtype), f[FORCED_T1]))
+        i = i.at[N_FORCED].add(forced.astype(i.dtype))
+        y = y.at[2].set(jnp.where(first, prev.y, y[2]).astype(y.dtype))
+        s = s._replace(f=f, i=i, y=y)
+    return dataclasses.replace(new, steps=s._replace(k=s.k + 1))
+
+
+def window_open(state):
+    """Whether the current window of ``state``'s step record has room for
+    another step (``True`` for a state without a record)."""
+    s = getattr(state, "steps", None)
+    return True if s is None else s.k < WINDOW_STEPS
+
+
+def close_window(state, h_ref):
+    """Fold a full window into ``state``'s step record and start the next;
+    a no-op until the window is full. ``h_ref`` is the major step the steps
+    are measured against (capped by ``max_minor_step_size``)."""
+    s = getattr(state, "steps", None)
+    if s is None:
+        return state
+    k, f, i, y = s.k, s.f, s.i, s.y
+    dtype = f.dtype
+    t1 = jnp.asarray(state.t, dtype=dtype)
+    href = jnp.asarray(h_ref, dtype=dtype)
+    full = k >= WINDOW_STEPS
+    n_rej = jnp.asarray(getattr(state, "n_rej", 0), i.dtype)
+    w_rej = n_rej - i[REJ0]
+    mean = (t1 - f[W_T0]) / WINDOW_STEPS
+    collapsed = full & (
+        (mean < COLLAPSE_FRACTION * href)
+        | ((mean < STRADDLE_FRACTION * href) & (w_rej >= WINDOW_STEPS))
+    )
+    n = jnp.where(collapsed, i[RUN_N] + 1, jnp.where(full, 0, i[RUN_N]))
+    snap = collapsed & ((n & (n - 1)) == 0)
+    ended = full & ~collapsed & (i[RUN_N] > i[BEST_N])
+    f = jnp.concatenate([
+        jnp.stack([
+            jnp.where(full, t1, f[W_T0]),
+            jnp.where(collapsed & (i[RUN_N] == 0), f[W_T0], f[RUN_T0]),
+            jnp.where(collapsed, t1, f[RUN_T1]),
+            jnp.where(snap, t1, f[RUN_T_AT]),
+            jnp.where(snap, mean, f[RUN_H_AT]),
+        ]),
+        jnp.where(ended, f[RUN_T0:RUN_H_AT + 1], f[BEST_T0:BEST_H_AT + 1]),
+        f[FORCED_T0:FORCED_T1 + 1],
+    ])
+    i = jnp.stack([
+        jnp.where(full, n_rej, i[REJ0]),
+        n,
+        jnp.where(collapsed, i[RUN_REJ] + w_rej, i[RUN_REJ]),
+        jnp.where(ended, i[RUN_N], i[BEST_N]),
+        jnp.where(ended, i[RUN_REJ], i[BEST_REJ]),
+        i[N_FORCED],
+    ]).astype(i.dtype)
+    y = jnp.stack([
+        jnp.where(snap, state.y, y[0]),
+        jnp.where(ended, y[0], y[1]),
+        y[2],
+    ]).astype(y.dtype)
+    k = jnp.where(full, 0, k).astype(k.dtype)
+    return dataclasses.replace(state, steps=StepStats(k, f, i, y))
+
+
+def keep_steps(old, new):
+    """Carry the step record of ``old`` over a solver restart to ``new``
+    (whose rejected-step count starts again from zero)."""
+    if getattr(new, "steps", None) is None or getattr(old, "steps", None) is None:
+        return new
+    s = old.steps
+    shift = jnp.asarray(getattr(old, "n_rej", 0) - getattr(new, "n_rej", 0), s.i.dtype)
+    return dataclasses.replace(new, steps=s._replace(i=s.i.at[REJ0].add(-shift)))
 
 
 def norm(x):
@@ -253,6 +435,8 @@ class ODESolverImpl(ODESolverBase):
         )
         if not self.enable_autodiff and hasattr(state, "y_finite"):
             state = dataclasses.replace(state, y_finite=state.y, t_finite=state.t)
+        if not self.enable_autodiff and hasattr(state, "steps"):
+            state = dataclasses.replace(state, steps=StepStats.initial(state.y, state.t))
         return state
 
     def _override_initialize_vjp(self):
