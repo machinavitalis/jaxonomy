@@ -279,17 +279,15 @@ class SimulatorOptions:
     min_minor_step_size: float = None
     max_minor_step_size: float = None
 
-    # This is used to bound the number of "checkpoints" in the adjoint solver and
-    # is used only when autodiff is enabled.  The adjoint re-integrates the state
-    # backward in time from each checkpoint, which amplifies error in a decaying
-    # (dissipative) state by roughly exp(gap / tau), where gap is the time between
-    # checkpoints and tau the state's time constant.  Over horizons much longer
-    # than tau the gradient is then dominated by that error; keep gap within a few
-    # tau by raising this value (it must be even).  Memory grows with
-    # max_checkpoints x number of states for every interval of continuous
-    # integration.  Whether or not the resulting adjoint solve is faster depends
-    # on the details of the problem, for instance on the number of major steps
-    # and the ODE solver tolerance.
+    # The number of states the forward pass keeps for the reverse-mode adjoint,
+    # used only when autodiff is enabled (it must be even).  The reverse pass
+    # re-runs the forward solve over each interval between checkpoints,
+    # recording up to 8 x max_checkpoints (at least 64) points of it, and takes
+    # the state from that record, so the gradient's accuracy is set by the
+    # solver tolerances, not by this value.  Memory grows with max_checkpoints x
+    # number of states for every interval of continuous integration; an
+    # interval that needs more solver steps than its record holds is recorded
+    # at every other step (or coarser), which only loosens the interpolation.
     max_checkpoints: int = 16
 
     # This option determines whether the simulator saves any data.  If the

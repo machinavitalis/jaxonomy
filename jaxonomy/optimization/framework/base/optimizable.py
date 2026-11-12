@@ -125,6 +125,9 @@ class OptimizableBase(ABC):
             Seed for any necessary randomization.
         sim_options: SimulatorOptions
             Options for the simulator that will be used in the optimization loop.
+            The reverse-mode gradient's accuracy follows the solver tolerances
+            (``rtol``, ``atol``) as the simulated loss does; ``max_checkpoints``
+            sets only how much of the forward pass is kept in memory.
     """
 
     def __init__(

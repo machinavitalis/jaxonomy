@@ -4373,7 +4373,24 @@ def _odeint(solver: ODESolverBase, ode_rhs, solver_state, tf, context, checkpoin
     the guarded ODE solve, it does not need to be conditionally wrapped by the simulator
     as the guarded solve does. Hence we can define it as a standalone function.
     """
-    max_checkpoints = solver.max_checkpoints
+    return _integrate(
+        solver,
+        ode_rhs,
+        solver_state,
+        tf,
+        context,
+        solver.max_checkpoints if checkpoint else None,
+    )
+
+
+def _integrate(
+    solver, ode_rhs, solver_state, tf, context, max_checkpoints, record_rhs=False
+):
+    """Integrate to ``tf``, recording at most ``max_checkpoints`` rows.
+
+    A row is ``[y, t]``, or ``[y, y', y'', t]`` with ``record_rhs``.  With
+    ``max_checkpoints=None`` nothing is recorded and only the state returns.
+    """
 
     # Close over the additional arguments so that the RHS function has the
     # signature `func(y, t)`.  We can't do this anywhere upstream because
@@ -4432,20 +4449,35 @@ def _odeint(solver: ODESolverBase, ode_rhs, solver_state, tf, context, checkpoin
 
         # Store the current state and time in the checkpoints array
         # if we have reached the next checkpoint.
-        yt = jnp.append(solver_state.y, solver_state.t)
+        yt = _row(solver_state)
         checkpoints = checkpoints.at[index].set(jnp.where(chk_step, yt, checkpoints[index]))
 
         return i, index, depth, solver_state, checkpoints
 
-    if checkpoint:
+    def _row(solver_state):
+        y, t = solver_state.y, solver_state.t
+        if record_rhs:
+            # y' and y'' = df/dt along the solution, for a quintic interpolant.
+            # y'' by a difference along (y', 1) over a sliver of the step: the
+            # RHS may hold a custom-VJP function, which jvp cannot enter.
+            f = _func(y, t)
+            eps = jnp.sqrt(jnp.finfo(y.dtype).eps) * jnp.maximum(
+                jnp.abs(solver_state.dt), jnp.finfo(y.dtype).tiny
+            )
+            df = (_func(y + eps * f, t + eps) - f) / eps
+            y = jnp.concatenate([y, f, df])
+        return jnp.append(y, t)
+
+    if max_checkpoints is not None:
         # The loop collects the times and states to "checkpoint" the adjoint simulation
         # at certain time steps.  Note that this is returned as auxiliary data - the
         # _odeint function called by Simulator evaluates _odeint_fwd (below), which
         # only returns the solver state and not the collected time series data.
-        checkpoints = jnp.full((max_checkpoints, solver_state.y.size + 1), jnp.nan)
+        row0 = _row(solver_state)
+        checkpoints = jnp.full((max_checkpoints, row0.size), jnp.nan, dtype=row0.dtype)
 
         # Store the initial state and time in the checkpoints array
-        checkpoints = checkpoints.at[0].set(jnp.append(solver_state.y, solver_state.t))
+        checkpoints = checkpoints.at[0].set(row0)
         carry = (0, 0, 1, solver_state, checkpoints)
 
         _i, index, _depth, solver_state, checkpoints = lax.while_loop(
@@ -4463,7 +4495,7 @@ def _odeint(solver: ODESolverBase, ode_rhs, solver_state, tf, context, checkpoin
         # disappeared with the forward step count (tolerance, hmax), which is
         # why it looked erratically tolerance-dependent from the outside.
         index = jnp.minimum(index + 1, max_checkpoints - 1)
-        yt = jnp.append(solver_state.y, solver_state.t)
+        yt = _row(solver_state)
         checkpoints = checkpoints.at[index].set(yt)
 
         # Fill unused entries with the final state
@@ -4501,6 +4533,24 @@ def _is_inexact_array_like(element) -> bool:
     return isinstance(element, (float, complex))
 
 
+# Rows of the dense primal record taken on each checkpoint interval in the
+# reverse pass: per forward checkpoint, with a floor.  An interval that needs
+# more solver steps than this is recorded at every other step (or coarser).
+_DENSE_RECORDS_PER_CHECKPOINT = 8
+_MIN_DENSE_RECORDS = 64
+
+
+def _dense_columns(records, ny):
+    """Split ``[y, y', y'', t]`` rows into the ``(ts, ys, y's, y''s)`` an
+    interpolant takes."""
+    return (
+        records[:, -1],
+        records[:, :ny],
+        records[:, ny : 2 * ny],
+        records[:, 2 * ny : 3 * ny],
+    )
+
+
 def _odeint_adj(solver, ode_rhs, _checkpoint, residuals, adjoints):
     primals, tf, context, ts, ys = residuals
 
@@ -4522,6 +4572,19 @@ def _odeint_adj(solver, ode_rhs, _checkpoint, residuals, adjoints):
     # The validation that the mass matrix has canonical semi-explicit form is also done
     # there (with permutation support for non-canonical orderings).
 
+    # The primal over each checkpoint interval comes from a forward re-run of
+    # that interval, recorded densely and interpolated (the dynamics in
+    # ``initialize_adjoint``), never from integrating the state backward: a
+    # state that decays forward grows backward, and integrating it backward
+    # from a checkpoint amplifies its error as exp(gap / time constant).  So
+    # the checkpoint count trades memory for recomputation, not accuracy.
+    n_records = max(_MIN_DENSE_RECORDS, _DENSE_RECORDS_PER_CHECKPOINT * len(ts))
+    ny = len(yf)
+    held = jnp.concatenate(
+        [yf, ode_rhs(yf, tf, context), jnp.zeros_like(yf), jnp.reshape(tf, (1,))]
+    )
+    dense = _dense_columns(jnp.broadcast_to(held, (n_records, held.size)), ny)
+
     init_adj_state = (
         yf,
         yf_bar,
@@ -4529,35 +4592,42 @@ def _odeint_adj(solver, ode_rhs, _checkpoint, residuals, adjoints):
         jax.tree_util.tree_map(jnp.zeros_like, dynamic_args),
     )
     solver_state, adj_dynamics = solver.initialize_adjoint(
-        ode_rhs, init_adj_state, tf, context
+        ode_rhs, init_adj_state, tf, (context, dense)
     )
 
-    # Mimic the forward solve but with the adjoint dynamics and using the checkpointed
-    # values for restarts.
-    ny = len(yf)
     n_steps = len(ts)
 
-    def body_fun(i, solver_state):
-        # Update the solver state entries corresponding to the primal values with the
-        # values from the forward simulation.
-        idx = n_steps - i
-        adj_state = solver_state.y.at[:ny].set(ys[idx])
-        solver_state = solver_state.with_state_and_time(adj_state, -ts[idx])
-        # Refresh the stored derivative at the teleported state:
-        # ``with_state_and_time`` replaces (y, t) but keeps ``f`` — the RHS
-        # evaluated at the *end of the previous backward sub-interval*, where
-        # the primal slice of the augmented state carried backward-integration
-        # drift.  Dopri5 trusts ``f`` as the first Runge-Kutta stage (and it
-        # enters the error estimate), so a stale value injects an
-        # uncontrolled O(dt·‖Δf‖) error at every checkpoint restart.
+    def solve_interval(k, solver_state):
+        t_lo, t_hi = ts[k - 1], ts[k]
+        rerun = solver._initialize_state(
+            ode_rhs, t_lo, ys[k - 1], solver.mass, primals.unravel, context
+        )
+        _, records = _integrate(
+            solver, ode_rhs, rerun, t_hi, context, n_records, record_rhs=True
+        )
+        args = (context, _dense_columns(records, ny))
+        solver_state = solver_state.with_state_and_time(solver_state.y, -t_hi)
+        # Refresh the stored derivative: the interpolated primal changes with
+        # the record, and Dopri5 trusts ``f`` as its first stage.
         solver_state = dataclasses.replace(
-            solver_state, f=adj_dynamics(adj_state, -ts[idx], context)
+            solver_state, f=adj_dynamics(solver_state.y, -t_hi, args)
         )
         return _odeint(
-            solver, adj_dynamics, solver_state, -ts[idx - 1], context, checkpoint=False
+            solver, adj_dynamics, solver_state, -t_lo, args, checkpoint=False
         )
 
-    solver_state = lax.fori_loop(0, n_steps, body_fun, solver_state)
+    def body_fun(i, solver_state):
+        # Intervals from the last back to the first; unused checkpoints repeat
+        # the final state, so their intervals are empty and skipped.
+        k = n_steps - 1 - i
+        return lax.cond(
+            ts[k] > ts[k - 1],
+            lambda s: solve_interval(k, s),
+            lambda s: s,
+            solver_state,
+        )
+
+    solver_state = lax.fori_loop(0, n_steps - 1, body_fun, solver_state)
 
     _, y0_bar, t0_bar, ctx_bar = solver_state.unravel(solver_state.y)
 

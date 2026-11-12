@@ -246,7 +246,9 @@ def tune_parameters(
         n_iter: Maximum number of optimizer iterations.
         learning_rate: Learning rate for optax optimizers (ignored by scipy).
         sim_options: Optional `SimulatorOptions`. If None, a default with
-            autodiff enabled is used.
+            autodiff enabled is used. The gradient's accuracy follows the
+            solver tolerances (`rtol`, `atol`) as the simulated objective does;
+            `max_checkpoints` sets only how much of the forward pass is kept.
         verbose: If True, log progress to the jaxonomy logger.
 
     Returns:

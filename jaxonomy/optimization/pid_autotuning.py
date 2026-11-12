@@ -145,7 +145,10 @@ class AutoTuner:
         n: int, optional
             Filter coefficient for the continuous-time PID controller
         sim_time: float, optional
-            Simulation time for computation of the error metric
+            Simulation time for computation of the error metric. The metric's
+            gradient comes from reverse-mode autodiff through the simulation,
+            whose accuracy follows the solver tolerances as the metric does
+            (not the number of adjoint checkpoints).
         metric: str, optional
             Error metric to be minimized. Options are "IAE" and "IE"
                 "IAE": Integral of the absolute error

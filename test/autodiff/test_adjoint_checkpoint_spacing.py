@@ -2,16 +2,14 @@
 
 """Adjoint accuracy over horizons much longer than a decaying time constant.
 
-The backward pass of ``_odeint`` re-integrates the state backward in time
-from each forward checkpoint.  A state that decays forward grows backward,
-so drift between checkpoints is amplified roughly as exp(gap / tau), and once
-the state enters the adjoint's Jacobian the gradient is lost (KNOWN_GAPS,
-"Autodiff — long horizons need more adjoint checkpoints").
+A state that decays forward grows backward, so a reverse pass that
+re-integrated the state backward from each forward checkpoint amplified the
+drift between checkpoints roughly as exp(gap / tau).  The reverse pass now
+takes the state from a forward re-run of each checkpoint interval, so the
+gradient matches a central finite difference whatever the gap.
 
 The model is a nonlinear decay driven by a parameter, tau ~ 1 s, over a
-200 s horizon.  With 64 checkpoints the gap stays a few tau and the gradient
-matches a central finite difference; the default 16 do not, which is the
-documented limitation (strict xfail, so a fix shows up here).
+200 s horizon: the default 16 checkpoints leave gaps of many tau.
 """
 
 import jax
@@ -72,10 +70,6 @@ def test_adjoint_accurate_with_closely_spaced_checkpoints():
 
 
 @requires_jax()
-@pytest.mark.xfail(
-    strict=True,
-    reason="known gap: default checkpoints too sparse for a 200-tau horizon",
-)
 def test_adjoint_accurate_with_default_checkpoints():
     grad, fd = _grad_and_fd(16)
     assert grad == pytest.approx(fd, rel=1e-6)

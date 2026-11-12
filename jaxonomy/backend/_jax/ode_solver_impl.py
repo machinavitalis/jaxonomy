@@ -84,6 +84,33 @@ def track_last_finite(prev, new):
     )
 
 
+def hermite_interpolate(dense, t):
+    """Quintic Hermite interpolant of a recorded trajectory at time ``t``.
+
+    ``dense`` is ``(ts, ys, dys, d2ys)``: non-decreasing times, states and the
+    states' first and second time derivatives, one row per record (repeated
+    rows pad the end).  Quintic, so the interpolant is as accurate as a
+    fifth-order solver's own steps.  Outside the recorded span the nearest
+    end is held.
+    """
+    ts, ys, dys, d2ys = dense
+    i = jnp.clip(jnp.searchsorted(ts, t, side="right") - 1, 0, ts.shape[0] - 2)
+    t0, t1 = ts[i], ts[i + 1]
+    h = t1 - t0
+    s = jnp.clip((t - t0) / jnp.where(h > 0, h, 1.0), 0.0, 1.0)
+    s2, s3 = s * s, s * s * s
+    s4, s5 = s3 * s, s3 * s2
+    y = (
+        (1 - 10 * s3 + 15 * s4 - 6 * s5) * ys[i]
+        + (s - 6 * s3 + 8 * s4 - 3 * s5) * h * dys[i]
+        + (0.5 * s2 - 1.5 * s3 + 1.5 * s4 - 0.5 * s5) * h * h * d2ys[i]
+        + (0.5 * s3 - s4 + 0.5 * s5) * h * h * d2ys[i + 1]
+        + (-4 * s3 + 7 * s4 - 3 * s5) * h * dys[i + 1]
+        + (10 * s3 - 15 * s4 + 6 * s5) * ys[i + 1]
+    )
+    return jnp.where(h > 0, y, ys[jnp.where(t >= t1, i + 1, i)]).astype(ys.dtype)
+
+
 class _StableUnravel:
     """Hashable, structurally-comparable unravel callable for pytree restoration.
 
@@ -276,14 +303,25 @@ class ODESolverImpl(ODESolverBase):
 
         return partial(initialize, self)
 
-    def initialize_adjoint(self, func, init_adj_state, tf, context):
-        """Initialize the solver configured for the adjoint reverse-time solve."""
+    def initialize_adjoint(self, func, init_adj_state, tf, args):
+        """Initialize the solver configured for the adjoint reverse-time solve.
 
-        def adj_dynamics(aug_state, neg_t, context):
-            """Original system augmented with vjp_y, vjp_t and vjp_args."""
-            y, y_bar, *_ = aug_state
+        ``args`` is ``(context, dense)``: ``dense`` is a ``(ts, ys, fs)``
+        record of the primal trajectory over the interval being solved, from
+        which the primal is interpolated.  The primal is never integrated
+        backward: a state that decays forward grows backward, so backward
+        integration amplifies any error in it exponentially.
+        """
+
+        def adj_dynamics(aug_state, neg_t, args):
+            """Costate, vjp_t and vjp_args dynamics, with the primal slot a
+            quadrature of the recorded derivative: it never feeds back, and it
+            keeps the step-size control seeing the primal's motion."""
+            context, dense = args
+            _, y_bar, *_ = aug_state
             # `neg_t` here is negative time, so we need to negate again to get back to
             # normal time.  The VJP is filtered to only differentiable arguments
+            y = hermite_interpolate(dense, -neg_t)
             y_dot, vjpfun = eqx.filter_vjp(func, y, -neg_t, context)
             return (-y_dot, *vjpfun(y_bar))
 
@@ -297,13 +335,13 @@ class ODESolverImpl(ODESolverBase):
         if self.mass is None:
             adj_mass = np.eye(len(init_adj_state))
         else:
-            # The first two blocks of the mass matrix are [M, M.T], followed by
-            # the identity matrix for the rest of the state.
+            # The primal slot is a quadrature (identity), the costate takes
+            # M.T, and the other quadratures the identity.
             adj_mass = block_diag(
-                self.mass, self.mass.T, np.eye(len(init_adj_state) - 2 * n)
+                np.eye(n), self.mass.T, np.eye(len(init_adj_state) - 2 * n)
             )
         adj_solver_state = self._initialize_state(
-            adj_dynamics, -tf, init_adj_state, adj_mass, unravel, context
+            adj_dynamics, -tf, init_adj_state, adj_mass, unravel, args
         )
         return adj_solver_state, adj_dynamics
 
