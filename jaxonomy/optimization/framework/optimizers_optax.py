@@ -19,6 +19,7 @@ from jaxonomy.lazy_loader import LazyLoader, LazyModuleAccessor
 from jaxonomy.optimization.framework.base.metrics import MetricsWriter
 
 from .base import OptimizationResult, Optimizer, Optimizable, OptimizableWithStochasticVars
+from .base.identifiability import warn_if_unidentifiable
 
 optax = LazyLoader("optax", globals(), "optax")
 
@@ -333,6 +334,7 @@ class Optax(Optimizer):
             if self.metrics_writer:
                 self.metrics_writer.write_metrics(loss=mean_loss)
 
+        directions = warn_if_unidentifiable(self.optimizable, params)
         self.optimal_params = self.optimizable.unflatten_params(params)
         if self.optimizable.transformation is not None:
             self.optimal_params = self.optimizable.transformation.inverse_transform(
@@ -346,6 +348,7 @@ class Optax(Optimizer):
             message=f"Completed {self.num_epochs} epochs.",
             final_loss=float(self.losses[-1]) if self.losses else None,
             loss_history=[float(x) for x in self.losses],
+            unidentifiable_directions=directions,
         )
 
     @property

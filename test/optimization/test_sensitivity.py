@@ -255,3 +255,22 @@ class TestSensitivityResult:
         model = _make_single_param_optimizable(c0=0.7)
         result = compute_sensitivity(model)
         assert float(result.params_0["c"]) == pytest.approx(0.7, abs=1e-5)
+
+
+# ── parameters seen only in combination (fixtures in conftest.py) ─────────────
+
+def test_sensitivity_names_gains_seen_only_as_their_product(product_only_gains):
+    result = compute_sensitivity(product_only_gains)
+    assert set(result.unidentifiable_params) == {"a", "S"}
+    (direction,) = result.unidentifiable_directions
+    assert set(direction.params) == {"a", "S"}
+    assert direction.combination == "S * a"  # names in flat (sorted) order
+    # equal and opposite relative changes leave S * a, and the loss, unchanged
+    assert direction.direction["S"] == pytest.approx(-direction.direction["a"])
+    assert "S * a" in result.summary()
+
+
+def test_sensitivity_finds_no_flat_direction_for_separable_gains(separable_gains):
+    result = compute_sensitivity(separable_gains)
+    assert result.unidentifiable_params == []
+    assert result.unidentifiable_directions == []

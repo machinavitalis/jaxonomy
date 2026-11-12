@@ -642,6 +642,66 @@ def test_multistart_samples_each_parameter_within_its_own_bounds():
     assert any(float(p["aa"]) > 1.0 for p in named)
 
 
+# ---------------------------------------------------------------------------
+# A fit over parameters the objective sees only in combination warns
+# (fixtures in conftest.py)
+# ---------------------------------------------------------------------------
+
+
+def test_fit_over_gains_seen_only_as_their_product_warns(product_only_gains):
+    with pytest.warns(UserWarning, match=r"S, a are not separately identifiable"):
+        fit = Scipy(
+            product_only_gains,
+            "L-BFGS-B",
+            use_autodiff_grad=True,
+            opt_method_config={"maxiter": 200, "ftol": 1e-14},
+        ).optimize()
+    assert float(fit["S"]) * float(fit["a"]) == pytest.approx(1.0, rel=1e-4)
+    (direction,) = fit.unidentifiable_directions
+    assert direction.combination == "S * a"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "make_optimizer",
+    [
+        pytest.param(
+            lambda m: IPOPT(m, options={"disp": 0}),
+            id="ipopt",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("cyipopt") is None,
+                reason="cyipopt not installed",
+            ),
+        ),
+        pytest.param(
+            lambda m: NLopt(m, "slsqp"),
+            id="nlopt",
+            marks=pytest.mark.skipif(not HAS_NLOPT, reason="nlopt not installed"),
+        ),
+        pytest.param(lambda m: Optax(m, "adam", 0.01, {}, num_epochs=50), id="optax"),
+    ],
+)
+def test_other_optimizers_warn_over_gains_seen_only_as_their_product(
+    product_only_gains, make_optimizer
+):
+    with pytest.warns(UserWarning, match=r"only S \* a is determined"):
+        fit = make_optimizer(product_only_gains).optimize()
+    (direction,) = fit.unidentifiable_directions
+    assert set(direction.params) == {"a", "S"}
+
+
+def test_fit_of_separable_gains_does_not_warn(separable_gains):
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        fit = Scipy(separable_gains, "L-BFGS-B", use_autodiff_grad=True).optimize()
+    assert float(fit["a"]) == pytest.approx(1.0, rel=1e-3)
+    assert float(fit["S"]) == pytest.approx(1.0, rel=1e-3)
+    assert fit.unidentifiable_directions == []
+    assert not [w for w in caught if "identifiable" in str(w.message)]
+
+
 if __name__ == "__main__":
     # test_optimization_unbounded()
     # test_optimization_bounded()

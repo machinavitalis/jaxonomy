@@ -30,6 +30,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from .confidence import _expand_param_names
+from .framework.base.identifiability import (
+    UnidentifiableDirection,
+    identifiability_at,
+)
 from .framework.base.optimizable import Optimizable
 
 
@@ -65,9 +69,17 @@ class SensitivityResult:
         (> 1e6) indicate near-collinear parameters.
     unidentifiable_params : list[str]
         Parameter names whose normalised sensitivity is below
-        ``sensitivity_threshold * max_sensitivity``.
+        ``sensitivity_threshold * max_sensitivity``, followed by those on an
+        ``unidentifiable_directions`` entry (a pair that enters only as a
+        product has full sensitivity each, yet cannot be separated).
     sensitivity_threshold : float
         Relative threshold used to flag unidentifiable parameters.
+    unidentifiable_directions : list[UnidentifiableDirection]
+        Directions along which the objective is flat to second order: each
+        gives its parameters, the direction (relative changes ``dp/p``) and
+        the combination the objective does determine. Found from the
+        near-zero eigenvalues of the parameter-scaled Hessian; empty when
+        ``compute_hessian=False``.
     """
 
     param_names: list[str]
@@ -81,6 +93,9 @@ class SensitivityResult:
     condition_number: float
     unidentifiable_params: list[str]
     sensitivity_threshold: float = 1e-3
+    unidentifiable_directions: list[UnidentifiableDirection] = field(
+        default_factory=list
+    )
 
     def summary(self) -> str:
         """Return a human-readable summary table."""
@@ -99,15 +114,20 @@ class SensitivityResult:
         ):
             relative = s / max(max_s, 1e-30)
             status = "✓ ok" if name not in self.unidentifiable_params else "✗ LOW"
+            if any(name in d.params for d in self.unidentifiable_directions):
+                status = "✗ FLAT DIR"
             lines.append(
                 f"{name:<22} {g:>14.4e} {s:>20.4e} {status:>12}"
             )
-        if self.unidentifiable_params:
+        low = [n for n in self.unidentifiable_params if not any(
+            n in d.params for d in self.unidentifiable_directions)]
+        if low:
             lines.append(
                 f"\n⚠  Low-sensitivity parameters "
-                f"(threshold={self.sensitivity_threshold:.1e}): "
-                f"{self.unidentifiable_params}"
+                f"(threshold={self.sensitivity_threshold:.1e}): {low}"
             )
+        for d in self.unidentifiable_directions:
+            lines.append(f"\n⚠  {d}")
         if not np.any(np.isnan(self.eigenvalues)):
             lines.append(f"\nHessian eigenvalues: {self.eigenvalues}")
         return "\n".join(lines)
@@ -142,8 +162,9 @@ def compute_sensitivity(
         ``sensitivity_threshold × max(all normalised sensitivities)``.
         Default ``1e-3``.
     compute_hessian : bool
-        Whether to compute the full Hessian / FIM.  Can be expensive for
-        many parameters (O(n²) simulations).  Default ``True``.
+        Whether to compute the full Hessian / FIM, and from it the
+        ``unidentifiable_directions``.  Can be expensive for many parameters
+        (O(n²) simulations).  Default ``True``.
 
     Returns
     -------
@@ -230,6 +251,15 @@ def compute_sensitivity(
         for name, s in zip(param_names, norm_sensitivity)
         if s < threshold_abs
     ]
+    # A small gradient misses parameters that enter only in combination (a
+    # product, a sum): look for flat directions of the Hessian as well.
+    directions = (
+        identifiability_at(optimizable, params_0_flat, grad_fn=grad_fn)
+        if compute_hessian
+        else []
+    )
+    for d in directions:
+        unidentifiable += [p for p in d.params if p not in unidentifiable]
 
     return SensitivityResult(
         param_names=param_names,
@@ -243,4 +273,5 @@ def compute_sensitivity(
         condition_number=condition_number,
         unidentifiable_params=unidentifiable,
         sensitivity_threshold=sensitivity_threshold,
+        unidentifiable_directions=directions,
     )

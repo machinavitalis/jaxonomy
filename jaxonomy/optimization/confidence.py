@@ -46,6 +46,11 @@ import jax.numpy as jnp
 import numpy as np
 from jax.flatten_util import ravel_pytree
 
+from .framework.base.identifiability import (
+    UnidentifiableDirection,
+    _expand_param_names,
+    identifiability_at,
+)
 from .framework.base.optimizable import Optimizable
 from .framework.base.optimizer import OptimizationResult
 
@@ -90,24 +95,6 @@ def _z_quantile(confidence_level: float) -> float:
         f"confidence_level={confidence_level} is outside [0.5, 0.999]. "
         "Either install scipy or pass a level in [0.5, 0.999]."
     )
-
-
-def _expand_param_names(params_dict: dict) -> list[str]:
-    """Expand a parameter dict into flat names.
-
-    Scalar parameters contribute one name each; array parameters contribute
-    one name per element: ``"theta[0,1]"``, ``"theta[2,0]"``, etc.
-    """
-    names: list[str] = []
-    for key, val in params_dict.items():
-        val_np = np.asarray(val)
-        if val_np.ndim == 0 or val_np.size == 1:
-            names.append(key)
-        else:
-            for idx in np.ndindex(val_np.shape):
-                idx_str = ",".join(map(str, idx))
-                names.append(f"{key}[{idx_str}]")
-    return names
 
 
 def _to_flat_array(
@@ -263,6 +250,11 @@ class ConfidenceIntervalResult:
         ``"FD"`` (finite differences), ``"provided"``, or ``"failed"``.
     message : str
         Any warnings raised during computation (empty when all is well).
+    unidentifiable_directions : list[UnidentifiableDirection]
+        Directions along which the objective is flat at the optimum: the
+        parameters on each are not separately identifiable, and their CIs
+        are not meaningful. Each names its parameters and the combination
+        that is determined. Empty when there are none.
     """
 
     param_names: list[str]
@@ -282,6 +274,9 @@ class ConfidenceIntervalResult:
     objective_value: float
     hessian_method: str
     message: str
+    unidentifiable_directions: list[UnidentifiableDirection] = field(
+        default_factory=list
+    )
 
     # ------------------------------------------------------------------
     # Convenience accessors
@@ -506,6 +501,19 @@ def compute_confidence_intervals(
                "CIs may be unreliable.")
         )
 
+    # Parameters the objective cannot separate: their CIs mean nothing, so
+    # name them and the combination that is determined.
+    try:
+        flat_dirs = identifiability_at(optimizable, opt_flat)
+    except Exception:  # noqa: BLE001 -- e.g. an objective without gradients
+        flat_dirs = []
+    if flat_dirs:
+        note = "Not identifiable, CIs not meaningful: " + "; ".join(
+            str(d) for d in flat_dirs
+        )
+        messages.append(note)
+        warnings.warn(note, UserWarning, stacklevel=2)
+
     # ------------------------------------------------------------------
     # 5. Regularise (clip negative eigenvalues) if requested
     # ------------------------------------------------------------------
@@ -634,4 +642,5 @@ def compute_confidence_intervals(
         objective_value=obj_val,
         hessian_method=hess_method,
         message="  |  ".join(messages),
+        unidentifiable_directions=flat_dirs,
     )

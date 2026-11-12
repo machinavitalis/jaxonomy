@@ -17,6 +17,7 @@ from jaxonomy.logging import logger
 from jaxonomy.optimization.framework.base.metrics import MetricsWriter
 
 from .base import OptimizationResult, Optimizer, Optimizable
+from .base.identifiability import warn_if_unidentifiable
 
 from ...lazy_loader import LazyLoader
 
@@ -124,6 +125,7 @@ class Scipy(Optimizer):
         _nfev = 0
         _message = ""
         _final_loss = float("nan")
+        jac = None
 
         if self.use_jax_scipy:
             warnings.warn(
@@ -233,6 +235,8 @@ class Scipy(Optimizer):
             _message = str(getattr(opt_res, 'message', ''))
             _final_loss = float(getattr(opt_res, 'fun', float('nan')))
 
+        directions = warn_if_unidentifiable(self.optimizable, params, grad_fn=jac)
+
         self.optimal_params = self.optimizable.unflatten_params(params)
         if self.optimizable.transformation is not None:
             self.optimal_params = self.optimizable.transformation.inverse_transform(
@@ -246,6 +250,7 @@ class Scipy(Optimizer):
             message=_message,
             final_loss=_final_loss,
             loss_history=list(self._loss_history),
+            unidentifiable_directions=directions,
         )
 
     # NOTE: if this turns out to be too expensive, we can throttle writes in the

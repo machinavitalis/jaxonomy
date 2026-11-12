@@ -25,6 +25,12 @@ class OptimizationResult:
             separately).
         loss_history: Sequence of objective values recorded during
             optimization (one per epoch / generation).
+        unidentifiable_directions: Directions along which the objective is
+            flat at the result (``UnidentifiableDirection``), each naming its
+            parameters and the combination the objective determines; their
+            individual values are arbitrary. Checked, for up to 100
+            parameters, by `Scipy`, `IPOPT`, `NLopt` and `Optax`, which also
+            warn; empty otherwise (`Evosax`, `OptaxWithStochasticVars`).
     """
 
     params: dict[str, Any]
@@ -34,6 +40,7 @@ class OptimizationResult:
     message: str = ""
     final_loss: float | None = None
     loss_history: list[float] = field(default_factory=list)
+    unidentifiable_directions: list = field(default_factory=list)
 
     # ------------------------------------------------------------------
     # Backward-compatible dict-like interface

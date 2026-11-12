@@ -22,6 +22,7 @@ from jaxonomy.lazy_loader import LazyLoader
 from jaxonomy.logging import logger
 
 from .base import OptimizationResult, Optimizer, Optimizable
+from .base.identifiability import warn_if_unidentifiable
 
 cyipopt = LazyLoader(
     "cyipopt",
@@ -156,6 +157,9 @@ class IPOPT(Optimizer):
 
         # ── unpack result ──────────────────────────────────────────────────────
         solved_params = res.x
+        directions = warn_if_unidentifiable(
+            self.optimizable, solved_params, grad_fn=gradient
+        )
         self.optimal_params = self.optimizable.unflatten_params(solved_params)
         if self.optimizable.transformation is not None:
             self.optimal_params = self.optimizable.transformation.inverse_transform(
@@ -169,4 +173,5 @@ class IPOPT(Optimizer):
             nfev=int(getattr(res, "nfev", 0)),
             message=str(getattr(res, "message", "")),
             final_loss=float(getattr(res, "fun", float("nan"))),
+            unidentifiable_directions=directions,
         )

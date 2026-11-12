@@ -772,3 +772,26 @@ class TestHessianMethodFallback:
         ci = compute_confidence_intervals(model, model.params_0_flat,
                                           hessian=np.array([[5.0]]))
         assert ci.hessian_method == "provided"
+
+
+# ── parameters seen only in combination (fixtures in conftest.py) ─────────────
+
+def test_confidence_intervals_name_gains_seen_only_as_their_product(
+    product_only_gains,
+):
+    on_the_optimum = {"a": 1.0 / 0.9, "S": 0.9}  # S * a = 1 fits the data
+    with pytest.warns(UserWarning, match=r"only S \* a is determined"):
+        ci = compute_confidence_intervals(product_only_gains, on_the_optimum)
+    (direction,) = ci.unidentifiable_directions
+    assert set(direction.params) == {"a", "S"}
+    assert "S * a" in ci.message
+
+
+def test_confidence_intervals_name_nothing_for_separable_gains(separable_gains):
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ci = compute_confidence_intervals(separable_gains, {"a": 1.0, "S": 1.0})
+    assert ci.unidentifiable_directions == []
+    assert not [w for w in caught if "identifiable" in str(w.message)]

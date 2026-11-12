@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from jaxonomy.lazy_loader import LazyLoader
 
 from .base import OptimizationResult, Optimizer, Optimizable
+from .base.identifiability import warn_if_unidentifiable
 
 nlopt = LazyLoader(
     "nlopt",
@@ -181,6 +182,9 @@ class NLopt(Optimizer):
         except Exception:
             _nlopt_final_loss = None
 
+        directions = warn_if_unidentifiable(
+            self.optimizable, params, grad_fn=gradient
+        )
         self.optimal_params = self.optimizable.unflatten_params(params)
         if self.optimizable.transformation is not None:
             self.optimal_params = self.optimizable.transformation.inverse_transform(
@@ -193,4 +197,5 @@ class NLopt(Optimizer):
             nfev=_nlopt_nfev,
             message=_NLOPT_MESSAGES.get(result_code, f"Unknown code {result_code}"),
             final_loss=_nlopt_final_loss,
+            unidentifiable_directions=directions,
         )
