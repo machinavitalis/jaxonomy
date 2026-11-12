@@ -1093,6 +1093,22 @@ def simulate(
     if seed is not None:
         context = apply_seed(random_blocks, context, seed)
 
+    # ``auto`` resolves here, where the initial state is known: BDF for a
+    # mass matrix or a stiff model, Dopri5 otherwise (see ``stiffness``).
+    solver_choice = None
+    if (
+        options.ode_solver_method in ("auto", "default")
+        and options.math_backend == "jax"
+        and options.enable_tracing
+        and not options.record_solver_states
+    ):
+        from .stiffness import resolve_auto_method
+        method, reason = resolve_auto_method(
+            system, context, t_span, options.rtol, options.atol
+        )
+        solver_choice = {"method": method, **reason}
+        options = dataclasses.replace(options, ode_solver_method=method)
+
     # Opt-in initial-consistency projection: a caller-supplied context
     # whose algebraic entries are stale (e.g. after
     # ``with_continuous_state`` on a DAE system) makes the first implicit
@@ -1623,7 +1639,9 @@ def simulate(
     provenance_manifest = None
     if getattr(options, "record_provenance", False):
         from .provenance import compute_provenance
-        provenance_manifest = compute_provenance(system, options)
+        provenance_manifest = compute_provenance(
+            system, options, solver_choice=solver_choice
+        )
 
     # T-113 Phase 1: opt-in per-major-step DAE drift trace.  Pull the
     # captured (time, residual) lists from the host-side monitor and

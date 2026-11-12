@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: MIT
+
+"""``ode_solver_method="auto"`` looks at the model: BDF when it is stiff."""
+
+import logging
+
+import numpy as np
+import pytest
+
+import jaxonomy
+from jaxonomy import LeafSystem, SimulatorOptions, backend as npa
+from jaxonomy import library as lib
+from jaxonomy.simulation import stiffness
+
+pytestmark = pytest.mark.minimal
+
+
+class Robertson(LeafSystem):
+    def __init__(self):
+        super().__init__(name="robertson")
+        self.declare_continuous_state(default_value=np.array([1.0, 0.0, 0.0]), ode=self._ode)
+        self.declare_continuous_state_output()
+
+    def _ode(self, time, state, *inputs, **p):
+        y = state.continuous_state
+        return npa.array([
+            -0.04 * y[0] + 1e4 * y[1] * y[2],
+            0.04 * y[0] - 1e4 * y[1] * y[2] - 3e7 * y[1] * y[1],
+            3e7 * y[1] * y[1],
+        ])
+
+
+def test_auto_picks_bdf_for_a_stiff_model_and_says_why(caplog):
+    sys_ = Robertson()
+    with caplog.at_level(logging.INFO, logger="jaxonomy"):
+        res = jaxonomy.simulate(
+            sys_, sys_.create_context(), (0.0, 100.0),
+            options=SimulatorOptions(buffer_length=300_000, record_provenance=True),
+            recorded_signals={"y": sys_.output_ports[0]},
+        )
+    assert len(res.time) < 1000  # Dopri5 takes about 104,000 steps here
+    assert res.provenance.options["ode_solver_method"] == "bdf"
+    choice = res.provenance.solver_choice
+    assert choice["method"] == "bdf" and choice["rule"] == "stiffness_ratio"
+    assert choice["ratio"] >= 1e3
+    assert choice["fast_state"] == "robertson[1]"  # the intermediate species
+    assert choice["slow_time_scale_s"] / choice["fast_time_scale_s"] == pytest.approx(choice["ratio"])
+    logged = " ".join(r.getMessage() for r in caplog.records)
+    assert "'auto' chose bdf: stiffness ratio" in logged and "robertson[1]" in logged
+    # Mass is conserved, as the reference solution does.
+    y = np.asarray(res.outputs["y"])
+    np.testing.assert_allclose(y.sum(axis=1), 1.0, atol=1e-6)
+
+
+def _damped_oscillator():
+    b = jaxonomy.DiagramBuilder()
+    x = b.add(lib.Integrator(1.0, name="x"))
+    v = b.add(lib.Integrator(0.0, name="v"))
+    k = b.add(lib.Gain(-4.0, name="k"))
+    c = b.add(lib.Gain(-0.2, name="c"))
+    s = b.add(lib.Adder(2, operators="++", name="s"))
+    b.connect(v.output_ports[0], x.input_ports[0])
+    b.connect(x.output_ports[0], k.input_ports[0])
+    b.connect(v.output_ports[0], c.input_ports[0])
+    b.connect(k.output_ports[0], s.input_ports[0])
+    b.connect(c.output_ports[0], s.input_ports[1])
+    b.connect(s.output_ports[0], v.input_ports[0])
+    return b.build(), x
+
+
+def test_auto_keeps_dopri5_for_a_model_that_is_not_stiff():
+    d, x = _damped_oscillator()
+    opts = dict(record_provenance=True)
+    auto = jaxonomy.simulate(d, d.create_context(), (0.0, 10.0),
+                             options=SimulatorOptions(**opts),
+                             recorded_signals={"x": x.output_ports[0]})
+    dopri = jaxonomy.simulate(d, d.create_context(), (0.0, 10.0),
+                              options=SimulatorOptions(ode_solver_method="dopri5", **opts),
+                              recorded_signals={"x": x.output_ports[0]})
+    assert auto.provenance.options["ode_solver_method"] == "dopri5"
+    assert auto.provenance.solver_choice["ratio"] < 1e3
+    # Exactly today's solver, so the results do not move.
+    np.testing.assert_array_equal(np.asarray(auto.time), np.asarray(dopri.time))
+    np.testing.assert_array_equal(np.asarray(auto.outputs["x"]), np.asarray(dopri.outputs["x"]))
+
+
+def test_auto_skips_the_estimate_above_the_state_bound(monkeypatch, caplog):
+    monkeypatch.setattr(stiffness, "MAX_STATES", 2)
+    sys_ = Robertson()
+    with caplog.at_level(logging.INFO, logger="jaxonomy"):
+        res = jaxonomy.simulate(
+            sys_, sys_.create_context(), (0.0, 1e-3),
+            options=SimulatorOptions(record_provenance=True),
+        )
+    assert res.provenance.options["ode_solver_method"] == "dopri5"
+    assert res.provenance.solver_choice["rule"] == "too_many_states_to_estimate"
+    assert any("above the 2" in r.getMessage() for r in caplog.records)
+
+
+def test_an_explicit_method_is_left_alone():
+    sys_ = Robertson()
+    res = jaxonomy.simulate(
+        sys_, sys_.create_context(), (0.0, 1e-3),
+        options=SimulatorOptions(ode_solver_method="dopri5", record_provenance=True),
+    )
+    assert res.provenance.options["ode_solver_method"] == "dopri5"
+    assert res.provenance.solver_choice is None
+
+
+def test_auto_under_an_outer_jit_keeps_the_mass_matrix_rule():
+    """There are no values to estimate from inside a trace: Dopri5, as before."""
+    import jax
+    import jax.numpy as jnp
+
+    sys_ = Robertson()
+    ctx = sys_.create_context()
+
+    @jax.jit
+    def final(y0):
+        res = jaxonomy.simulate(sys_, ctx.with_continuous_state(y0), (0.0, 1e-3))
+        return res.context.continuous_state
+
+    y = final(jnp.array([1.0, 0.0, 0.0]))
+    assert np.isfinite(np.asarray(y)).all()

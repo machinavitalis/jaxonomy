@@ -879,6 +879,11 @@ class ProvenanceManifest:
     # T-110-followup-config-hash: deterministic run-identity hash.
     config_hash: str = ""
     fingerprint_algorithm: str = FINGERPRINT_ALGORITHM
+    # How ``ode_solver_method="auto"`` was resolved (the method is also in
+    # ``options``): the rule that decided and, for a stiffness estimate, the
+    # ratio and the states carrying the fast and slow scales. ``None`` when
+    # the method was given explicitly.
+    solver_choice: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -897,6 +902,7 @@ class ProvenanceManifest:
             "git_head_commit_time": self.git_head_commit_time,
             "config_hash": self.config_hash,
             "fingerprint_algorithm": self.fingerprint_algorithm,
+            "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -928,6 +934,7 @@ class ProvenanceManifest:
             fingerprint_algorithm=str(
                 data.get("fingerprint_algorithm") or FINGERPRINT_ALGORITHM_LEGACY
             ),
+            solver_choice=data.get("solver_choice"),
         )
 
 
@@ -938,6 +945,7 @@ def compute_provenance(
     include_git: bool = True,
     timestamp: Optional[str] = None,
     fingerprint_algorithm: str = FINGERPRINT_ALGORITHM,
+    solver_choice: Optional[dict[str, Any]] = None,
 ) -> ProvenanceManifest:
     """Build a :class:`ProvenanceManifest` for ``system`` + ``options``.
 
@@ -959,6 +967,8 @@ def compute_provenance(
             :data:`FINGERPRINT_ALGORITHM_LEGACY` to recompute the old
             ``sha256(repr(...))`` fingerprint for comparison with a
             manifest written before the canonical form.
+        solver_choice: how ``ode_solver_method="auto"`` was resolved, if it
+            was (see :mod:`jaxonomy.simulation.stiffness`).
 
     Returns:
         A populated :class:`ProvenanceManifest`.
@@ -1000,6 +1010,7 @@ def compute_provenance(
         git_head_commit_time=git_info.get("commit_time"),
         config_hash=config_hash,
         fingerprint_algorithm=fingerprint_algorithm,
+        solver_choice=None if solver_choice is None else _json_safe(solver_choice),
     )
 
 
