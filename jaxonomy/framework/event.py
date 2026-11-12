@@ -310,6 +310,12 @@ class Event:
     def __repr__(self) -> str:
         return f"{self.event_data}"
 
+    def __deepcopy__(self, memo):
+        # A copied block's events address the copy (see ``copying``).
+        from .copying import copy_fields
+
+        return copy_fields(self, memo)
+
     # Proper typing here is difficult because the return type of the callback will
     # vary depending on the type of callback (determined by the subclass). For example,
     # the callback in a DiscreteUpdateEvent will return an Array, while reset map calls

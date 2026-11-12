@@ -1854,12 +1854,11 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
         if self.ode_callback is None or self.ode_callback._callback is None:
             return
         original = self.ode_callback._callback
-        sys_id = self.system_id
         combined_type = self._zeno_combined_type
 
         def _frozen_ode(context):
             xdot = original(context)
-            xd = context[sys_id].state.discrete_state
+            xd = context[self.system_id].state.discrete_state
             zeno_xd = xd.zeno if isinstance(xd, combined_type) else xd
             any_zeno = npa.any(zeno_xd.zeno)
             scale = npa.where(any_zeno, 0.0, 1.0)

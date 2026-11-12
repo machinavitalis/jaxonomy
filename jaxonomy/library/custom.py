@@ -1536,6 +1536,14 @@ class CustomPythonBlock(CustomJaxBlock):
                 self.name_path_str,
             )
 
+    def __deepcopy__(self, memo):
+        # A copy (``Diagram.with_parameters``) runs its code against the same
+        # interpreter builtins, which may hold objects that cannot be copied.
+        builtins = self.__dict__.get("_persistent_env", {}).get("__builtins__")
+        if builtins is not None:
+            memo[id(builtins)] = builtins
+        return super().__deepcopy__(memo)
+
     def initialize(self, **kwargs):
         pass
 

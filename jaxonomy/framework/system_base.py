@@ -351,10 +351,13 @@ class SystemBase:
         built a context). Skipping it makes deepcopy nesting constant in block
         count instead of linear.
         """
+        from .copying import record_system_copy
+
         cls = type(self)
         result = cls.__new__(cls)
         memo[id(self)] = result
         result.system_id = next_system_id()
+        record_system_copy(memo, self.system_id, result.system_id)
         for key, value in self.__dict__.items():
             if key == "system_id":
                 continue

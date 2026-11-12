@@ -33,15 +33,19 @@ class SourceBlock(LeafSystem):
         self.replace_op(func)
 
     def replace_op(self, func):
-        def _callback(time, state, *inputs, **parameters):
-            return func(time, **parameters)
-
+        # A bound method, not a closure over ``func``: ``copy.deepcopy`` (as in
+        # ``Diagram.with_parameters``) rebinds it, and ``func`` with it when that
+        # is a method of this block, to the copy.
+        self._block_op = func
         self.configure_output_port(
             self._output_port_idx,
-            _callback,
+            self._source_output,
             prerequisites_of_calc=[DependencyTicket.time],
             requires_inputs=False,
         )
+
+    def _source_output(self, time, state, *inputs, **parameters):
+        return self._block_op(time, **parameters)
 
 
 class FeedthroughBlock(LeafSystem):
@@ -58,15 +62,17 @@ class FeedthroughBlock(LeafSystem):
         self.replace_op(func)
 
     def replace_op(self, func):
-        def _callback(time, state, *inputs, **parameters):
-            return func(*inputs, **parameters)
-
+        # A bound method, not a closure: see ``SourceBlock.replace_op``.
+        self._block_op = func
         self.configure_output_port(
             self._output_port_idx,
-            _callback,
+            self._feedthrough_output,
             prerequisites_of_calc=[self.input_ports[0].ticket],
             requires_inputs=True,
         )
+
+    def _feedthrough_output(self, time, state, *inputs, **parameters):
+        return self._block_op(*inputs, **parameters)
 
 
 class ReduceBlock(LeafSystem):
@@ -85,12 +91,14 @@ class ReduceBlock(LeafSystem):
         self.replace_op(op)
 
     def replace_op(self, op):
-        def _compute_output(time, state, *inputs, **parameters):
-            return op(inputs, **parameters)
-
+        # A bound method, not a closure: see ``SourceBlock.replace_op``.
+        self._block_op = op
         self.configure_output_port(
             self._output_port_idx,
-            _compute_output,
+            self._reduce_output,
             prerequisites_of_calc=[port.ticket for port in self.input_ports],
             requires_inputs=True,
         )
+
+    def _reduce_output(self, time, state, *inputs, **parameters):
+        return self._block_op(inputs, **parameters)

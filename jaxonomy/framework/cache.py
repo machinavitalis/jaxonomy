@@ -140,6 +140,12 @@ class SystemCallback:
         locator = (self.system, self.callback_index)
         return hash(locator)
 
+    def __deepcopy__(self, memo):
+        # A copied block's callbacks run on the copy (see ``copying``).
+        from .copying import copy_fields
+
+        return copy_fields(self, memo)
+
     def __repr__(self) -> str:
         return f"{self.name}(ticket = {self.ticket})"
 
