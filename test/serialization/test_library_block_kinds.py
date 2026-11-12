@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: MIT
+"""Control, noise and container blocks round-trip through the model format.
+
+Each block here is written under its own kind and read back as the same
+class with the same parameters: exporting a diagram, loading the document and
+exporting again gives the same bytes, the reloaded diagram simulates to the
+same trajectory, and the strict loader accepts the document and simulates it
+the same way.
+
+A container (``EnabledSubsystem``, ``TriggeredSubsystem``,
+``ZeroCrossingTriggeredSubsystem``) is written with its submodel: a stateless
+``Diagram`` given as the submodel becomes a sub-diagram of the document, the
+way a group's is. A container built from a Python callable has no document
+form and its export is refused.
+"""
+
+from __future__ import annotations
+
+import json
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from jaxonomy import DiagramBuilder, library, simulate
+from jaxonomy.simulation import SimulatorOptions
+from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
+from jaxonomy.dashboard.serialization import block_interface
+from jaxonomy.dashboard.serialization.from_model_json import (
+    load_model,
+    load_model_strict,
+)
+from jaxonomy.dashboard.serialization.to_model_json import (
+    ContainerExportError,
+    convert,
+)
+
+pytestmark = pytest.mark.minimal
+
+
+_A = np.array([[0.0, 1.0], [-2.0, -0.5]])
+_B = np.array([[0.0], [1.0]])
+_C = np.eye(2)
+_D = np.zeros((2, 1))
+_DT = 0.1
+
+
+def _dumps(diagram) -> str:
+    model, _ = convert(diagram)
+    return json.dumps(model.to_dict())
+
+
+def _plant():
+    return library.LTISystem(
+        _A, _B, _C, _D, initialize_states=np.array([1.0, 0.0]), name="plant"
+    )
+
+
+def _closed_loop(controller):
+    """``controller`` reads the plant state and drives the plant input."""
+    b = DiagramBuilder()
+    plant = b.add(_plant())
+    ctrl = b.add(controller)
+    b.connect(plant.output_ports[0], ctrl.input_ports[0])
+    b.connect(ctrl.output_ports[0], plant.input_ports[0])
+    return b.build(name="root")
+
+
+def _lqr():
+    return _closed_loop(
+        library.LinearQuadraticRegulator(_A, _B, np.eye(2), np.eye(1), name="blk")
+    )
+
+
+def _dlqr():
+    A_d = np.eye(2) + _DT * _A
+    B_d = _DT * _B
+    return _closed_loop(
+        library.DiscreteTimeLinearQuadraticRegulator(
+            A_d, B_d, np.eye(2), np.eye(1), _DT, name="blk"
+        )
+    )
+
+
+def _mpc(**kwargs):
+    pytest.importorskip("osqp")
+    model = library.LTISystem(_A, _B, _C, _D, name="model")
+    return lambda: _closed_loop(
+        library.LinearDiscreteTimeMPC(
+            model, np.eye(2), np.eye(1), 10, _DT, np.zeros(2), name="blk", **kwargs
+        )
+    )
+
+
+def _pid_2dof():
+    b = DiagramBuilder()
+    r = b.add(library.Step(start_value=0.0, end_value=1.0, step_time=0.3, name="r"))
+    pid = b.add(
+        library.PIDController2DOF(
+            dt=0.05,
+            kp=2.0,
+            ki=1.0,
+            kd=0.1,
+            b=0.5,
+            c=0.0,
+            filter_type="forward",
+            filter_coefficient=10.0,
+            output_min=-3.0,
+            output_max=3.0,
+            anti_windup_method="back_calc",
+            name="blk",
+        )
+    )
+    plant = b.add(library.Integrator(initial_state=0.0, name="plant"))
+    b.connect(r.output_ports[0], pid.input_ports[0])
+    b.connect(plant.output_ports[0], pid.input_ports[1])
+    b.connect(pid.output_ports[0], plant.input_ports[0])
+    return b.build(name="root")
+
+
+def _band_limited_noise():
+    b = DiagramBuilder()
+    b.add(
+        library.BandLimitedNoise(
+            sample_time=0.05, tau=0.3, sigma=0.5, mean=1.0, seed=7, name="blk"
+        )
+    )
+    return b.build(name="root")
+
+
+def _submodel(n_inputs):
+    """A stateless sub-diagram: ``2 * (u_0 - u_1)``, or ``2 * u_0``."""
+    b = DiagramBuilder()
+    gain = b.add(library.Gain(2.0, name="gain"))
+    if n_inputs == 1:
+        b.export_input(gain.input_ports[0], name="u_0")
+    else:
+        diff = b.add(library.Adder(2, operators="+-", name="diff"))
+        b.connect(diff.output_ports[0], gain.input_ports[0])
+        b.export_input(diff.input_ports[0], name="u_0")
+        b.export_input(diff.input_ports[1], name="u_1")
+    b.export_output(gain.output_ports[0], name="y")
+    return b.build(name="sub")
+
+
+def _container(block, gate):
+    """``gate`` drives input 0 of ``block``; a sine and a ramp the rest."""
+    b = DiagramBuilder()
+    blk = b.add(block)
+    g = b.add(gate)
+    b.connect(g.output_ports[0], blk.input_ports[0])
+    sources = [
+        library.Sine(amplitude=1.0, frequency=3.0, name="u_0"),
+        library.Ramp(slope=0.5, name="u_1"),
+    ]
+    for port, source in zip(blk.input_ports[1:], sources):
+        b.connect(b.add(source).output_ports[0], port)
+    return b.build(name="root")
+
+
+def _enabled(mode, **kwargs):
+    pulse = library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.8, name="gate")
+    return lambda: _container(
+        library.EnabledSubsystem(
+            _submodel(2), n_inputs=2, mode=mode, name="blk", **kwargs
+        ),
+        pulse,
+    )
+
+
+def _triggered():
+    pulse = library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.4, name="gate")
+    return _container(
+        library.TriggeredSubsystem(
+            _submodel(1),
+            n_inputs=1,
+            edge="either",
+            sample_period=0.05,
+            initial_value=-1.0,
+            name="blk",
+        ),
+        pulse,
+    )
+
+
+def _zero_crossing_triggered():
+    trigger = library.Sine(amplitude=1.0, frequency=5.0, name="gate")
+    return _container(
+        ZeroCrossingTriggeredSubsystem(
+            _submodel(2), n_inputs=2, edge="rising", name="blk"
+        ),
+        trigger,
+    )
+
+
+CASES = {
+    "core.LinearQuadraticRegulator": _lqr,
+    "core.DiscreteTimeLinearQuadraticRegulator": _dlqr,
+    "core.LinearDiscreteTimeMPC": lambda: _mpc()(),
+    "core.LinearDiscreteTimeMPC-bounded": lambda: _mpc(
+        lbu=-0.5, ubu=0.5, soft_terminal_weight=10.0
+    )(),
+    "core.PIDController2DOF": _pid_2dof,
+    "core.BandLimitedNoise": _band_limited_noise,
+    "core.EnabledSubsystem-reset": lambda: _enabled("reset", initial_value=-1.0)(),
+    "core.EnabledSubsystem-hold": lambda: _enabled("hold", hold_period=0.05)(),
+    "core.EnabledSubsystem-passthrough": lambda: _enabled("passthrough")(),
+    "core.TriggeredSubsystem": _triggered,
+    "core.ZeroCrossingTriggeredSubsystem": _zero_crossing_triggered,
+}
+
+
+def _trajectory(diagram, t_end=2.0):
+    ctx = diagram.create_context()
+    results = simulate(
+        diagram,
+        ctx,
+        (0.0, t_end),
+        recorded_signals={"y": diagram["blk"].output_ports[0]},
+    )
+    return np.asarray(results.time), np.asarray(results.outputs["y"])
+
+
+@pytest.mark.parametrize(
+    "block_cls",
+    [
+        library.LinearQuadraticRegulator,
+        library.DiscreteTimeLinearQuadraticRegulator,
+        library.LinearDiscreteTimeMPC,
+        library.PIDController2DOF,
+        library.BandLimitedNoise,
+        library.EnabledSubsystem,
+        library.TriggeredSubsystem,
+        ZeroCrossingTriggeredSubsystem,
+    ],
+    ids=lambda cls: cls.__name__,
+)
+def test_block_class_has_a_kind_the_strict_loader_accepts(block_cls):
+    kind = block_interface.kind_for_class(block_cls)
+    assert kind == f"core.{block_cls.__name__}"
+    assert block_interface.class_for_kind(kind) is block_cls
+    assert kind in block_interface.STRICT_KINDS
+
+
+@pytest.mark.parametrize("case", sorted(CASES))
+def test_export_load_export_is_byte_identical_and_simulates_the_same(case):
+    diagram = CASES[case]()
+    kind = case.split("-")[0]
+    first = _dumps(diagram)
+    nodes = {n["name"]: n for n in json.loads(first)["diagram"]["nodes"]}
+    assert nodes["blk"]["type"] == kind
+
+    reloaded = load_model(json.loads(first)).diagram
+    assert type(reloaded["blk"]) is type(diagram["blk"])
+    assert _dumps(reloaded) == first
+
+    t0, y0 = _trajectory(diagram)
+    t1, y1 = _trajectory(reloaded)
+    np.testing.assert_array_equal(t1, t0)
+    np.testing.assert_array_equal(y1, y0)
+
+    strict = load_model_strict(json.loads(first)).diagram
+    assert _dumps(strict) == first
+    t2, y2 = _trajectory(strict)
+    np.testing.assert_array_equal(t2, t0)
+    np.testing.assert_array_equal(y2, y0)
+
+
+def _timed_submodel():
+    """``2 * u + sin(4 t)``: the submodel reads the time."""
+    b = DiagramBuilder()
+    gain = b.add(library.Gain(2.0, name="gain"))
+    sine = b.add(library.Sine(frequency=4.0, name="sine"))
+    add = b.add(library.Adder(2, name="add"))
+    b.connect(gain.output_ports[0], add.input_ports[0])
+    b.connect(sine.output_ports[0], add.input_ports[1])
+    b.export_input(gain.input_ports[0], name="u_0")
+    b.export_output(add.output_ports[0], name="y")
+    return b.build(name="sub")
+
+
+def _gated_integral(as_diagram: bool):
+    """An EnabledSubsystem on a ramp, integrated; the callable form gets the
+    time from a Clock."""
+    b = DiagramBuilder()
+    if as_diagram:
+        blk = b.add(library.EnabledSubsystem(_timed_submodel(), n_inputs=1, name="blk"))
+    else:
+        blk = b.add(
+            library.EnabledSubsystem(
+                lambda u, t: 2.0 * u + jnp.sin(4.0 * t), n_inputs=2, name="blk"
+            )
+        )
+        clock = b.add(library.Clock(name="clock"))
+        b.connect(clock.output_ports[0], blk.input_ports[2])
+    gate = b.add(library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.8, name="gate"))
+    ramp = b.add(library.Ramp(slope=0.5, start_time=0.0, name="ramp"))
+    integral = b.add(library.Integrator(0.0, name="integral"))
+    b.connect(gate.output_ports[0], blk.input_ports[0])
+    b.connect(ramp.output_ports[0], blk.input_ports[1])
+    b.connect(blk.output_ports[0], integral.input_ports[0])
+    return b.build(name="root")
+
+
+def test_container_submodel_diagram_behaves_as_the_callable():
+    for slope in (None, 1.5):  # the diagram as built, and a with_parameters copy
+        runs = []
+        for as_diagram in (True, False):
+            diagram = _gated_integral(as_diagram)
+            if slope is not None:
+                diagram = diagram.with_parameters({"ramp.slope": slope})
+            runs.append(_trajectory(diagram))
+        (t0, y0), (t1, y1) = runs
+        np.testing.assert_array_equal(t1, t0)
+        np.testing.assert_allclose(y1, y0, rtol=0.0, atol=1e-12)
+
+
+def test_container_submodel_diagram_differentiates_as_the_callable():
+    options = SimulatorOptions(enable_autodiff=True)
+
+    def final_integral(as_diagram, slope):
+        diagram = _gated_integral(as_diagram).with_parameters({"ramp.slope": slope})
+        results = simulate(diagram, diagram.create_context(), (0.0, 2.0), options=options)
+        return results.context[diagram["integral"].system_id].continuous_state
+
+    # d/ds of the integral of gate * (2 s t + sin 4t) over [0, 2]: the gate is
+    # on over [0, 0.4), [0.8, 1.2) and [1.6, 2), so 0.16 + 0.8 + 1.44
+    exact = 2.4
+    grads = [
+        float(jax.grad(lambda s: final_integral(as_diagram, s))(0.5))
+        for as_diagram in (True, False)
+    ]
+    np.testing.assert_allclose(grads[0], exact, rtol=1e-6)
+    np.testing.assert_allclose(grads[0], grads[1], rtol=1e-5)
+
+
+def test_infinite_parameter_loads_through_both_loaders():
+    """The exporter writes a non-finite float as ``inf``; both loaders read it."""
+    b = DiagramBuilder()
+    sat = b.add(library.Saturate(upper_limit=np.inf, lower_limit=-np.inf, name="blk"))
+    src = b.add(library.Constant(jnp.array(2.0), name="src"))
+    b.connect(src.output_ports[0], sat.input_ports[0])
+    first = _dumps(b.build(name="root"))
+    for load in (load_model, load_model_strict):
+        reloaded = load(json.loads(first)).diagram
+        assert float(reloaded["blk"].parameters["upper_limit"].get()) == np.inf
+        assert float(reloaded["blk"].parameters["lower_limit"].get()) == -np.inf
+        assert _dumps(reloaded) == first
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: library.EnabledSubsystem(lambda u: 2.0 * u, n_inputs=1, name="blk"),
+        lambda: library.TriggeredSubsystem(
+            lambda u: 2.0 * u, n_inputs=1, sample_period=0.1, name="blk"
+        ),
+        lambda: ZeroCrossingTriggeredSubsystem(
+            lambda u: 2.0 * u, n_inputs=1, name="blk"
+        ),
+        lambda: library.EnabledSubsystem(
+            _submodel(1),
+            n_inputs=1,
+            state_dynamics=lambda t, x, u: -x + u,
+            initial_state=0.0,
+            name="blk",
+        ),
+    ],
+    ids=["enabled", "triggered", "zero_crossing", "state_dynamics"],
+)
+def test_container_with_python_code_refuses_export(make):
+    diagram = _container(make(), library.Constant(jnp.array(1.0), name="gate"))
+    with pytest.raises(ContainerExportError, match="'blk'"):
+        convert(diagram)
+
+
+@pytest.mark.parametrize(
+    "inner, offender",
+    [
+        (lambda: library.Integrator(0.0, name="state"), "continuous state"),
+        (lambda: library.UnitDelay(0.1, initial_state=0.0, name="state"), "discrete state"),
+        (lambda: library.ZeroOrderHold(0.1, name="state"), "periodic"),
+    ],
+    ids=["integrator", "unit_delay", "zero_order_hold"],
+)
+def test_container_refuses_a_submodel_diagram_with_state(inner, offender):
+    b = DiagramBuilder()
+    blk = b.add(inner())
+    b.export_input(blk.input_ports[0], name="u_0")
+    b.export_output(blk.output_ports[0], name="y")
+    sub = b.build(name="sub")
+    with pytest.raises(ValueError, match=f"'state'.*{offender}"):
+        library.EnabledSubsystem(sub, n_inputs=1, name="blk")
+
+
+def test_container_refuses_a_submodel_diagram_with_other_ports():
+    with pytest.raises(ValueError, match="2 exported inputs"):
+        library.TriggeredSubsystem(
+            _submodel(2), n_inputs=1, sample_period=0.1, name="blk"
+        )

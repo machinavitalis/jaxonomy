@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 
 from .utils import make_ode_rhs
-from ..framework import LeafSystem
+from ..framework import LeafSystem, parameters
 
 from ..library import FeedthroughBlock
 
@@ -47,6 +47,7 @@ class LinearQuadraticRegulator(FeedthroughBlock):
             Input cost matrix.
     """
 
+    @parameters(static=["A", "B", "Q", "R"])
     def __init__(self, A, B, Q, R, *args, **kwargs):
         self.K, S, E = control.lqr(A, B, Q, R)
         super().__init__(lambda x: jnp.matmul(-self.K, x), *args, **kwargs)
@@ -80,6 +81,7 @@ class DiscreteTimeLinearQuadraticRegulator(LeafSystem):
             Sampling period of the system.
     """
 
+    @parameters(static=["A", "B", "Q", "R", "dt"])
     def __init__(self, A, B, Q, R, dt, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.K, S, E = control.dlqr(A, B, Q, R)

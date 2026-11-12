@@ -117,6 +117,11 @@ class LinearDiscreteTimeMPC(LeafSystem):
             to ``x_ref`` by an equality. A scalar or n×n matrix ``W`` instead
             adds the terminal cost ``(x - x_ref)ᵀ W (x - x_ref) / 2`` on that
             state and drops the equality.
+
+    The block's static parameters are ``A`` and ``B``, the discrete-time
+    prediction model it solves with (``lin_sys``'s own for a discrete model,
+    its forward-Euler discretization otherwise), and the other arguments
+    above; a model document holds these.
     """
 
     STATUS_SOLVED = 0
@@ -137,8 +142,9 @@ class LinearDiscreteTimeMPC(LeafSystem):
         name=None,
         warm_start=False,
         soft_terminal_weight=None,
+        **kwargs,
     ):
-        super().__init__(name=name)
+        super().__init__(name=name, **kwargs)
         if hasattr(lin_sys, "create_context"):
             lin_sys.create_context()
         self.n = lin_sys.A.shape[0]
@@ -162,6 +168,22 @@ class LinearDiscreteTimeMPC(LeafSystem):
             # Continuous-time model: forward-Euler discretization at dt
             A = jnp.eye(self.n) + dt * lin_sys.A
             B = dt * lin_sys.B
+
+        # What a model document holds for the block: the discrete-time
+        # prediction model it solves with, and the rest of its arguments.
+        self.declare_static_parameters(
+            A=A,
+            B=B,
+            Q=Q,
+            R=R,
+            N=N,
+            dt=dt,
+            x_ref=x_ref,
+            lbu=lbu,
+            ubu=ubu,
+            warm_start=warm_start,
+            soft_terminal_weight=soft_terminal_weight,
+        )
 
         self.declare_input_port()
 

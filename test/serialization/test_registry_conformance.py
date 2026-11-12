@@ -44,6 +44,7 @@ from jaxonomy.acausal.component_library import (
     translational as trans,
 )
 from jaxonomy.dashboard.serialization import block_interface
+from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.dashboard.serialization.from_model_json import load_model
 from jaxonomy.dashboard.serialization.to_model_json import convert
 
@@ -177,6 +178,26 @@ def _onnx(tmp_path):
     path = tmp_path / "neg.onnx"
     onnx.save(model, str(path))
     return _wire(library.ONNX(file_name=str(path), name="onnx"), "core.ONNX")
+
+
+def _mpc(tmp_path):
+    pytest.importorskip("osqp")
+    model = library.LTISystem(_A, _B, _C, _D, name="model")
+    return _wire(
+        library.LinearDiscreteTimeMPC(
+            model, _I2, np.eye(1), 5, 0.1, np.zeros(2), lbu=-1.0, name="blk"
+        ),
+        "core.LinearDiscreteTimeMPC",
+    )
+
+
+def _stateless_submodel():
+    """A container's submodel: a sub-diagram of stateless blocks."""
+    b = DiagramBuilder()
+    gain = b.add(library.Gain(gain=2.0, name="gain"))
+    b.export_input(gain.input_ports[0], name="u_0")
+    b.export_output(gain.output_ports[0], name="y")
+    return b.build(name="sub")
 
 
 def _python_script(tmp_path):
@@ -511,6 +532,9 @@ FACTORIES = _single_kinds({
     "core.Abs": (lambda: library.Abs(name="blk")),
     "core.Adder": (lambda: library.Adder(2, operators="+-", name="blk")),
     "core.Arithmetic": (lambda: library.Arithmetic(2, operators="+-", name="blk")),
+    "core.BandLimitedNoise": (
+        lambda: library.BandLimitedNoise(sample_time=0.05, tau=0.3, seed=3, name="blk")
+    ),
     "core.BatteryCell": (lambda: library.BatteryCell(name="blk")),
     "core.Chirp": (lambda: library.Chirp(f0=1.0, f1=2.0, stop_time=5.0, name="blk")),
     "core.Clock": (lambda: library.Clock(name="blk")),
@@ -540,9 +564,19 @@ FACTORIES = _single_kinds({
     "core.DiscreteInitializer": (
         lambda: library.DiscreteInitializer(dt=0.05, initial_state=True, name="blk")
     ),
+    "core.DiscreteTimeLinearQuadraticRegulator": (
+        lambda: library.DiscreteTimeLinearQuadraticRegulator(
+            _I2 + 0.1 * _A, 0.1 * _B, _I2, np.eye(1), 0.1, name="blk"
+        )
+    ),
     "core.DotProduct": (lambda: library.DotProduct(name="blk")),
     "core.EdgeDetection": (
         lambda: library.EdgeDetection(dt=0.05, edge_detection="rising", name="blk")
+    ),
+    "core.EnabledSubsystem": (
+        lambda: library.EnabledSubsystem(
+            _stateless_submodel(), n_inputs=1, mode="hold", hold_period=0.1, name="blk"
+        )
     ),
     "core.Exponent": (lambda: library.Exponent(base="exp", name="blk")),
     "core.FilterDiscrete": (
@@ -565,6 +599,9 @@ FACTORIES = _single_kinds({
             dt=0.1, A=_A, B=_B, C=_C, D=_D, G=_I2, Q=_I2, R=np.eye(1),
             x_hat_0=np.zeros(2), P_hat_0=_I2, name="blk",
         )
+    ),
+    "core.LinearQuadraticRegulator": (
+        lambda: library.LinearQuadraticRegulator(_A, _B, _I2, np.eye(1), name="blk")
     ),
     "core.Log": (lambda: library.Logarithm(base="10", name="blk")),
     "core.LogicalOperator": (lambda: library.LogicalOperator(function="and", name="blk")),
@@ -594,6 +631,11 @@ FACTORIES = _single_kinds({
     "core.PID": (lambda: library.PID(kp=1.0, ki=0.5, kd=0.1, n=10.0, name="blk")),
     "core.PID_Discrete": (
         lambda: library.PIDDiscrete(dt=0.05, kp=1.0, ki=0.5, kd=0.1, name="blk")
+    ),
+    "core.PIDController2DOF": (
+        lambda: library.PIDController2DOF(
+            dt=0.05, kp=1.0, ki=0.5, kd=0.1, b=0.5, c=0.0, output_max=2.0, name="blk"
+        )
     ),
     "core.Power": (lambda: library.Power(exponent=2.0, name="blk")),
     "core.Product": (lambda: library.Product(2, operators="*/", name="blk")),
@@ -646,10 +688,21 @@ FACTORIES = _single_kinds({
     "core.TransferFunctionDiscrete": (
         lambda: library.TransferFunctionDiscrete(dt=0.05, num=[1.0], den=[1.0, -0.5], name="blk")
     ),
+    "core.TriggeredSubsystem": (
+        lambda: library.TriggeredSubsystem(
+            _stateless_submodel(), n_inputs=1, edge="falling", sample_period=0.1,
+            initial_value=-1.0, name="blk",
+        )
+    ),
     "core.Trigonometric": (lambda: library.Trigonometric(function="sin", name="blk")),
     "core.UnitDelay": (lambda: library.UnitDelay(dt=0.05, initial_state=0.0, name="blk")),
     "core.WhiteNoise": (
         lambda: library.WhiteNoise(correlation_time=0.05, seed=3, name="blk")
+    ),
+    "core.ZeroCrossingTriggeredSubsystem": (
+        lambda: ZeroCrossingTriggeredSubsystem(
+            _stateless_submodel(), n_inputs=1, edge="either", name="blk"
+        )
     ),
     "core.ZeroOrderHold": (lambda: library.ZeroOrderHold(dt=0.05, name="blk")),
     "quanser.QubeServoModel": (lambda: library.QubeServoModel(name="blk")),
@@ -774,6 +827,7 @@ def _sindy(tmp_path):
 FACTORIES.update({
     "core.DataSource": _data_source,
     "core.Inport": _ioports,
+    "core.LinearDiscreteTimeMPC": _mpc,
     "core.MuJoCo": _mujoco,
     "core.ONNX": _onnx,
     "core.Outport": _ioports,

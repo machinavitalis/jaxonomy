@@ -17,6 +17,11 @@ the leaf the diagram holds:
 - a compiled `AcausalSystem` is written as the component nodes and links it
   was compiled from (`acausal.<domain>.<Component>` kinds), which the loader
   compiles again into one `AcausalSystem`.
+
+A container block (`EnabledSubsystem`, `TriggeredSubsystem`,
+`ZeroCrossingTriggeredSubsystem`) is written as its node plus its submodel
+diagram, held under `submodels` and referenced by the node's uuid as a
+`core.Group`'s sub-diagram is.
 """
 
 import dataclasses
@@ -111,6 +116,10 @@ class AcausalExportError(Exception):
 
 class Ros2ExportError(Exception):
     """A ROS 2 block's message type cannot be written as ``package/msg/Type``."""
+
+
+class ContainerExportError(Exception):
+    """A container block's submodel or dynamics are Python callables."""
 
 
 def _derive_uuid(*path: str) -> str:
@@ -283,6 +292,24 @@ def _jaxonomy_to_model_oports(node: SystemBase) -> list[dict]:
     kind = "dynamic" if isinstance(node, dyn_blocks) else "static"
     params = _ros2_port_parameters(node) if isinstance(node, Ros2Subscriber) else None
     return _jaxonomy_to_model_ports(node.output_ports, kind, params)
+
+
+def _container_submodel(node: SystemBase) -> JaxonomyDiagram | None:
+    """The submodel diagram of a container block, ``None`` for other blocks."""
+    if block_interface.kind_for_class(type(node)) not in block_interface.CONTAINER_KINDS:
+        return None
+    if node.submodel_diagram is None:
+        raise ContainerExportError(
+            f"{type(node).__name__} {node.name_path_str!r} runs a Python "
+            f"callable as its submodel, which has no document form; give it a "
+            f"stateless Diagram as its submodel to export it"
+        )
+    if getattr(node, "_state_dynamics", None) is not None:
+        raise ContainerExportError(
+            f"{type(node).__name__} {node.name_path_str!r} has Python "
+            f"state_dynamics, which have no document form"
+        )
+    return node.submodel_diagram
 
 
 def _get_block_type(node: SystemBase) -> str:
@@ -668,12 +695,17 @@ RefId = str
 
 
 def _jaxonomy_to_model_diagram(
-    diagram: JaxonomyDiagram, path: tuple[str, ...] = None
+    diagram: JaxonomyDiagram, path: tuple[str, ...] = None, uuid: str = None
 ) -> tuple[Model, dict[RefId, Model]]:
     if path is None:
         path = (diagram.name,)
     _check_ioports_export_error(diagram)
     groups = [node for node in diagram if isinstance(node, JaxonomyDiagram)]
+    containers = {
+        node: submodel
+        for node in diagram
+        if (submodel := _container_submodel(node)) is not None
+    }
 
     # TODO: check that the diagrams corresponding to the same submodel references
     # are the same
@@ -763,12 +795,26 @@ def _jaxonomy_to_model_diagram(
         # A model holds the state machines of every group in one map.
         state_machines.update(subdiagram.state_machines)
 
+    # A container's submodel is held as a group's sub-diagram is, under the
+    # container node's uuid (the id the loader gives the diagram it builds).
+    for container, submodel in containers.items():
+        node_uuid = nodes[container].uuid
+        subdiagram, ref_ref_subdiagrams = _jaxonomy_to_model_diagram(
+            submodel, path=path + (container.name,), uuid=node_uuid
+        )
+        ref_subdiagrams.update(ref_ref_subdiagrams)
+        references[node_uuid] = Reference(diagram_uuid=subdiagram.diagram.uuid)
+        subdiagrams[subdiagram.diagram.uuid] = subdiagram.diagram
+        subdiagrams.update(subdiagram.subdiagrams.diagrams)
+        references.update(subdiagram.subdiagrams.references)
+        state_machines.update(subdiagram.state_machines)
+
     # T-037c: tie the inner Diagram.uuid to the root Diagram's ui_id (when set)
     # so that serialize -> load -> serialize is idempotent. Without a ui_id the
     # id is derived from the path, which is what a loaded diagram carries as
     # ui_id after one round trip (load_model sets a group's ui_id to its node
     # uuid), so a fresh export and a re-export agree.
-    root_uuid = diagram.ui_id or _derive_uuid(*path)
+    root_uuid = uuid or diagram.ui_id or _derive_uuid(*path)
     root_diagram = Diagram(
         uuid=root_uuid,
         links=_jaxonomy_to_model_links(diagram, nodes) + acausal_links + ioports_links,
@@ -818,8 +864,10 @@ def convert(
     name path, so node names must be unique within their parent.
 
     Raises :class:`StateMachineExportError` for a ``StateMachine`` block
-    without a definition and :class:`AcausalExportError` for an acausal
-    network the component kinds cannot describe.
+    without a definition, :class:`AcausalExportError` for an acausal
+    network the component kinds cannot describe and
+    :class:`ContainerExportError` for a container block whose submodel is a
+    Python callable.
     """
     model, reference_submodels = _jaxonomy_to_model_diagram(wc_diagram)
     if configuration is not None:

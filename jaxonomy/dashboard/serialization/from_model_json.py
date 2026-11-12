@@ -394,6 +394,9 @@ def eval_parameter(value: str, _globals: dict, _locals: dict):
     # dashboard anything with `np` or `jnp` will fail.  Is there a better way to
     # ensure these are always available in both cases?
     _locals = {
+        # how the exporter writes a non-finite float; a model name wins
+        "inf": math.inf,
+        "nan": math.nan,
         **_locals,
         "np": np,
         "jnp": jnp,
@@ -1174,6 +1177,43 @@ def make_subdiagram(
                         **common_kwargs,
                         **parameters,
                     )
+                elif block_spec.type in block_interface.CONTAINER_KINDS:
+                    if block_spec.uuid not in subdiagrams.references:
+                        message = (
+                            f"block {'.'.join(block_name_path)!r} "
+                            f"({block_spec.type}) names no sub-diagram for "
+                            "its submodel"
+                        )
+                        if strict:
+                            raise StrictLoadError(
+                                message,
+                                name_path=block_name_path,
+                                ui_id_path=block_ui_id_path,
+                            )
+                        raise ValueError(message)
+                    # The submodel is evaluated inside the block, not part of
+                    # this diagram, so none of its signals is recorded.
+                    submodel = GroupBlock(
+                        block_spec,
+                        global_discrete_interval,
+                        subdiagrams,
+                        state_machines,
+                        acausal_networks,
+                        parent_path=block_name_path,
+                        parent_ui_id_path=block_ui_id_path,
+                        namespace_params=namespace_params,
+                        record_mode=record_mode,
+                        recorded_signals=None,
+                        start_time=start_time,
+                        strict=strict,
+                    )
+                    block = block_fcn(
+                        submodel=submodel,
+                        block_spec=block_spec,
+                        discrete_interval=global_discrete_interval,
+                        **common_kwargs,
+                        **parameters,
+                    )
                 else:
                     block = block_fcn(
                         block_spec=block_spec,
@@ -1441,6 +1481,7 @@ def identify_acausal_networks(
         elif block_spec.type in (
             "core.Group",
             "core.Submodel",
+            *block_interface.CONTAINER_KINDS,
         ):
             acausal_networks = identify_acausal_networks(
                 name=block_name,

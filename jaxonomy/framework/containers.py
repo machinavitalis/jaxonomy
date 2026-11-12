@@ -48,7 +48,11 @@ from typing import Callable, Literal
 import jax
 import jax.numpy as jnp
 
+from .diagram import Diagram
 from .leaf_system import LeafSystem
+from .parameter import with_resolved_parameters
+from .submodel import submodel_function
+from .system_decorators import parameters
 
 
 def _accepts_extra_args(fn: Callable) -> bool:
@@ -149,11 +153,88 @@ class TriggerEdge:
 
 
 # ---------------------------------------------------------------------------
+# A Diagram as a container's submodel
+# ---------------------------------------------------------------------------
+
+
+def _check_submodel_diagram(block, diagram: Diagram, n_inputs: int) -> None:
+    where = f"{type(block).__name__} {block.name!r}: submodel diagram {diagram.name!r}"
+    if len(diagram.input_ports) != n_inputs:
+        raise ValueError(
+            f"{where} has {len(diagram.input_ports)} exported inputs; "
+            f"n_inputs is {n_inputs}"
+        )
+    if len(diagram.output_ports) != 1:
+        raise ValueError(
+            f"{where} has {len(diagram.output_ports)} exported outputs; "
+            "a container takes one"
+        )
+    submodel_function(diagram)  # zero placeholders on its inputs, for typing
+    diagram.create_context()
+    held = []
+    for leaf in diagram.leaf_systems:
+        kinds = [
+            label
+            for label, has in (
+                ("continuous state", leaf.has_continuous_state),
+                ("discrete state", leaf.has_discrete_state),
+                ("zero-crossing events", leaf.has_zero_crossing_events),
+                ("periodic updates", len(leaf.periodic_events) > 0),
+            )
+            if has
+        ]
+        if kinds:
+            held.append(f"{leaf.name_path_str!r} ({', '.join(kinds)})")
+    if held:
+        raise ValueError(
+            f"{where} holds state the container cannot advance: "
+            f"{'; '.join(held)}. A submodel diagram is evaluated as a "
+            "function of its inputs at the current time, so its blocks must "
+            "be stateless."
+        )
+
+
+class _SubmodelContainer:
+    """A container whose submodel is a callable or a stateless ``Diagram``.
+
+    A ``Diagram`` is evaluated as a function of its exported inputs at the
+    current time (:func:`submodel_function`), so it must export one input per
+    user input and one output, and hold no continuous or discrete state,
+    zero-crossing events or periodic updates. It is kept as
+    ``submodel_diagram``, which is what a model document holds for the
+    container; a callable submodel has no document form (``None``).
+    """
+
+    def _set_submodel(self, submodel, n_inputs: int) -> None:
+        self._submodel = submodel
+        self._submodel_context = None
+        self.submodel_diagram = None
+        if isinstance(submodel, Diagram):
+            _check_submodel_diagram(self, submodel, n_inputs)
+            self.submodel_diagram = submodel
+
+    @with_resolved_parameters  # as LeafSystem's metaclass wraps its own
+    def initialize(self, **parameters):
+        # Made per instance: a copy of the block holds a copy of the diagram,
+        # with its own system ids. An evaluation leaves the diagram's inputs
+        # unfixed, so their placeholders are set again for its type check.
+        if self.submodel_diagram is not None:
+            submodel_function(self.submodel_diagram)
+            self._submodel_context = self.submodel_diagram.create_context()
+
+    def _call_submodel(self, time, user_inputs):
+        if self.submodel_diagram is None:
+            return self._submodel(*user_inputs)
+        f = submodel_function(self.submodel_diagram, auto_seed=False)
+        return f(self._submodel_context.with_time(time), *user_inputs)
+
+
+# ---------------------------------------------------------------------------
 # EnabledSubsystem
 # ---------------------------------------------------------------------------
 
 
-class EnabledSubsystem(LeafSystem):
+class EnabledSubsystem(_SubmodelContainer, LeafSystem):
     """Container block: run a submodel only while an enable signal is true.
 
     This is the subsystem-framing wrapper around the existing
@@ -168,7 +249,10 @@ class EnabledSubsystem(LeafSystem):
 
     Args:
         submodel: Callable ``f(*inputs) -> output`` (single output per
-            phase 1). Must be JAX-traceable.
+            phase 1). Must be JAX-traceable. Or a stateless ``Diagram``
+            with ``n_inputs`` exported inputs and one exported output,
+            evaluated at the current time; only this form has a model
+            document form (``submodel_diagram``).
         n_inputs: Number of submodel inputs (does NOT include the
             enable port). Input port 0 is always the enable signal;
             ports 1..n_inputs carry the submodel inputs.
@@ -207,9 +291,12 @@ class EnabledSubsystem(LeafSystem):
         name: Optional block name.
     """
 
+    @parameters(
+        static=["n_inputs", "mode", "initial_value", "hold_period", "state_mode"]
+    )
     def __init__(
         self,
-        submodel: Callable,
+        submodel: Callable | Diagram,
         n_inputs: int = 1,
         mode: Literal["reset", "passthrough", "hold"] = EnabledMode.RESET,
         initial_value=0.0,
@@ -252,7 +339,7 @@ class EnabledSubsystem(LeafSystem):
                 "state)."
             )
 
-        self._submodel = submodel
+        self._set_submodel(submodel, n_inputs)
         self._mode = mode
         self._initial = jnp.asarray(initial_value)
         self._state_mode = state_mode
@@ -315,18 +402,18 @@ class EnabledSubsystem(LeafSystem):
 
     # ── callbacks ─────────────────────────────────────────────────────────
 
-    def _submodel_output(self, inputs):
+    def _submodel_output(self, time, inputs):
         user_inputs = inputs[1:]  # skip enable
-        return jnp.asarray(self._submodel(*user_inputs))
+        return jnp.asarray(self._call_submodel(time, user_inputs))
 
     def _hold_update(self, time, state, *inputs, **params):
         enable = jnp.asarray(inputs[0]).astype(bool)
-        y_sub = self._submodel_output(inputs)
+        y_sub = self._submodel_output(time, inputs)
         return jnp.where(enable, y_sub, state.discrete_state)
 
     def _compute_output(self, time, state, *inputs, **params):
         enable = jnp.asarray(inputs[0]).astype(bool)
-        y_sub = self._submodel_output(inputs)
+        y_sub = self._submodel_output(time, inputs)
 
         if self._mode == EnabledMode.RESET:
             return jnp.where(enable, y_sub, self._initial)
@@ -389,7 +476,7 @@ class EnabledSubsystem(LeafSystem):
 # ---------------------------------------------------------------------------
 
 
-class TriggeredSubsystem(LeafSystem):
+class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
     """Container block: latch the submodel output on edge transitions
     (the child still RUNS every step — only the *output* is gated).
 
@@ -417,7 +504,9 @@ class TriggeredSubsystem(LeafSystem):
 
     Args:
         submodel: Callable ``f(*inputs) -> output`` taking the
-            non-trigger user inputs. Must be JAX-traceable.
+            non-trigger user inputs. Must be JAX-traceable. Or a
+            stateless ``Diagram`` with ``n_inputs`` exported inputs and
+            one exported output (see :class:`EnabledSubsystem`).
         n_inputs: Number of user inputs (NOT counting the trigger).
         edge: ``"rising"`` (low→high), ``"falling"`` (high→low) or
             ``"either"``.
@@ -439,9 +528,10 @@ class TriggeredSubsystem(LeafSystem):
           application level.
     """
 
+    @parameters(static=["n_inputs", "edge", "sample_period", "initial_value"])
     def __init__(
         self,
-        submodel: Callable,
+        submodel: Callable | Diagram,
         n_inputs: int = 1,
         edge: Literal["rising", "falling", "either"] = TriggerEdge.RISING,
         sample_period: float = 0.0,
@@ -465,7 +555,7 @@ class TriggeredSubsystem(LeafSystem):
                 f"TriggeredSubsystem: n_inputs must be >= 0, got {n_inputs}"
             )
 
-        self._submodel = submodel
+        self._set_submodel(submodel, n_inputs)
         self._edge = edge
         self._sample_period = float(sample_period)
         self._initial = jnp.asarray(initial_value)
@@ -536,16 +626,16 @@ class TriggeredSubsystem(LeafSystem):
 
     # ── callbacks ─────────────────────────────────────────────────────────
 
-    def _submodel_output(self, inputs):
+    def _submodel_output(self, time, inputs):
         user_inputs = inputs[1:]  # skip trigger
-        return jnp.asarray(self._submodel(*user_inputs))
+        return jnp.asarray(self._call_submodel(time, user_inputs))
 
     def _latch_update(self, time, state, *inputs, **params):
         ds = state.discrete_state
         prev_trig, latch = self._unpack(ds)
         cur_trig = jnp.asarray(inputs[0])
         edge = self._edge_detected(prev_trig, cur_trig)
-        y_sub = self._submodel_output(inputs)
+        y_sub = self._submodel_output(time, inputs)
         new_latch = jnp.where(edge, y_sub, latch)
         # Store the current trigger sample (cast to the same dtype as
         # the rest of the discrete-state vector).
@@ -561,7 +651,7 @@ class TriggeredSubsystem(LeafSystem):
         prev_trig, latch = self._unpack(ds)
         cur_trig = jnp.asarray(inputs[0])
         edge = self._edge_detected(prev_trig, cur_trig)
-        y_sub = self._submodel_output(inputs)
+        y_sub = self._submodel_output(time, inputs)
         return jnp.where(edge, y_sub, latch)
 
 
@@ -872,7 +962,7 @@ _EDGE_TO_DIRECTION = {
 }
 
 
-class ZeroCrossingTriggeredSubsystem(LeafSystem):
+class ZeroCrossingTriggeredSubsystem(_SubmodelContainer, LeafSystem):
     """Container block: latch the submodel output at zero-crossings.
 
     Like :class:`TriggeredSubsystem`, but uses the framework's continuous
@@ -892,7 +982,9 @@ class ZeroCrossingTriggeredSubsystem(LeafSystem):
 
     Args:
         submodel: Callable ``f(*inputs) -> output`` taking the
-            non-trigger user inputs. Must be JAX-traceable.
+            non-trigger user inputs. Must be JAX-traceable. Or a
+            stateless ``Diagram`` with ``n_inputs`` exported inputs and
+            one exported output (see :class:`EnabledSubsystem`).
         n_inputs: Number of user inputs (NOT counting the trigger).
         edge: ``"rising"`` (low→high zero crossing of the trigger
             signal), ``"falling"`` (high→low), or ``"either"``.
@@ -923,9 +1015,10 @@ class ZeroCrossingTriggeredSubsystem(LeafSystem):
           the output port simply returns ``state.discrete_state``.
     """
 
+    @parameters(static=["n_inputs", "edge", "initial_value"])
     def __init__(
         self,
-        submodel: Callable,
+        submodel: Callable | Diagram,
         n_inputs: int = 1,
         edge: Literal["rising", "falling", "either"] = TriggerEdge.RISING,
         initial_value=0.0,
@@ -944,7 +1037,7 @@ class ZeroCrossingTriggeredSubsystem(LeafSystem):
                 f"got {n_inputs}"
             )
 
-        self._submodel = submodel
+        self._set_submodel(submodel, n_inputs)
         self._edge = edge
         self._initial = jnp.asarray(initial_value)
 
@@ -985,7 +1078,7 @@ class ZeroCrossingTriggeredSubsystem(LeafSystem):
         # Run the submodel on the user inputs (everything past the
         # trigger) and latch the result into the discrete state.
         user_inputs = inputs[1:]
-        new_value = jnp.asarray(self._submodel(*user_inputs))
+        new_value = jnp.asarray(self._call_submodel(time, user_inputs))
         # Preserve dtype/shape of the discrete state; jnp.broadcast_to
         # is safe for the scalar-latch case and also handles the
         # rank-preserving case when initial_value supplied a shape.

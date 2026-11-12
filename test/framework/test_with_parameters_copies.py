@@ -24,6 +24,7 @@ NOT_COVERED = {
     "core.Ros2Publisher": "needs the conformance test's stand-in rclpy",
     "core.Ros2Subscriber": "needs the conformance test's stand-in rclpy",
     "core.VideoSource": "holds an OpenCV capture, which cannot be copied",
+    "core.LinearDiscreteTimeMPC": "holds an OSQP solver, which cannot be copied",
 }
 KINDS = sorted(
     k for k in FACTORIES if not k.startswith("acausal.") and k not in NOT_COVERED

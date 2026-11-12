@@ -9,6 +9,7 @@ from types import MappingProxyType
 import numpy as np
 
 from jaxonomy import Parameter, library, LeafSystem
+from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.dashboard.serialization import model_json
 import jaxonomy.library.state_machine as sm_lib
 from jaxonomy.dashboard.serialization import strict_state_machine
@@ -603,6 +604,41 @@ def ExtendedKalmanFilterBlock(discrete_interval, **kwargs):
     )
 
     return ekf
+
+
+@_loads(library.LinearDiscreteTimeMPC, library.LinearDiscreteTimeMPC_OSQP)
+def LinearDiscreteTimeMPCBlock(A, B, N, dt, **kwargs):
+    # A document holds the discrete-time prediction model the block solves
+    # with; a model with the MPC's own dt is used as it is.
+    A, B = np.asarray(A), np.asarray(B)
+    n, m = B.shape
+    model = library.LinearizedSystem(
+        A=A, B=B, C=np.eye(n), D=np.zeros((n, m)), operating_point={}, dt=dt
+    )
+    return _wrap(library.LinearDiscreteTimeMPC)(
+        lin_sys=model, N=int(N), dt=dt, **kwargs
+    )
+
+
+@_loads(library.BandLimitedNoise)
+def BandLimitedNoiseBlock(seed=None, shape=(), **kwargs):
+    # integer-valued parameters arrive as float arrays
+    return _wrap(library.BandLimitedNoise)(
+        seed=None if seed is None else int(seed),
+        shape=tuple(map(int, shape)),
+        **kwargs,
+    )
+
+
+def _wrap_container(block_cls):
+    """A container kind: the loader builds the node's sub-diagram and passes it
+    as ``submodel`` (see ``CONTAINER_KINDS``)."""
+
+    def _wrapped(submodel, n_inputs, block_spec=None, discrete_interval=None, **kwargs):
+        kwargs = _filter_init_kwargs(block_cls, kwargs)
+        return block_cls(submodel, n_inputs=int(n_inputs), **_convert_bools(kwargs))
+
+    return _loads(block_cls)(_wrapped)
 
 
 def IOPortBlock(**kwargs):
@@ -1204,6 +1240,7 @@ _fcn_map = MappingProxyType(
         "core.BatteryCell": _wrap(library.BatteryCell),
         # bus creator
         # bus selector
+        "core.BandLimitedNoise": BandLimitedNoiseBlock,
         "core.Chirp": _wrap(library.Chirp),
         "core.Clock": _wrap(library.Clock),
         "core.CustomLeafSystem": CustomLeafSystemBlock,
@@ -1224,9 +1261,13 @@ _fcn_map = MappingProxyType(
         "core.Derivative": _wrap(library.Derivative),
         "core.DerivativeDiscrete": _wrap_discrete(library.DerivativeDiscrete),
         "core.DiscreteInitializer": DiscreteInitializerBlock,
+        "core.DiscreteTimeLinearQuadraticRegulator": _wrap(
+            library.DiscreteTimeLinearQuadraticRegulator
+        ),
         "core.DotProduct": _wrap(library.DotProduct),
         # drive cycle
         "core.EdgeDetection": _wrap_discrete(library.EdgeDetection),
+        "core.EnabledSubsystem": _wrap_container(library.EnabledSubsystem),
         "core.Exponent": _wrap(library.Exponent),
         "core.FilterDiscrete": FilterDiscreteBlock,
         "core.Gain": _wrap(library.Gain),
@@ -1244,6 +1285,8 @@ _fcn_map = MappingProxyType(
         "core.InfiniteHorizonKalmanFilter": _wrap(library.InfiniteHorizonKalmanFilter),
         "core.UnscentedKalmanFilter": UnscentedKalmanFilterBlock,
         "core.ExtendedKalmanFilter": ExtendedKalmanFilterBlock,
+        "core.LinearDiscreteTimeMPC": LinearDiscreteTimeMPCBlock,
+        "core.LinearQuadraticRegulator": _wrap(library.LinearQuadraticRegulator),
         "core.Log": _wrap(library.Logarithm),
         "core.LogicalOperator": _wrap(library.LogicalOperator),
         "core.LogicalReduce": _wrap(library.LogicalReduce),
@@ -1263,6 +1306,7 @@ _fcn_map = MappingProxyType(
         "core.Outport": IOPortBlock,
         "core.PID": PIDBlock,
         "core.PID_Discrete": PIDDiscreteBlock,
+        "core.PIDController2DOF": _wrap(library.PIDController2DOF),
         "core.Power": _wrap(library.Power),
         "core.PyTorch": PyTorchBlock,
         "core.TensorFlow": TensorFlowBlock,
@@ -1302,11 +1346,15 @@ _fcn_map = MappingProxyType(
         "core.SumOfElements": _wrap(library.SumOfElements),
         "core.TransferFunction": TransferFunctionBlock,
         "core.TransferFunctionDiscrete": TransferFunctionDiscreteBlock,
+        "core.TriggeredSubsystem": _wrap_container(library.TriggeredSubsystem),
         "core.Trigonometric": _wrap(library.Trigonometric),
         "core.UnitDelay": _wrap_discrete(library.UnitDelay),
         "core.VideoSink": VideoSinkBlock,
         "core.VideoSource": _wrap(library.VideoSource),
         "core.WhiteNoise": WhiteNoiseBlock,
+        "core.ZeroCrossingTriggeredSubsystem": _wrap_container(
+            ZeroCrossingTriggeredSubsystem
+        ),
         "core.ZeroOrderHold": _wrap_discrete(library.ZeroOrderHold),
         # Acausal electrical blocks
         # "BLDC" is the legacy Collimator-era JSON type name for the
@@ -1447,3 +1495,13 @@ STRICT_EXCLUDED = MappingProxyType(
 )
 
 STRICT_KINDS = frozenset(k for k in _fcn_map if k not in STRICT_EXCLUDED)
+
+# Kinds whose node owns a sub-diagram (its submodel), held in the document the
+# way a core.Group's is: under `submodels`, referenced by the node's uuid.
+CONTAINER_KINDS = frozenset(
+    {
+        "core.EnabledSubsystem",
+        "core.TriggeredSubsystem",
+        "core.ZeroCrossingTriggeredSubsystem",
+    }
+)

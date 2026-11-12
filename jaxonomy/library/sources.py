@@ -1015,7 +1015,7 @@ class BandLimitedNoise(LeafSystem):
     """
 
     @parameters(
-        static=["seed", "shape", "fold_in_batch_index"],
+        static=["sample_time", "seed", "shape", "fold_in_batch_index"],
         dynamic=["tau", "sigma", "mean"],
     )
     def __init__(
@@ -1046,6 +1046,7 @@ class BandLimitedNoise(LeafSystem):
 
     def initialize(
         self,
+        sample_time: float = None,
         tau: float = 1.0,
         sigma: float = 1.0,
         mean: float = 0.0,
