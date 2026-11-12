@@ -4,10 +4,12 @@
 Implementation of nonlinear MPC with direct transcription and IPOPT as the NLP solver.
 """
 
+import warnings
 from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from .base import NonlinearMPCIpopt, NMPCProblemStructure
 
@@ -66,10 +68,22 @@ class DirectTranscriptionNMPC(NonlinearMPCIpopt):
             Upper bound on the control input vector.
 
         x_optvars_0: Array
-            Initial guess for the state vector optimization variables in the NLP.
+            Initial guess for the state vector optimization variables in the NLP,
+            shape ``(N + 1, nx)``. Defaults to zeros.
 
         u_optvars_0: Array
-            Initial guess for the control vector optimization variables in the NLP.
+            Initial guess for the control vector optimization variables in the NLP,
+            shape ``(N, nu)``. Defaults to zeros.
+
+        warm_start: bool
+            If True, each solve after the first starts from the previous solution
+            advanced one step (its last point repeated) instead of from the
+            initial guesses.
+
+    Notes:
+        ``lb_x``/``ub_x`` bound the predicted states ``x_1 ... x_N``. The first
+        node is pinned to the measured state and left unbounded, so a plant that
+        drifts slightly past a bound between samples still gets a solution.
     """
 
     def __init__(
@@ -120,13 +134,23 @@ class DirectTranscriptionNMPC(NonlinearMPCIpopt):
         if ub_u is None:
             self.ub_u = 1e20 * jnp.ones(self.nu)
 
-        # Currently guesses are not taken into account
-        self.x_optvars_0 = x_optvars_0  # Currently does nothing
-        self.u_optvars_0 = u_optvars_0  # Currently does nothing
-        if x_optvars_0 is None:
-            x_optvars_0 = jnp.zeros((N + 1, self.nx))
-        if u_optvars_0 is None:
-            u_optvars_0 = jnp.zeros((N, self.nu))
+        self.x_optvars_0 = x_optvars_0
+        self.u_optvars_0 = u_optvars_0
+        guesses = []
+        for label, guess, shape in (
+            ("u_optvars_0", u_optvars_0, (N, self.nu)),
+            ("x_optvars_0", x_optvars_0, (N + 1, self.nx)),
+        ):
+            if guess is not None and np.size(guess) != np.prod(shape):
+                warnings.warn(
+                    f"DirectTranscriptionNMPC {name!r}: {label} has shape "
+                    f"{np.shape(guess)}, expected {shape}; starting from zeros "
+                    "instead.",
+                    stacklevel=2,
+                )
+                guess = None
+            guesses.append(np.zeros(shape) if guess is None else guess)
+        self._optvars_guess = np.hstack([np.ravel(g) for g in guesses]).astype(float)
 
         self.ode_rhs = make_ode_rhs(plant, self.nu)
 
@@ -155,9 +179,28 @@ class DirectTranscriptionNMPC(NonlinearMPCIpopt):
 
     @property
     def bounds_optvars(self):
-        lb = jnp.hstack([jnp.tile(self.lb_u, self.N), jnp.tile(self.lb_x, self.N + 1)])
-        ub = jnp.hstack([jnp.tile(self.ub_u, self.N), jnp.tile(self.ub_x, self.N + 1)])
+        # x_0 is pinned to the measured state by the first constraint. Bounding
+        # it too makes the NLP infeasible whenever the plant sits even slightly
+        # outside lb_x/ub_x (prediction-model error alone gets it there).
+        free = 1e20 * jnp.ones(self.nx)
+        lb = jnp.hstack(
+            [jnp.tile(self.lb_u, self.N), -free, jnp.tile(self.lb_x, self.N)]
+        )
+        ub = jnp.hstack(
+            [jnp.tile(self.ub_u, self.N), free, jnp.tile(self.ub_x, self.N)]
+        )
         return (lb, ub)
+
+    def _initial_guess(self):
+        return self._optvars_guess
+
+    def _shift_solution(self, optvars_sol):
+        nu_N = self.nu * self.N
+        u = np.reshape(optvars_sol[:nu_N], (self.N, self.nu))
+        x = np.reshape(optvars_sol[nu_N:], (self.N + 1, self.nx))
+        u = np.vstack([u[1:], u[-1:]])
+        x = np.vstack([x[1:], x[-1:]])
+        return np.hstack([u.ravel(), x.ravel()])
 
     @property
     def bounds_constraints(self):

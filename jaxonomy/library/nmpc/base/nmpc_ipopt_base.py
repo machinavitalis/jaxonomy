@@ -96,11 +96,11 @@ class NonlinearMPCIpopt(NonlinearMPCBase):
         self.nlp_structure_ipopt.update_nlp_structure(t_curr, x_curr, x_ref, u_ref)
 
         # Warm start from the previous solution when enabled and available,
-        # otherwise start from zeros.
+        # otherwise from the block's initial guess.
         if self.warm_start and self._warm_start_cache is not None:
             optvars_guess = self._warm_start_cache
         else:
-            optvars_guess = jnp.zeros(self.num_optvars)
+            optvars_guess = self._initial_guess()
 
         lb_optvars, ub_optvars = self.bounds_optvars
         lb_constraints, ub_constraints = self.bounds_constraints
@@ -121,23 +121,36 @@ class NonlinearMPCIpopt(NonlinearMPCBase):
         nlp.add_option("tol", 1e-7)
 
         nlp.add_option("print_level", 0)  # Silent
+        # Ipopt relaxes the bounds slightly while solving; project the answer
+        # back so the command meets lb_u/ub_u exactly.
+        nlp.add_option("honor_original_bounds", "yes")
 
         # Solve the problem
         optvars_sol, info = nlp.solve(optvars_guess)
 
         if info["status"] != 0:
             status_msg = info["status_msg"]
+            if isinstance(status_msg, bytes):
+                status_msg = status_msg.decode()
             raise ValueError(
-                f"Error occurred with the solver from 'CyIPOPT' library at {time=}. "
-                f"Status message: {status_msg}"
+                f"{type(self).__name__} {self.name!r}: Ipopt failed at "
+                f"t={float(time):g} with status {info['status']}: {status_msg}"
             )
 
-        # Cache the converged solution to seed the next solve when warm
-        # starting.
+        # Cache the converged solution, advanced one step, to seed the next
+        # solve when warm starting.
         if self.warm_start:
-            self._warm_start_cache = optvars_sol
+            self._warm_start_cache = self._shift_solution(optvars_sol)
 
         return jnp.array(optvars_sol)
+
+    def _initial_guess(self):
+        """Guess for a solve with no previous solution to start from."""
+        return jnp.zeros(self.num_optvars)
+
+    def _shift_solution(self, optvars_sol):
+        """A solution as the next step's guess; subclasses advance it a step."""
+        return optvars_sol
 
     def solve_trajectory_optimzation(
         self, t_curr, x_curr, x_ref, u_ref, x_optvars_guess, u_optvars_guess
