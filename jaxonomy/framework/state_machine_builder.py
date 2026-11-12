@@ -16,7 +16,6 @@ __all__ = [
 ]
 
 _KEYWORD_LIKE = frozenset({"and", "or", "not", "in", "is", "lambda"})
-_EXTRA_GLOBALS = frozenset({"jnp", "np", "npa"})
 
 
 @dataclass
@@ -69,19 +68,55 @@ class Transition:
     uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
 
 
-def _names_in_eval_expr(expr: str) -> set[str]:
-    tree = ast.parse(expr, mode="eval")
-    out = set()
+def _array_modules() -> tuple[str, ...]:
+    from jaxonomy.library.state_machine import SOURCE_MODULES
+
+    return SOURCE_MODULES
+
+
+def _calls_and_attributes(tree: ast.AST) -> tuple[set[str], set[str]]:
+    """Names called as functions (``abs`` in ``abs(x)``), and dotted names
+    rooted at an array module (``jnp.abs``, ``np.linalg.norm``)."""
+    modules = _array_modules()
+    called: set[str] = set()
+    attributes: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            out.add(node.id)
-    return out - _KEYWORD_LIKE - _EXTRA_GLOBALS
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            called.add(node.func.id)
+        elif isinstance(node, ast.Attribute):
+            parts = [node.attr]
+            base = node.value
+            while isinstance(base, ast.Attribute):
+                parts.append(base.attr)
+                base = base.value
+            if isinstance(base, ast.Name) and base.id in modules:
+                attributes.add(".".join([base.id, *reversed(parts)]))
+    return called, attributes
+
+
+def _signal_names(tree: ast.AST) -> set[str]:
+    """Names read as values: neither called nor an array module."""
+    called_nodes = {
+        id(node.func)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    return {
+        node.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and id(node) not in called_nodes
+    } - _KEYWORD_LIKE - set(_array_modules())
+
+
+def _names_in_eval_expr(expr: str) -> set[str]:
+    return _signal_names(ast.parse(expr, mode="eval"))
 
 
 def _action_assigned_and_free(stmt: str) -> tuple[set[str], set[str]]:
     tree = ast.parse(stmt.strip())
     assigned: set[str] = set()
-    free: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -89,12 +124,7 @@ def _action_assigned_and_free(stmt: str) -> tuple[set[str], set[str]]:
                     assigned.add(t.id)
         elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
             assigned.add(node.target.id)
-        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            free.add(node.id)
-    free -= assigned
-    free -= _KEYWORD_LIKE
-    free -= _EXTRA_GLOBALS
-    return assigned, free
+    return assigned, _signal_names(tree) - assigned
 
 
 class StateMachineBuilder:
@@ -102,6 +132,12 @@ class StateMachineBuilder:
 
     Guards and actions are Python expression/statement strings, evaluated like JSON-defined
     state machines (see :mod:`jaxonomy.dashboard.serialization.block_interface`).
+    A name an action assigns is an output port and any other name read is an input port,
+    except the array modules ``np``, ``jnp`` and ``npa`` and the functions ``abs``, ``max``,
+    ``min``, ``pow`` and ``round`` where called; these work in every time mode (``np``,
+    ``max``, ``min`` and ``round`` take the backend's array forms where the machine runs
+    traced). A call to any other name, or an array-module attribute that does not exist,
+    fails at :meth:`build` naming the state, the transition and the name.
     The default ``time_mode`` is ``\"agnostic\"`` (zero-crossing guards); connect a
     :class:`~jaxonomy.library.primitives.Clock` (or other time source) when guards use ``t``.
 
@@ -254,6 +290,75 @@ class StateMachineBuilder:
         inputs_set = (guard_names | free_in_actions) - output_set
         input_names = sorted(inputs_set)
         return input_names, output_names
+
+    def _sources(self):
+        """Every guard and action as ``(where, source, parse mode)``."""
+        for t in self._transitions:
+            where = f"transition {t.source.name!r} -> {t.dest.name!r}"
+            yield f"{where}, guard", t.guard, "eval"
+            for stmt in t.actions:
+                yield f"{where}, action", stmt.strip(), "exec"
+        for s in self._states:
+            for kind, stmts in (
+                ("entry", s.on_entry), ("exit", s.on_exit), ("during", s.during),
+            ):
+                for stmt in stmts:
+                    yield f"state {s.name!r}, {kind} action", stmt.strip(), "exec"
+
+    def _check_names(self, ports: set[str], time_mode: str) -> None:
+        """Raise unless every call and array-module attribute in a guard or
+        action resolves where it runs: the same names the loader binds."""
+        from jaxonomy.library.state_machine import (
+            SOURCE_FUNCTIONS,
+            SOURCE_MODULES,
+            source_env,
+        )
+
+        # entry actions of the initial state run on concrete values even when
+        # the rest of an agnostic machine runs traced
+        envs = [source_env(traced=False)]
+        if time_mode == "agnostic":
+            envs.append(source_env(traced=True))
+        callable_names = (
+            f"{', '.join(SOURCE_FUNCTIONS)}, and the functions of "
+            f"{', '.join(SOURCE_MODULES[:-1])} and {SOURCE_MODULES[-1]}"
+        )
+        for where, source, mode in self._sources():
+            called, attributes = _calls_and_attributes(ast.parse(source, mode=mode))
+            problem = None
+            for name in sorted(called):
+                if name not in SOURCE_FUNCTIONS:
+                    problem = (
+                        f"{name!r} is not a function a guard or action can "
+                        f"call (those are {callable_names})"
+                    )
+                elif name in ports:
+                    problem = (
+                        f"{name!r} is called as a function and is also an "
+                        "input or output of the state machine; rename the "
+                        "port"
+                    )
+                if problem:
+                    break
+            for dotted in sorted(attributes, key=len):
+                if problem:
+                    break
+                root, *parts = dotted.split(".")
+                for env in envs:
+                    obj = env[root]
+                    try:
+                        for part in parts:
+                            obj = getattr(obj, part)
+                    except AttributeError:
+                        problem = (
+                            f"{dotted!r} does not exist where the state "
+                            "machine runs"
+                        )
+                        break
+            if problem:
+                raise ValueError(
+                    f"StateMachineBuilder.build: {where} {source!r}: {problem}."
+                )
 
     @staticmethod
     def _lca(a: State, b: State) -> Optional[State]:
@@ -471,6 +576,7 @@ class StateMachineBuilder:
             )
 
         input_names, output_names = self._collect_io_names()
+        self._check_names(set(input_names) | set(output_names), time_mode)
         entry_actions = self._entry_actions(output_names)
 
         load_sm = self._to_model_json(entry_actions)

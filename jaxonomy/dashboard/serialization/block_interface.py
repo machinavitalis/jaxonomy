@@ -708,7 +708,9 @@ def _create_action(registry, action, input_names, output_names, trace_safe_bool_
     if action.endswith(";"):
         action = action[:-1]
     func_string = f"def {fname}({args}): {action}; return {{ {return_str} }}"
-    env = {**globals()}
+    # the names StateMachineBuilder accepts besides the ports, bound for the
+    # path the action runs on (traced exactly when trace_safe_bool_ops)
+    env = {**globals(), **sm_lib.source_env(traced=trace_safe_bool_ops)}
     if trace_safe_bool_ops:
         # Rewrite python and/or/not so the action stays traceable when it is
         # executed under JIT (zero-crossing reset maps, accelerate_with_jax).
@@ -765,7 +767,7 @@ def _create_partial_transitions(
     inputs = ", ".join(input_names)
     outputs = ", ".join(output_names)
     guard_src = f"lambda {inputs}, {outputs}: {data.guard}"
-    guard_env = {**globals()}
+    guard_env = {**globals(), **sm_lib.source_env(traced=trace_safe_bool_ops)}
     if trace_safe_bool_ops:
         # Guards are evaluated under JAX tracing in the zero-crossing
         # ("agnostic") path and when accelerate_with_jax=True; python's
@@ -781,7 +783,7 @@ def _create_partial_transitions(
     residual_src = _smooth_guard_residual_src(data.guard)
     if residual_src is not None:
         # NOTE: this is executed in the sandbox so it's safe
-        grad_guard = eval(f"lambda {inputs}, {outputs}: {residual_src}")
+        grad_guard = eval(f"lambda {inputs}, {outputs}: {residual_src}", guard_env)
     guard_id = registry.register_guard(guard, grad_guard)
 
     if warn_bool_ops and _contains_bool_ops(data.guard):

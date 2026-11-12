@@ -457,6 +457,51 @@ def rewrite_bool_ops(source: str, mode: str = "eval") -> str:
     return ast.unparse(tree)
 
 
+# Besides its machine's inputs and outputs, a guard or action may use these
+# array modules (as ``np.abs(x)``) and call these functions (as ``abs(x)``).
+SOURCE_MODULES = ("jnp", "np", "npa")
+SOURCE_FUNCTIONS = ("abs", "max", "min", "pow", "round")
+
+
+def _elementwise(xp, pairwise: str, reduction: str):
+    def fn(*args):
+        if not args:
+            raise TypeError(f"{reduction} expected at least 1 argument, got 0")
+        if len(args) == 1:
+            return getattr(xp, reduction)(xp.asarray(args[0]))
+        result = args[0]
+        for arg in args[1:]:
+            result = getattr(xp, pairwise)(result, arg)
+        return result
+
+    return fn
+
+
+def source_env(traced: bool) -> dict:
+    """What ``SOURCE_MODULES`` and ``SOURCE_FUNCTIONS`` name in a guard or action.
+
+    ``traced`` says whether the source runs on traced values (agnostic time
+    mode, or ``accelerate_with_jax``) or on concrete ones (discrete time
+    without it). ``np`` is NumPy on concrete values and the active backend's
+    array module on traced ones, so it works in both; ``jnp`` is
+    ``jax.numpy`` and ``npa`` the backend dispatcher everywhere. ``min``,
+    ``max`` and ``round`` are that module's elementwise forms, so they agree
+    between the two and stay traceable; ``abs`` and ``pow`` are Python's,
+    which arrays and tracers implement.
+    """
+    xp = npa if traced else np
+    return {
+        "jnp": jnp,
+        "np": xp,
+        "npa": npa,
+        "abs": abs,
+        "max": _elementwise(xp, "maximum", "max"),
+        "min": _elementwise(xp, "minimum", "min"),
+        "pow": pow,
+        "round": lambda x, ndigits=0: xp.round(x, ndigits),
+    }
+
+
 @parameters(static=["accelerate_with_jax"])
 class StateMachine(LeafSystem):
     """Finite State Machine similar to Mealy Machine.
