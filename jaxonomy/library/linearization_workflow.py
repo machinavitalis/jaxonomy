@@ -2006,6 +2006,7 @@ def discretize(
     base_context=None,
     input_port=None,
     output_port=None,
+    prewarp_frequency=None,
 ) -> LinearizedSystem:
     """Discretize a continuous-time linear system (T-109 phase 4).
 
@@ -2024,11 +2025,11 @@ def discretize(
        ``ddiagram = jaxonomy.discretize(diagram, dt, base_context=ctx)``
        in one call.
 
-    Converts ``dx/dt = Ax + Bu`` into ``x[k+1] = A_d x[k] + B_d u[k]``
-    while keeping ``C``, ``D``, and the operating point untouched (the
-    output map is unaffected by discretization). The returned
-    :class:`LinearizedSystem` carries ``dt`` so downstream consumers
-    (e.g. :meth:`LinearizedSystem.is_stable`) interpret it as
+    Converts ``dx/dt = Ax + Bu`` into ``x[k+1] = A_d x[k] + B_d u[k]``.
+    ``"zoh"`` and ``"euler"`` keep ``C`` and ``D`` untouched; ``"tustin"``
+    changes them too (see below). The operating point is forwarded. The
+    returned :class:`LinearizedSystem` carries ``dt`` so downstream
+    consumers (e.g. :meth:`LinearizedSystem.is_stable`) interpret it as
     discrete-time.
 
     Args:
@@ -2047,6 +2048,16 @@ def discretize(
             ``A_d = I + A·dt``, ``B_d = B·dt``. Cheap and JAX-clean but
             biased; use ``"zoh"`` unless you specifically need the
             Euler shape for hardware-in-the-loop parity.
+            ``"tustin"`` — bilinear transform ``s = k (z - 1) / (z + 1)``
+            with ``k = 2 / dt``, in the realization of
+            ``scipy.signal.cont2discrete(..., method="bilinear")``: with
+            ``M = I - A·T/2`` and ``T = 2 / k``,
+            ``A_d = M⁻¹ (I + A·T/2)``, ``B_d = M⁻¹ B·T``,
+            ``C_d = C M⁻¹``, ``D_d = D + C B_d / 2``. Maps the stable
+            half-plane onto the unit disk, so stability is preserved,
+            but compresses frequencies: continuous ``ω`` appears at
+            ``(2/dt)·atan(ω·dt/2)``. Fails (non-finite matrices) only
+            if ``A`` has the eigenvalue ``k`` exactly.
         base_context: Required when ``linsys`` is a SystemBase /
             Diagram; ignored when it's already a LinearizedSystem.
             The operating point about which to linearize.
@@ -2055,20 +2066,29 @@ def discretize(
         output_port: Optional output port for :func:`linearize`
             (diagram path only). Defaults to the diagram's single
             output.
+        prewarp_frequency: ``"tustin"`` only. Angular frequency ``ω₀``
+            (rad/s) at which the discrete frequency response is made to
+            equal the continuous one exactly, by using
+            ``k = ω₀ / tan(ω₀·dt/2)`` in place of ``2 / dt``. Must lie
+            in ``(0, π/dt)``. ``None`` (default) is plain Tustin. The
+            returned system still samples at ``dt``.
 
     Returns:
         A new :class:`LinearizedSystem` with discrete matrices and
-        ``dt`` set. The output map (``C``, ``D``) and
-        ``operating_point`` are forwarded unchanged.
+        ``dt`` set. ``operating_point`` is forwarded unchanged, and so
+        are ``C`` and ``D`` for ``"zoh"`` and ``"euler"``.
 
     Raises:
-        ValueError: If ``dt <= 0``, ``method`` is not ``"zoh"`` or
-            ``"euler"``, ``linsys`` is already discrete, or the
-            diagram path is invoked without ``base_context``.
+        ValueError: If ``dt <= 0``, ``method`` is not ``"zoh"``,
+            ``"euler"`` or ``"tustin"``, ``prewarp_frequency`` is given
+            with another method or lies outside ``(0, π/dt)``,
+            ``linsys`` is already discrete, or the diagram path is
+            invoked without ``base_context``.
 
     Notes:
-        Differentiable through ``A``, ``B``, ``C``, ``D``, and ``dt``
-        via the JAX-traceable matrix exponential.
+        Differentiable through ``A``, ``B``, ``C``, ``D``, ``dt`` and
+        ``prewarp_frequency`` via the JAX-traceable matrix exponential
+        and linear solves.
         The diagram path is differentiable through whatever
         :func:`linearize` is itself differentiable through.
 
@@ -2110,10 +2130,15 @@ def discretize(
             f"discretizing an already-discrete LinearizedSystem is not "
             f"well-defined without re-continuization first."
         )
-    if method not in ("zoh", "euler"):
+    if method not in ("zoh", "euler", "tustin"):
         raise ValueError(
             f"discretize: unknown method {method!r}; expected "
-            f"'zoh' or 'euler'."
+            f"'zoh', 'euler' or 'tustin'."
+        )
+    if prewarp_frequency is not None and method != "tustin":
+        raise ValueError(
+            f"discretize: prewarp_frequency only applies to method='tustin'; "
+            f"got method={method!r}."
         )
     # Concrete-only positivity check — under jax.grad / jit ``dt`` is a
     # traced array and we cannot coerce it to a Python float. Skip the
@@ -2125,6 +2150,18 @@ def discretize(
         dt_concrete = None
     if dt_concrete is not None and not (dt_concrete > 0):
         raise ValueError(f"discretize: dt must be positive; got {dt!r}.")
+    if prewarp_frequency is not None and dt_concrete is not None:
+        try:
+            w0 = float(prewarp_frequency)
+        except (TypeError, jax.errors.ConcretizationTypeError):
+            w0 = None
+        if w0 is not None and not (0.0 < w0 < np.pi / dt_concrete):
+            raise ValueError(
+                f"discretize: prewarp_frequency must lie in (0, pi/dt) = "
+                f"(0, {np.pi / dt_concrete:.6g}) rad/s for dt={dt_concrete!r}; "
+                f"got {prewarp_frequency!r}. Frequencies at or above the "
+                f"Nyquist frequency have no discrete-time counterpart."
+            )
 
     A = jnp.asarray(linsys.A)
     if A.ndim == 0:
@@ -2136,10 +2173,13 @@ def discretize(
 
     B = _ensure_2d(linsys.B, n, max(jnp.asarray(linsys.B).size // n, 1))
 
+    C, D = linsys.C, linsys.D
     if method == "zoh":
         Ad, Bd = discretize_forward_zoh(A, B, dt)
-    else:  # "euler"
+    elif method == "euler":
         Ad, Bd = discretize_forward_euler(A, B, dt)
+    else:  # "tustin"
+        Ad, Bd, C, D = _discretize_tustin(A, B, C, D, dt, prewarp_frequency)
 
     # Stamp dt as a Python float when concrete (so the dataclass repr is
     # readable and is_discrete is cheap); pass through the traced array
@@ -2148,11 +2188,37 @@ def discretize(
     return LinearizedSystem(
         A=Ad,
         B=Bd,
-        C=linsys.C,
-        D=linsys.D,
+        C=C,
+        D=D,
         operating_point=linsys.operating_point,
         dt=dt_field,
     )
+
+
+def _discretize_tustin(A, B, C, D, dt, prewarp_frequency):
+    """Bilinear transform in scipy's ``gbt`` (alpha = 1/2) realization.
+
+    Prewarping replaces ``2/dt`` in ``s = (2/dt)(z - 1)/(z + 1)`` by
+    ``ω₀ / tan(ω₀ dt / 2)``, which is the same as running the plain
+    transform with the step ``T = 2 tan(ω₀ dt / 2) / ω₀``.
+    """
+    n = A.shape[0]
+    m = B.shape[1]
+    C = jnp.asarray(C)
+    if C.ndim <= 1:
+        C = C.reshape((max(C.size // n, 1), n))
+    D = _ensure_2d(D, C.shape[0], m)
+    if prewarp_frequency is None:
+        T = dt
+    else:
+        T = 2.0 * jnp.tan(prewarp_frequency * dt / 2.0) / prewarp_frequency
+    eye = jnp.eye(n, dtype=jnp.result_type(A, T))
+    M = eye - A * (T / 2.0)
+    Ad = jnp.linalg.solve(M, eye + A * (T / 2.0))
+    Bd = jnp.linalg.solve(M, B * T)
+    Cd = jnp.linalg.solve(M.T, C.T).T
+    Dd = D + 0.5 * (C @ Bd)
+    return Ad, Bd, Cd, Dd
 
 
 # ---------------------------------------------------------------------------
