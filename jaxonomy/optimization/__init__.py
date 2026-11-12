@@ -22,6 +22,15 @@ from .framework import (
 from .multi_start import MultiStart, MultiStartResult
 from .sensitivity import compute_sensitivity, SensitivityResult
 from .confidence import compute_confidence_intervals, ConfidenceIntervalResult
+from .validation import (
+    fit_percent,
+    free_run,
+    FreeRunResult,
+    whiteness_test,
+    WhitenessResult,
+    detrend,
+    resample,
+)
 from .objectives import (
     ise_objective,
     lqr_objective,
@@ -62,6 +71,13 @@ __all__ = [
     "SensitivityResult",
     "compute_confidence_intervals",
     "ConfidenceIntervalResult",
+    "fit_percent",
+    "free_run",
+    "FreeRunResult",
+    "whiteness_test",
+    "WhitenessResult",
+    "detrend",
+    "resample",
     "ise_objective",
     "lqr_objective",
     "tracking_mse",
