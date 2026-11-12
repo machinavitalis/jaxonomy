@@ -209,7 +209,8 @@ Hard-won usage tips (harvested from prior consumer sessions):
 - **Update sub-system parameters by dot-path on the *outer* diagram:**
   `outer.with_parameters({"inner.gain.gain": jnp.array(5.0)})` — don't reach into
   `outer["inner"]` (you'll get a stale outer diagram). The dot-path form also
-  composes under `vmap`.
+  composes under `vmap`, and `simulate_batch` / `FastRestartSimulator.run` take
+  the same path; an unknown name raises a `KeyError` listing the closest ones.
 - **`declare_periodic_update` needs an explicit `offset=0.0`.** Omitting it
   constructs fine but crashes at the first step deep in the scheduler.
 - **Traced-mode guards:** gate host-side checks with
