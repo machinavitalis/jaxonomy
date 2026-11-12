@@ -185,7 +185,9 @@ def _build_state_machine_3state():
     smb = StateMachineBuilder()
     s0, s1, s2 = smb.add_state("s0"), smb.add_state("s1"), smb.add_state("s2")
     smb.set_initial_state(s0)
-    smb.add_transition(s0, s1, guard="t > 1.0")
+    # Guards are tested again on entry: `t > 1.0` alone would hold when s0
+    # is re-entered at 3 s and loop.
+    smb.add_transition(s0, s1, guard="t > 1.0 and t < 3.0")
     smb.add_transition(s1, s2, guard="t > 2.0")
     smb.add_transition(s2, s0, guard="t > 3.0")
     sm = smb.build(name="ctrl3")

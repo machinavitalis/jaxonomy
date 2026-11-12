@@ -248,11 +248,15 @@ def test_state_machine_unguarded_exit(use_jax, show_plot=False):
 
     dt = 0.1
     sw = builder.add(Sine(name="sw"))
+    # Periodic, as the expected solution below assumes: under zero-crossing
+    # execution the two unguarded exits and `in_0 > 0.5` form a loop that
+    # never settles once the sine exceeds 0.5.
     sm = builder.add(
         StateMachine(
             name="sm",
             sm_data=sm_data,
             dt=dt,
+            time_mode="discrete",
             inputs=sm_inputs,
             outputs=sm_outputs,
             accelerate_with_jax=use_jax,

@@ -23,7 +23,9 @@ def test_hierarchical_state_machine_simulates_through_a_composite():
     running.on_entry = ["powered = 1.0"]
     running.on_exit = ["powered = 0.0"]
     smb.set_initial_state(stopped)
-    smb.add_transition(stopped, running, guard="t > 1.0")  # into the composite
+    # Into the composite.  Guards are tested again on entry, so `t > 1.0`
+    # alone would hold when `stopped` is re-entered at 3 s and loop.
+    smb.add_transition(stopped, running, guard="t > 1.0 and t < 3.0")
     smb.add_transition(slow, fast, guard="t > 2.0")
     smb.add_transition(fast, stopped, guard="t > 3.0")  # out of it
     sm = smb.build(name="drive")

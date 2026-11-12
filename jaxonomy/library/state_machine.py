@@ -17,9 +17,14 @@ import numpy as np
 
 from jaxonomy.framework import parameters
 from jaxonomy.framework.state import LeafState
-from jaxonomy.framework.error import StaticError, BlockInitializationError
+from jaxonomy.framework.error import (
+    StaticError,
+    BlockInitializationError,
+    BlockRuntimeError,
+)
 from ..backend import numpy_api as npa
 from ..framework import LeafSystem, DependencyTicket
+from ..framework import event as _event
 
 
 __all__ = [
@@ -29,6 +34,10 @@ __all__ = [
 
 ALWAYS_TRUE_GUARD_ID = 1
 ALWAYS_FALSE_GUARD_ID = 0
+
+# Most transitions a zero-crossing chart takes in one instant before its guards
+# are declared a loop that never settles (Stateflow's default super-step limit).
+MAX_TRANSITIONS_PER_INSTANT = 1000
 
 
 @dataclass(frozen=True)
@@ -528,6 +537,21 @@ class StateMachine(LeafSystem):
     (and highest priority if multiple trigger simultaneously) guard are executed at
     that time, and the simulation continues afterwards.
 
+    In the zero_crossing case, a state's exit transitions are also tested when the
+    state is entered, as in Stateflow: the initial state at the start of the
+    simulation, and every state a transition enters.  A guard that already holds
+    on entry fires at once, so the chart passes through several states in one
+    instant, with the inputs held at their values at that instant.  At most
+    ``MAX_TRANSITIONS_PER_INSTANT`` (1000) transitions are taken in one instant;
+    if a guard of the state reached still holds after that, the guards form a
+    loop that never settles and the simulation raises an error naming the
+    states of the loop.  An unguarded exit therefore fires on entry, and a
+    cycle of unguarded exits is such a loop.
+
+    In the periodic case, the chart takes at most one transition per update,
+    and the first update is at ``t = dt``: a guard that holds on entry fires at
+    the next update, and a cycle of guards that hold steps once per update.
+
     Input ports:
         User specified.
 
@@ -684,12 +708,21 @@ class StateMachine(LeafSystem):
             # truth stays False because a higher-priority guard is
             # already True, so no event fires.
             #
+            # Each event is armed in its source state by the mode test in its
+            # guard rather than by `start_mode`/`end_mode`, because its reset
+            # map decides the state the chart ends in (see `_settle`).  The
+            # "non_negative" level trigger tests the guards on entry: at the
+            # start of the simulation and after another block's event changed
+            # an input at the same instant.  Once a reset has settled the
+            # chart, none of its guards holds, so the level trigger fires only
+            # on a crossing otherwise.
+            #
             # wrap the callback generation so that they do not get overwritten
             # in subsequent calls to declare_zero_crossing()
             def _eval_guard(guard_id, inputs, outputs):
                 return self._sm.registry.guards[guard_id](**inputs, **outputs)
 
-            def _make_guard_callback(t, higher_priority_guard_ids):
+            def _make_guard_callback(src, t, higher_priority_guard_ids):
                 def _guard(_time, state, *inputs, **parameters):
                     # Inputs are in order of port declaration, so they match `self._input_names`
                     inputs = dict(zip(self._input_names, inputs))
@@ -706,6 +739,7 @@ class StateMachine(LeafSystem):
                     effective = npa.logical_and(
                         my_truth, npa.logical_not(blocked)
                     )
+                    effective = npa.logical_and(state.mode == src, effective)
                     # we do this so that when a guard goes False-True,
                     # it creates a zero-crossing that can be localized in time.
                     g = npa.where(effective, 1.0, -1.0)
@@ -713,30 +747,28 @@ class StateMachine(LeafSystem):
 
                 return _guard
 
-            def _make_reset_callback(t):
-                def _reset(_time, state, *inputs, **p):
+            def _make_reset_callback(t, guard):
+                def _reset(time, state, *inputs, **p):
                     # Inputs are in order of port declaration, so they match `self._input_names`
-                    inputs = dict(zip(self._input_names, inputs))
+                    named_inputs = dict(zip(self._input_names, inputs))
                     # get the values of the outputs as they are presently.
                     outputs = state.discrete_state._asdict()
-                    if self._accelerate_with_jax:
-                        updated_outputs = self._exec_actions_jax(
-                            t.action_ids, inputs, outputs
-                        )
-                    else:
-                        updated_outputs = self._exec_actions(
-                            t.action_ids, inputs, outputs
-                        )
-                    # Actions only assign a subset of the outputs; carry the
-                    # untouched ones over from the current discrete state
-                    # (mirrors the merge in the discrete-update callbacks).
-                    merged_outputs = {
-                        k: updated_outputs[k] if k in updated_outputs else outputs[k]
-                        for k in self._output_names
-                    }
-                    return state.with_discrete_state(
-                        value=self.DiscreteStateType(**merged_outputs)
+                    outputs = self._take_exit(t, named_inputs, outputs)
+                    mode, outputs, ring, n, unsettled = self._settle(
+                        npa.asarray(t.dst, dtype=npa.asarray(state.mode).dtype),
+                        named_inputs,
+                        outputs,
                     )
+                    # Under vmap the reset is evaluated whether or not the
+                    # event fired; report only a chain this event started.
+                    fired = guard(time, state, *inputs, **p) > 0
+                    self._raise_if_unsettled(
+                        npa.logical_and(fired, unsettled), ring, n, time
+                    )
+                    state = state.with_discrete_state(
+                        value=self.DiscreteStateType(**outputs)
+                    )
+                    return state.with_mode(mode)
 
                 return _reset
 
@@ -766,23 +798,28 @@ class StateMachine(LeafSystem):
             # declare zero-crossing driven events and mode
             self.declare_default_mode(self._sm.initial_state)
             self.declare_mode_output()
-            for st_idx, st in self._sm.states.items():
-                # T-033: walk transitions in priority order; collect
-                # each preceding guard's id so the current callback
-                # can AND-NOT against it.
-                higher_priority: list = []
-                for t in st.transitions:
-                    self.declare_zero_crossing(
-                        guard=_make_guard_callback(
-                            t, list(higher_priority)
-                        ),
-                        reset_map=_make_reset_callback(t),
-                        direction="negative_then_non_negative",  # we only care when the guard transitions False->True
-                        start_mode=st_idx,
-                        end_mode=t.dst,
-                        grad_guard=_make_grad_guard_callback(t),
-                    )
-                    higher_priority.append(t.guard_id)
+            # Exit transitions in priority order within each source state,
+            # without the padding `to_padded_arrays` adds.
+            self._exits = [
+                (st_idx, t)
+                for st_idx, st in self._sm.states.items()
+                for t in st.transitions
+                if not (t.dst == -1 and t.guard_id == ALWAYS_FALSE_GUARD_ID)
+            ]
+            # T-033: walk transitions in priority order; collect each
+            # preceding guard's id so the current callback can AND-NOT
+            # against it.
+            higher_priority: dict = {}
+            for src, t in self._exits:
+                preceding = higher_priority.setdefault(src, [])
+                guard = _make_guard_callback(src, t, list(preceding))
+                self.declare_zero_crossing(
+                    guard=guard,
+                    reset_map=_make_reset_callback(t, guard),
+                    direction="non_negative",
+                    grad_guard=_make_grad_guard_callback(t),
+                )
+                preceding.append(t.guard_id)
 
     def _create_discrete_state_type(self, include_state_idx=True):
         if include_state_idx:
@@ -907,6 +944,151 @@ class StateMachine(LeafSystem):
         updated_outputs = self._filter_locals(updated_outputs)
 
         return updated_outputs
+
+    def _take_exit(self, t, inputs, outputs):
+        """Outputs after the actions of transition ``t``."""
+        if self._accelerate_with_jax:
+            updated = self._exec_actions_jax(t.action_ids, inputs, outputs)
+        else:
+            updated = self._exec_actions(t.action_ids, inputs, outputs)
+        # Actions only assign a subset of the outputs; carry the untouched
+        # ones over (mirrors the merge in the discrete-update callbacks).
+        return {
+            k: updated[k] if k in updated else outputs[k] for k in self._output_names
+        }
+
+    def _exit_index(self, mode, inputs, outputs):
+        """Index in ``self._exits`` of the transition the chart takes from
+        state ``mode`` (its first exit whose guard holds), or
+        ``len(self._exits)`` when none does."""
+        taken = []
+        held = {}  # source state -> whether a higher-priority guard holds
+        for src, t in self._exits:
+            g = npa.reshape(
+                npa.asarray(
+                    self._sm.registry.guards[t.guard_id](**inputs, **outputs),
+                    dtype=bool,
+                ),
+                (),
+            )
+            before = held.get(src, False)
+            taken.append(
+                npa.logical_and(
+                    mode == src, npa.logical_and(g, npa.logical_not(before))
+                )
+            )
+            held[src] = npa.logical_or(before, g)
+        return npa.argmax(npa.array(taken + [True]))
+
+    def _settle(self, mode, inputs, outputs):
+        """Take the transitions whose guards hold on entry, from state ``mode``.
+
+        Stateflow tests a state's exits when the state is entered, so a guard
+        that already holds fires in the same instant.  At most
+        ``MAX_TRANSITIONS_PER_INSTANT - 1`` follow the transition that entered
+        ``mode``; the inputs are held.  The chain is a `while_loop` that stops
+        once settled, or a `fori_loop` over the whole limit when the program
+        may be reverse-differentiated (the flag event handling uses for the
+        same question), so the reset map stays vmap-safe and differentiable.
+
+        Returns:
+            The state reached, its outputs, the last states entered (a ring
+            indexed by entry count), the number of transitions taken, and
+            whether a guard of the state reached still holds.
+        """
+        names = self._output_names
+        n_exits = len(self._exits)
+        limit = MAX_TRANSITIONS_PER_INSTANT
+        # Enough of the recent states to hold one turn of any loop.
+        ring_size = len(self._sm.states) + 1
+
+        def _make_branch(t):
+            def _branch(mode, outs):
+                outs = self._take_exit(t, inputs, dict(zip(names, outs)))
+                return (
+                    npa.asarray(t.dst, dtype=mode.dtype),
+                    tuple(outs[k] for k in names),
+                )
+
+            return _branch
+
+        branches = [_make_branch(t) for _, t in self._exits]
+        branches.append(lambda mode, outs: (mode, outs))  # no guard holds
+
+        def _step(carry):
+            mode, outs, ring, n, k = carry
+            mode, outs = npa.switch(k, branches, mode, outs)
+            fired = k < n_exits
+            slot = npa.arange(ring_size) == n % ring_size
+            ring = npa.where(npa.logical_and(fired, slot), mode, ring)
+            n = n + npa.where(fired, 1, 0)
+            k = self._exit_index(mode, inputs, dict(zip(names, outs)))
+            return mode, outs, ring, n, k
+
+        carry = (
+            mode,
+            tuple(outputs[k] for k in names),
+            npa.where(npa.arange(ring_size) == 0, mode, -1),
+            npa.asarray(1, dtype=npa.int32),
+            self._exit_index(mode, inputs, outputs),
+        )
+        if _event._SEVER_DISCRETE_COTANGENTS[0]:
+            carry = npa.fori_loop(1, limit, lambda _, c: _step(c), carry)
+        else:
+            carry = npa.while_loop(
+                lambda c: npa.logical_and(c[4] < n_exits, c[3] < limit), _step, carry
+            )
+        mode, outs, ring, n, k = carry
+        return mode, dict(zip(names, outs)), ring, n, k < n_exits
+
+    def _raise_if_unsettled(self, unsettled, ring, n, time):
+        if isinstance(unsettled, jax.core.Tracer):
+            jax.debug.callback(self._report_unsettled, unsettled, ring, n, time)
+        else:
+            self._report_unsettled(unsettled, ring, n, time)
+
+    def _report_unsettled(self, unsettled, ring, n, time):
+        """Raise the error for a chain of transitions that does not settle.
+
+        Runs on the host. Under vmap the arguments may carry a batch axis;
+        the first offending member is reported.
+        """
+        flags = np.atleast_1d(np.asarray(unsettled))
+        if not flags.any():
+            return
+        i = int(np.argmax(flags))
+
+        def _member(x):
+            x = np.atleast_1d(np.asarray(x))
+            return x.reshape(flags.size, -1)[i] if x.size % flags.size == 0 else x
+
+        ring, n, t = _member(ring), int(_member(n)[0]), float(_member(time)[0])
+        size = ring.size
+        entered = [int(ring[(j - 1) % size]) for j in range(max(1, n - size + 1), n + 1)]
+
+        def _names(states):
+            return " -> ".join(
+                repr(self._sm.states[s].name)
+                if self._sm.states[s].name is not None
+                else f"state {s}"
+                for s in states
+            )
+
+        # The loop runs from the previous entry of the last state entered.
+        last = entered[-1]
+        earlier = [j for j in range(len(entered) - 1) if entered[j] == last]
+        if earlier:
+            where = f"its guards hold all around the loop {_names(entered[earlier[-1]:])}"
+        else:
+            where = f"it last passed through {_names(entered)}"
+        raise BlockRuntimeError(
+            f"StateMachine {self.name!r} took {MAX_TRANSITIONS_PER_INSTANT} "
+            f"transitions at t={t:g} and an exit guard of {_names([last])} still "
+            f"holds: {where}, so the chart never settles. Make one guard of the "
+            "loop false after its transition, for example with an action that "
+            "changes an output the guard reads.",
+            system=self,
+        )
 
     def _numpy_callback(self, present_state_index, inputs, outputs):
         """

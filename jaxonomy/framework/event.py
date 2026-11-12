@@ -228,12 +228,17 @@ def _edge_detection(w0: Scalar, w1: Scalar) -> bool:
     return w0 != w1
 
 
+def _non_negative_trigger(w0: Scalar, w1: Scalar) -> bool:
+    return w1 >= 0
+
+
 _zero_crossing_trigger_functions = {
     "none": _none_trigger,
     "positive_then_non_positive": _positive_then_nonpositive_trigger,
     "negative_then_non_negative": _negative_then_nonnegative_trigger,
     "crosses_zero": _crosses_zero_trigger,
     "edge_detection": _edge_detection,
+    "non_negative": _non_negative_trigger,
 }
 
 
@@ -415,6 +420,10 @@ class ZeroCrossingEvent(Event):
             non-negative
         - "crosses_zero": Trigger when the guard crosses zero in either direction
         - "edge_detection": Trigger when the guard changes value
+        - "non_negative": Trigger whenever the guard is non-negative, including
+            when it already is at the start of the interval (a level trigger).
+            The reset map must make the guard negative again, or the event
+            fires at every step.
 
     Notes:
         This class should typically not need to be used directly by users. Instead,

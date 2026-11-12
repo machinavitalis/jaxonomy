@@ -1570,9 +1570,11 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
             direction (str, optional):
                 The direction of the zero crossing. Options are "crosses_zero"
                 (default), "positive_then_non_positive", "negative_then_non_negative",
-                and "edge_detection".  All except edge detection operate on continuous
-                signals; edge detection operates on boolean signals and looks for a
-                jump from False to True or vice versa.
+                "edge_detection" and "non_negative".  All except edge detection operate
+                on continuous signals; edge detection operates on boolean signals and
+                looks for a jump from False to True or vice versa.  "non_negative" is a
+                level trigger: it fires whenever the guard is non-negative, so the
+                reset map must make the guard negative again.
             terminal (bool, optional):
                 If True, the event will halt simulation if and when the zero-crossing
                 occurs. If this event is triggered the reset map will still be applied
