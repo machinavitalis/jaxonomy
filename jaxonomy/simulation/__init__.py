@@ -27,6 +27,7 @@ from .dae_drift import (
     constraint_residual_norm,
 )
 from .errors import SimulationError
+from .early_stop import EarlyStop, EarlyStopWarning, EventBurst
 from .event_gradient import (
     event_time_gradient,
     event_time_jacobian,
@@ -70,7 +71,10 @@ __all__ = [
     "compute_provenance",
     "constraint_residual_norm",
     "derive_block_seed",
+    "EarlyStop",
+    "EarlyStopWarning",
     "estimate_max_major_steps",
+    "EventBurst",
     "event_time_gradient",
     "event_time_jacobian",
     "event_times_gradient",

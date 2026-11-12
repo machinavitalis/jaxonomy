@@ -63,6 +63,10 @@ class RK4State(ODESolverState):
     # gives the cubic Hermite dense output used for fixed-interval results.
     f_prev: Array = None
     unravel: Callable = None
+    # Most recent finite (y, t) of the run, for diagnosing a run that goes
+    # non-finite; ``None`` when tracking is off (the reverse-mode adjoint).
+    y_finite: Array = None
+    t_finite: float = None
 
     def __post_init__(self):
         if self.t_prev is None:
@@ -120,11 +124,14 @@ class RK4State(ODESolverState):
             y_prev=self.y,
             f_prev=self.f,
             unravel=self.unravel,
+            y_finite=self.y_finite,
+            t_finite=self.t_finite,
         )
 
     def tree_flatten(self):
         children = (
             self.y, self.t, self.f, self.dt, self.t_prev, self.y_prev, self.f_prev,
+            self.y_finite, self.t_finite,
         )
         aux_data = (self.unravel,)
         return children, aux_data
@@ -132,7 +139,8 @@ class RK4State(ODESolverState):
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         (unravel,) = aux_data
-        return cls(*children, unravel=unravel)
+        *rest, y_finite, t_finite = children
+        return cls(*rest, unravel=unravel, y_finite=y_finite, t_finite=t_finite)
 
 
 jax.tree_util.register_pytree_node(

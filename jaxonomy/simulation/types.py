@@ -177,6 +177,10 @@ class SimulatorState(NamedTuple):
     # scalar default so the carry pytree shape is byte-equivalent to
     # the pre-followup state.
     zeno_recovery_just_cleared: Any = False
+    # Per-event firing counts and first/last firing times, plus the number of
+    # major steps taken, for the early-stop report (``early_stop.EventStats``).
+    # ``None`` under the reverse-mode adjoint and for states built elsewhere.
+    event_stats: Any = None
 
 
 # Container for options related to the Simulator class.
@@ -822,6 +826,12 @@ class SimulationResults(NamedTuple):
     # straight into :func:`jaxonomy.event_time_gradient` so callers do
     # not have to track event times manually.
     event_times: Optional[dict] = None
+
+    # Why the run did not give a trustworthy answer up to its horizon, if it
+    # did not: an :class:`~jaxonomy.simulation.early_stop.EarlyStop` record
+    # carrying the facts of the ``EarlyStopWarning`` that ``simulate`` emitted.
+    # ``None`` for a healthy run.
+    early_stop: Optional[Any] = None
 
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.

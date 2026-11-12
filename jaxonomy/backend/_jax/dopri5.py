@@ -113,6 +113,18 @@ class Dopri5State(ODESolverState):
     n_rej: int = 0  # Number of rejected steps
     accepted: bool = False  # Whether the most recent attempted step was accepted
     unravel: Callable = None  # Unravel the flattened vector to the original pytree
+    # Most recent finite (y, t) of the run, kept so a run that goes non-finite
+    # can be diagnosed at the last state where it was still finite. ``None``
+    # when tracking is off (the reverse-mode adjoint path).
+    y_finite: Array = None
+    t_finite: float = None
+    # Set when no step could meet the tolerances above the spacing of
+    # floating-point numbers at ``t``, or when the accepted steps stopped
+    # making progress (see ``Dopri5Solver.step``). The simulator stops there;
+    # the state is set to NaN, as BDF's bailout does, and the last accepted
+    # one is kept in ``y_finite``.
+    failed: bool = False
+    t_window: float = None  # Time at the start of the current progress window
 
     def __post_init__(self):
         if self.t_return is None:
@@ -121,6 +133,8 @@ class Dopri5State(ODESolverState):
             self.interp_coeff = jnp.array([self.y] * 5)
         if self.t_prev is None:
             self.t_prev = self.t
+        if self.t_window is None:
+            self.t_window = self.t
 
     # Inherits docstring from `ODESolverState`
     def eval_interpolant(self, t_eval: float) -> Array:
@@ -170,6 +184,10 @@ class Dopri5State(ODESolverState):
         return Dopri5State(
             *jax.tree.map(partial(jnp.where, (error_ratio <= 1.0)), new, old),
             self.unravel,
+            y_finite=self.y_finite,
+            t_finite=self.t_finite,
+            failed=self.failed,
+            t_window=self.t_window,
         )
 
     @property
@@ -192,6 +210,10 @@ class Dopri5State(ODESolverState):
             self.n_acc,
             self.n_rej,
             self.accepted,
+            self.y_finite,
+            self.t_finite,
+            self.failed,
+            self.t_window,
         )
         aux_data = (self.unravel,)
         return children, aux_data
@@ -199,7 +221,7 @@ class Dopri5State(ODESolverState):
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         (unravel,) = aux_data
-        return cls(*children, unravel)
+        return cls(*children[:-4], unravel, *children[-4:])
 
 
 jax.tree_util.register_pytree_node(
@@ -310,14 +332,63 @@ class Dopri5Solver(ODESolverImpl):
         dt_underflow = next_dt <= dt_floor
         force_accept = at_step_floor | nan_error | dt_underflow
         forced_accept_ratio = jnp.where(force_accept, 0.0, error_ratio)
-        return solver_state.update(
+        # A non-finite step jumps to the boundary, as BDF's bailout does, so
+        # time stays finite: a NaN ``t`` would also poison every periodic
+        # update and time-dependent signal after it.
+        next_t = jnp.where(
+            nan_error | ~jnp.isfinite(next_t),
+            jnp.asarray(boundary_time, dtype=next_t.dtype),
+            next_t,
+        )
+        stepped = solver_state.update(
             forced_accept_ratio, next_y, next_f, next_t, next_dt, new_interp_coeff
         )
+        if self.enable_autodiff:
+            # The adjoint's own step loop does not watch ``failed``, so it
+            # keeps the force-accept above as its only termination guard.
+            return stepped
+        # A rejected step whose successor would fall below the floor cannot
+        # meet the tolerances at any representable step size: stop here, as
+        # SciPy's solve_ivp does ("required step size is less than spacing
+        # between numbers"), instead of force-accepting steps of ~eps*t that
+        # may never reach the boundary.
+        collapsed = dt_underflow & ~at_step_floor & ~nan_error & (error_ratio > 1.0)
+        stopped = dataclasses.replace(
+            solver_state, accepted=True, failed=True,
+            y=jnp.full_like(solver_state.y, jnp.nan),
+        )
+        return jax.tree.map(partial(jnp.where, collapsed), stopped, stepped)
+
+    # Accepted steps can meet the tolerances and still make no progress: next
+    # to a singularity the solution may chatter across it with steps far above
+    # the floating-point floor (x' = -1/x near x = 0 accepts steps of ~1e-13 s
+    # forever). Every STALL_WINDOW accepted steps, the solver stops if the
+    # window advanced time by less than STALL_FRACTION of what was left to the
+    # boundary, i.e. if finishing would take more than ~1e10 steps at this
+    # rate. Like the minor-step limits of other solvers (``maxiters`` in Julia's
+    # DifferentialEquations, ``max_steps`` in Diffrax), but scale-free, so a
+    # long run that is merely slow is never stopped.
+    STALL_WINDOW = 10_000
+    STALL_FRACTION = 1e-6
 
     # Inherits docstring from `ODESolverBase`
     def step(self, func, boundary_time, solver_state):
-        return lax.while_loop(
+        new = lax.while_loop(
             lambda carry: ~carry.accepted,
             partial(self.attempt_rk_step, func, boundary_time),
             dataclasses.replace(solver_state, accepted=False),
+        )
+        if self.enable_autodiff:
+            return new
+        failed = jnp.asarray(new.failed, dtype=bool)
+        check = (new.n_acc > 0) & (new.n_acc % self.STALL_WINDOW == 0) & ~failed
+        t_window = jnp.asarray(new.t_window, dtype=jnp.result_type(new.t))
+        stalled = check & (
+            new.t - t_window < self.STALL_FRACTION * (boundary_time - t_window)
+        )
+        return dataclasses.replace(
+            new,
+            y=jnp.where(stalled, jnp.full_like(new.y, jnp.nan), new.y),
+            t_window=jnp.where(check, new.t, t_window),
+            failed=failed | stalled,
         )

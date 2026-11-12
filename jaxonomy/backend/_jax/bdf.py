@@ -83,6 +83,10 @@ class BDFState(ODESolverState):
 
     # Aux data (note this should all come at the end)
     unravel: Callable = None  # Unravel the flattened vector to the original pytree
+    # Most recent finite (y, t) of the run, for diagnosing a run that goes
+    # non-finite; ``None`` when tracking is off (the reverse-mode adjoint).
+    y_finite: Array = None
+    t_finite: float = None
 
     def __post_init__(self):
         if self.t_return is None:
@@ -139,6 +143,8 @@ class BDFState(ODESolverState):
             self.U,
             self.updated_jacobian,
             self.n_equal_steps,
+            self.y_finite,
+            self.t_finite,
         )
         aux_data = (self.unravel,)
         return children, aux_data
@@ -146,7 +152,7 @@ class BDFState(ODESolverState):
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         (unravel,) = aux_data
-        return cls(*children, unravel)
+        return cls(*children[:-2], unravel, *children[-2:])
 
     def with_state_and_time(self, y, t) -> BDFState:
         return dataclasses.replace(self, y=y, t=t, t_prev=t)

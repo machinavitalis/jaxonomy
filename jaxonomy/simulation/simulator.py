@@ -64,6 +64,8 @@ from .results_recorder import (
     ResultsRecorder,
     fixed_results_grid_spec,
 )
+from .early_stop import EventStats, report_early_stop, stop_facts
+from ..backend._jax.ode_solver_impl import track_last_finite
 
 # T-137: modest floor for the auto-sized time-series recording buffer. The old
 # default (= max_major_steps, ~200 for a continuous system) far undershot the
@@ -1193,7 +1195,8 @@ def simulate(
                 tf, sim_state.context.time, sim_state.step_end_reason
             )
             final_context = sim_state.context if options.return_context else None
-            return final_context, sim_state.results_data
+            # What the early-stop report needs, read once after the run.
+            return final_context, sim_state.results_data, stop_facts(sim_state)
 
         # JIT-compile the simulation, if allowed
         if options.enable_tracing:
@@ -1319,7 +1322,9 @@ def simulate(
         # kernel. Its port cache has to be on too, should the call trace again.
         sim.system.cache_enabled = True
         try:
-            final_context, results_data = run(t_span[0], t_span[1], kernel_context)
+            final_context, results_data, stop = run(
+                t_span[0], t_span[1], kernel_context
+            )
         finally:
             _event._SEVER_DISCRETE_COTANGENTS[0] = sever_prev
         if kernel_context is not context and final_context is not None:
@@ -1396,48 +1401,11 @@ def simulate(
     if _bdf_cond_monitor is not None:
         _bdf_cond_monitor.maybe_warn()
 
-    # Free post-run non-finite check: when the returned final state contains
-    # NaN/Inf, say so and point at the detailed opt-in diagnostic.  Runs
-    # host-side once after the JIT'd kernel returns; without a final context
-    # it reads the recorded signals instead (traced/vmap callers get the
-    # in-graph diagnostic, if enabled).
-    _nonfinite = False
-    if final_context is not None:
-        try:
-            _xc = final_context.continuous_state
-            _leaves = jax.tree.leaves(_xc)
-            # Host-side: the state is already materialized, and a JAX
-            # reduction here costs a dispatch per leaf on every call.
-            _nonfinite = any(
-                not np.isfinite(np.asarray(l)).all() for l in _leaves if l is not None
-            )
-        except Exception:
-            _nonfinite = False
-    elif outputs:
-        # No final context (``return_context=False``): a solver abort poisons
-        # the state from the failure on, so a recorded signal whose last
-        # sample is non-finite is the same symptom.
-        try:
-            _nonfinite = any(
-                np.size(v) and np.issubdtype(np.asarray(v).dtype, np.inexact)
-                and not np.isfinite(np.asarray(v)[-1]).all()
-                for v in outputs.values()
-            )
-        except Exception:
-            _nonfinite = False
-    if _nonfinite:
-        import warnings as _warnings
-        _warnings.warn(
-            "Simulation ended with a non-finite continuous state. For the "
-            "failure time, collapsed step size, and the offending state "
-            "rows, rerun with "
-            "SimulatorOptions(bdf_nonfinite_diagnostics=True) (BDF). "
-            "Common causes: an inconsistent algebraic initial state (for "
-            "DAEs, set dae_initial_projection=True), an ill-conditioned "
-            "component equation, or a genuinely diverging solution.",
-            UserWarning,
-            stacklevel=2,
-        )
+    # Post-run early-stop report: a solver that gave up, a state that went
+    # non-finite, a major-step budget that ran out, or a switching frozen or
+    # dropped on the way. Host-side, once, from facts the kernel returned
+    # (skipped when traced, e.g. under an outer jit or vmap).
+    early_stop = report_early_stop(system, options, t_span, final_context, stop)
 
     # T-138 — decimated-recording diagnostic.  When the recording buffer
     # filled, the JAX backend now degrades to uniform decimation (keep
@@ -1689,6 +1657,7 @@ def simulate(
         provenance=provenance_manifest,
         dae_drift_trace=dae_drift_trace,
         event_times=event_times,
+        early_stop=early_stop,
     )
 
 
@@ -2336,6 +2305,13 @@ class Simulator:
         # Initialize the results data that will hold recorded time series data.
         results_data = self.results_recorder.initialize(context)
 
+        # Per-event firing counts for the early-stop report (off under the
+        # reverse-mode adjoint, which carries no integer state).
+        event_stats = (
+            None if self.enable_autodiff
+            else EventStats.initial(self.n_zero_crossing_events)
+        )
+
         # T-027a-followup-vector-tprev: when simulator-level Zeno
         # protection is enabled, allocate per-event ``zeno_tprev`` /
         # ``zeno_active`` vectors so each event tracks its own last-
@@ -2374,6 +2350,7 @@ class Simulator:
                 zeno_active=zeno_active,
                 zeno_frozen_steps=zeno_frozen_steps,
                 zeno_recovery_just_cleared=zeno_recovery_just_cleared,
+                event_stats=event_stats,
             )
 
         return SimulatorState(
@@ -2383,6 +2360,7 @@ class Simulator:
             int_time=initial_int_time,
             results_data=results_data,
             ode_solver_state=self.ode_solver.initialize(context),
+            event_stats=event_stats,
         )
 
 
@@ -2531,7 +2509,9 @@ class Simulator:
                 )
 
             # Advance ODE solver
-            solver_state = solver.step(_func, tf, solver_state)
+            solver_state = track_last_finite(
+                solver_state, solver.step(_func, tf, solver_state)
+            )
             xc = solver_state.unraveled_state
             context = context_t0.with_time(solver_state.t).with_continuous_state(xc)
 
@@ -2585,7 +2565,9 @@ class Simulator:
 
         def _cond_fun(carry):
             triggered, solver_state, _, _, _ = carry
-            return (solver_state.t < tf) & (~triggered)
+            # ``failed``: the step size fell below the floating-point floor.
+            failed = jnp.asarray(getattr(solver_state, "failed", False), dtype=bool)
+            return (solver_state.t < tf) & (~triggered) & (~failed)
 
         carry = (False, solver_state, context, results_data, zc_events)
         loop = (
@@ -2691,7 +2673,7 @@ class Simulator:
             # know we have reached the end of the interval and can keep the requested end
             # time.
             int_tf = npa.where(
-                triggered,
+                triggered | getattr(solver_state, "failed", False),
                 IntegerTime.from_decimal(context.time),
                 int_tf,
             )
@@ -3478,6 +3460,11 @@ class Simulator:
             prior_any_active = None
             prior_recovery_just_cleared = None
             per_event_triggered_initial = None
+            if sim_state.event_stats is not None:
+                # Per-event trigger mask for the event statistics below.
+                per_event_triggered_initial = jnp.zeros(
+                    (max(self.n_zero_crossing_events, 1),), dtype=jnp.bool_
+                )
 
         # Normally we will advance continuous time to the end of the major step
         # here. However, if a terminal event was triggered as part of the discrete
@@ -3529,6 +3516,13 @@ class Simulator:
         int_tf = cdata.tf
         results_data = cdata.results_data
         ode_solver_state = cdata.ode_solver_state
+
+        # A solver that could not meet its tolerances at any representable
+        # step size ends the run where it stopped, reported by ``simulate``.
+        terminate_early = terminate_early | getattr(ode_solver_state, "failed", False)
+        event_stats = sim_state.event_stats
+        if event_stats is not None:
+            event_stats = event_stats.update(cdata.per_event_triggered, context.time)
 
         # Determine the reason why the major step ended.  Did a zero-crossing
         # trigger, did a timed event trigger, neither, or both?
@@ -3846,6 +3840,7 @@ class Simulator:
             zeno_active=zeno_active,
             zeno_frozen_steps=zeno_frozen_steps,
             zeno_recovery_just_cleared=zeno_recovery_just_cleared,
+            event_stats=event_stats,
         )
 
     # This method is marked private because it will be wrapped with a custom autodiff
@@ -3936,6 +3931,7 @@ class Simulator:
             zeno_active=sim_state.zeno_active,
             zeno_frozen_steps=sim_state.zeno_frozen_steps,
             zeno_recovery_just_cleared=sim_state.zeno_recovery_just_cleared,
+            event_stats=sim_state.event_stats,
         )
 
         logger.debug(

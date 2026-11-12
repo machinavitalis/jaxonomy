@@ -157,6 +157,10 @@ def remap_simulation_errors(func: Callable) -> Callable:
             return func(*args, **kwargs)
         except (JaxonomyError, KeyboardInterrupt, SystemExit):
             raise
+        except Warning:
+            # A warning a filter turned into an error (``simplefilter("error",
+            # EarlyStopWarning)``) keeps its class, so it can be caught as such.
+            raise
         except (RuntimeError, ValueError):
             # Domain-level errors raised explicitly by jaxonomy validation
             # (e.g. integer-time overflow, invalid SimulatorOptions, missing

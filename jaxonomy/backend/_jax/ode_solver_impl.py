@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 from __future__ import annotations
+import dataclasses
 from typing import TYPE_CHECKING
 from functools import partial
 
@@ -33,6 +34,7 @@ __all__ = [
     "ODESolverState",
     "norm",
     "error_step_size_too_small",
+    "track_last_finite",
 ]
 
 
@@ -63,6 +65,23 @@ def error_step_size_too_small(t, h, tf, disable):
     existing call sites; it is now a pure no-op.
     """
     del t, h, tf, disable  # unused; kept for signature compatibility
+
+
+def track_last_finite(prev, new):
+    """Carry the most recent finite ``(y, t)`` from ``prev`` into ``new``.
+
+    The simulator calls this after every accepted minor step, so a run that
+    goes non-finite can still be diagnosed at the last state where it was
+    finite. A no-op for solver states that do not track it.
+    """
+    if getattr(new, "y_finite", None) is None or getattr(prev, "y_finite", None) is None:
+        return new
+    ok = jnp.all(jnp.isfinite(new.y)) & jnp.isfinite(new.t)
+    return dataclasses.replace(
+        new,
+        y_finite=jnp.where(ok, new.y, prev.y_finite),
+        t_finite=jnp.where(ok, new.t, prev.t_finite).astype(jnp.result_type(prev.t_finite)),
+    )
 
 
 class _StableUnravel:
@@ -202,9 +221,12 @@ class ODESolverImpl(ODESolverBase):
 
         from jax.api_util import debug_info
         self.flat_ode_rhs = ravel_first_arg(self.ode_rhs, stable_unravel, debug_info("flat_ode_rhs", self.ode_rhs, (), {}))
-        return self._initialize_state(
+        state = self._initialize_state(
             self.flat_ode_rhs, t0, xc0, self.mass, stable_unravel, context, dt=dt
         )
+        if not self.enable_autodiff and hasattr(state, "y_finite"):
+            state = dataclasses.replace(state, y_finite=state.y, t_finite=state.t)
+        return state
 
     def _override_initialize_vjp(self):
         if not self.enable_autodiff:
