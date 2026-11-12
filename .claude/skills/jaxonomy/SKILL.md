@@ -132,6 +132,31 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
 - `linearize(...)` → a `LinearizedSystem`; analytical helpers (`bode_data`,
   `nyquist_data`, `step_response`, `frequency_response`, …) return plain dicts
   of arrays (no matplotlib inside Jaxonomy — you plot).
+- Margins and step metrics are functions, not hand-rolled loops:
+  `loop_margins(L)` → `LoopMargins` (gain / phase / delay margins, crossover
+  frequencies, Ms, Mt, closed-loop bandwidth) for a SISO negative-feedback loop
+  given as a `LinearizedSystem`, an LTI block, or `bode_data` / `nyquist_data`
+  / `FrequencyResponse` data; `step_metrics(t, y)` → `StepMetrics` (rise and
+  settling time, overshoot, peak, steady-state error) for any recorded step,
+  linear or from a nonlinear `simulate` run. python-control conventions: gain
+  margin as a factor (`.gain_margin_db` for dB), 10–90 % rise, 2 % band.
+  Missing crossovers are `inf`; a trace that never settles gives
+  `settled=False` and `settling_time=inf`, so a requirement assert fails
+  rather than passing on a made-up number.
+
+  ```python
+  import numpy as np
+  import jaxonomy as jx
+
+  L = jx.library.TransferFunction([4.0], [1.0, 3.0, 3.0, 1.0])  # loop C(s)G(s)
+  m = jx.library.loop_margins(L)  # gain_margin 2.0, phase_margin 27.1 deg
+  assert m.closed_loop_stable and m.gain_margin_db > 6.0 and m.sensitivity_peak < 3.5
+
+  t = np.linspace(0.0, 30.0, 3001)  # or res.time, res.outputs["y"]
+  y = 1.0 - np.exp(-t) * (np.cos(2 * t) + 0.5 * np.sin(2 * t))
+  s = jx.library.step_metrics(t, y, final_value=1.0)  # overshoot 20.8 %
+  assert s.settled and s.settling_time < 4.0
+  ```
 - `influence_graph(system, context)` → an `InfluenceGraph`: the model's
   dependency structure with autodiff Jacobians on every edge. Use it to answer
   "what actually drives this signal" quantitatively rather than structurally —

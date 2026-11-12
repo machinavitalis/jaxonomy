@@ -36,7 +36,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jaxonomy.backend import numpy_api as npa
-from .linear_system import LinearizedSystem
+from .linear_system import LinearizedSystem, LTISystemBase, LTISystemDiscrete
 
 __all__ = [
     "FrequencyResponse",
@@ -48,6 +48,11 @@ __all__ = [
     "step_response",
     "impulse_response",
     "nyquist_data",
+    "LoopMargins",
+    "loop_margins",
+    "bandwidth",
+    "StepMetrics",
+    "step_metrics",
     "discretize",
     "with_observer",
 ]
@@ -1241,6 +1246,737 @@ def nyquist_data(linsys: LinearizedSystem, omegas) -> dict:
         "real_neg": real,
         "imag_neg": -imag,
     }
+
+
+# ---------------------------------------------------------------------------
+# Loop and step metrics
+# ---------------------------------------------------------------------------
+#
+# Host-side analysis on top of the arrays above: numpy + scipy root finding,
+# Python floats out. Not traceable — a margin inside a ``jax.grad`` objective
+# is built from :func:`frequency_response` directly.
+
+
+@dataclass(frozen=True)
+class LoopMargins:
+    """Stability margins and closed-loop peaks of a SISO loop; see :func:`loop_margins`.
+
+    ``L`` is the loop transfer function and the loop closes with unity
+    negative feedback, so ``S = 1/(1 + L)`` and ``T = L/(1 + L)``.
+    Conventions follow python-control's ``stability_margins``: the gain
+    margin is a linear factor, phases are in degrees, frequencies in rad/s.
+
+    Attributes:
+        gain_margin: ``1/|L|`` where ``L`` crosses the negative real axis,
+            as a factor, not dB (see :attr:`gain_margin_db`).  Below 1 the
+            gain must *shrink* by that factor to reach the boundary.  With
+            several phase crossovers, the one closest to 1 (smallest
+            ``|log gm|``).  ``inf`` when ``L`` never crosses the negative
+            real axis.
+        phase_margin: ``angle L + 180`` at a gain crossover ``|L| = 1``,
+            wrapped into ``[-180, 180)`` degrees.  With several gain
+            crossovers, the smallest in absolute value.  ``inf`` when ``|L|``
+            never crosses 1.
+        delay_margin: Seconds of pure delay before ``L·e^{-jωτ}`` passes
+            through ``-1``: ``min_i (PM_i mod 360°)/ω_i`` over all gain
+            crossovers (in seconds for a discrete loop too: ``k`` samples
+            are tolerated while ``k·dt`` is below it).  ``inf`` without a
+            gain crossover; ``0.0`` when the closed loop is known to be
+            unstable, as MATLAB reports it.  python-control has no
+            equivalent.
+        phase_crossover_frequency: Where :attr:`gain_margin` is measured;
+            ``nan`` without one.
+        gain_crossover_frequency: Where :attr:`phase_margin` is measured;
+            ``nan`` without one.
+        sensitivity_peak: ``Ms = sup |S|``; ``1/Ms`` is the closest approach
+            of the Nyquist curve to ``-1`` (python-control's ``sm``).  Unlike
+            ``sm``, which is ``inf`` when that approach is only reached as
+            ``ω → ∞``, this is the supremum: 1.0 for a strictly proper loop
+            whose ``|S|`` rises toward 1.
+        sensitivity_peak_frequency: ``0.0`` when the supremum is the DC
+            value, ``inf`` when it is the high-frequency limit.
+        complementary_sensitivity_peak: ``Mt = sup |T|``.
+        complementary_sensitivity_peak_frequency: As for ``Ms``.
+        bandwidth: Closed-loop bandwidth: the first frequency where ``|T|``
+            falls 3 dB below ``|T(0)|`` (python-control's ``bandwidth`` of
+            ``T``).  ``inf`` if it never does, ``nan`` if ``|T(0)|`` is
+            infinite.
+        closed_loop_stable: From the closed-loop poles of a system, those
+            the loop both drives and sees (a hidden state, such as a position
+            integrated from a controlled speed, is left out, as a transfer
+            function leaves it out); ``None`` for frequency-response data,
+            which cannot tell.  The margins are distances to instability only
+            when this is True.
+    """
+
+    gain_margin: float
+    phase_margin: float
+    delay_margin: float
+    phase_crossover_frequency: float
+    gain_crossover_frequency: float
+    sensitivity_peak: float
+    sensitivity_peak_frequency: float
+    complementary_sensitivity_peak: float
+    complementary_sensitivity_peak_frequency: float
+    bandwidth: float
+    closed_loop_stable: Optional[bool]
+
+    @property
+    def gain_margin_db(self) -> float:
+        """:attr:`gain_margin` in dB (``20 log10``)."""
+        with np.errstate(divide="ignore"):
+            return float(20.0 * np.log10(self.gain_margin))
+
+
+@dataclass(frozen=True)
+class StepMetrics:
+    """Step-response characteristics; see :func:`step_metrics`.
+
+    Times are measured from the step time.  Fields that depend on the final
+    value are ``nan`` when it was estimated from a trace that had not
+    settled; times that are never reached within the trace are ``inf``.
+
+    Attributes:
+        rise_time: From 10 % to 90 % of the step (``rise_limits``).
+        settling_time: When the response enters the settling band around
+            the final value for good.
+        overshoot: Percent of the step amplitude beyond the final value.
+        undershoot: Percent of the step amplitude in the wrong direction
+            (non-minimum-phase dip).
+        peak_value: The sample farthest from the initial value, signed
+            (python-control's ``Peak`` is its magnitude).
+        peak_time: When :attr:`peak_value` occurs.
+        final_value: The value the metrics are measured against.
+        steady_state_error: ``reference - final_value``; ``nan`` without a
+            reference.
+        settled: True when the trace ends inside the settling band and the
+            final value is trustworthy.
+    """
+
+    rise_time: float
+    settling_time: float
+    overshoot: float
+    undershoot: float
+    peak_value: float
+    peak_time: float
+    final_value: float
+    steady_state_error: float
+    settled: bool
+
+
+def _siso_state_space(system, fn_name):
+    """``(A, B, C, D, dt)`` as float arrays for a SISO system, or ``None``.
+
+    ``None`` means *not a system* (frequency data, or unsupported).  LTI
+    blocks are read from their declared parameters, which exist before
+    ``initialize`` runs (a discrete block sets ``self.A`` only then).
+    """
+    if isinstance(system, LinearizedSystem):
+        linsys = system
+    elif isinstance(system, LTISystemBase):
+        mats = [
+            system.parameters[k].get() if k in system.parameters else getattr(system, k)
+            for k in ("A", "B", "C", "D")
+        ]
+        dt = system.dt if isinstance(system, LTISystemDiscrete) else None
+        linsys = LinearizedSystem(*mats, operating_point={}, dt=dt)
+    else:
+        return None
+    A, B, C, D, n, m, p = _coerce_state_space(linsys)
+    if m != 1 or p != 1:
+        raise ValueError(
+            f"{fn_name} needs a SISO system; got {p} outputs and {m} inputs. "
+            f"Select one channel, e.g. LinearizedSystem(A, B[:, [j]], "
+            f"C[[i], :], D[[i]][:, [j]], {{}})."
+        )
+    A, B, C, D = (np.asarray(M, dtype=float) for M in (A, B, C, D))
+    return A, B, C, D, linsys.dt
+
+
+def _frequency_data(data, fn_name):
+    """``(omega, G)`` as float / complex 1-D arrays from frequency-response data."""
+    if isinstance(data, FrequencyResponse):
+        omega, G = data.omegas, data.response
+    elif isinstance(data, dict) and "omega" in data and "magnitude_db" in data:
+        G = 10.0 ** (np.asarray(data["magnitude_db"]) / 20.0) * np.exp(
+            1j * np.deg2rad(np.asarray(data["phase_deg"]))
+        )
+        omega = data["omega"]
+    elif isinstance(data, dict) and "omega" in data and "real" in data:
+        G = np.asarray(data["real"]) + 1j * np.asarray(data["imag"])
+        omega = data["omega"]
+    elif isinstance(data, (tuple, list)) and len(data) == 2:
+        omega, G = data
+    else:
+        raise TypeError(
+            f"{fn_name} takes a LinearizedSystem, an LTISystem / "
+            f"TransferFunction block, or frequency-response data (the dict "
+            f"from bode_data or nyquist_data, a FrequencyResponse, or a tuple "
+            f"(omega, complex response)); got {type(data).__name__}."
+        )
+    omega = np.asarray(omega, dtype=float).ravel()
+    G = np.asarray(G)
+    if G.ndim == 3 and G.shape[1:] == (1, 1):
+        G = G[:, 0, 0]
+    if G.ndim != 1:
+        raise ValueError(
+            f"{fn_name} needs a SISO frequency response; got shape {G.shape}. "
+            f"Select one channel, e.g. response[:, i, j]."
+        )
+    G = G.astype(complex)
+    if omega.size != G.size or omega.size < 2:
+        raise ValueError(
+            f"{fn_name}: omega and the response need the same length (>= 2); "
+            f"got {omega.size} and {G.size}."
+        )
+    if omega[0] < 0 or np.any(np.diff(omega) <= 0):
+        raise ValueError(
+            f"{fn_name}: omega must be non-negative and strictly increasing."
+        )
+    if not np.all(np.isfinite(G)):
+        raise ValueError(
+            f"{fn_name}: the response has non-finite samples (a pole on the "
+            f"imaginary axis at a sampled frequency?); drop those frequencies."
+        )
+    return omega, G
+
+
+def _siso_response(A, B, C, D, dt, w):
+    """Exact ``G(jω)`` (``G(e^{jωdt})`` when discrete); ``inf`` at an axis pole."""
+    w = np.atleast_1d(np.asarray(w, dtype=float))
+    s = 1j * w if dt is None else np.exp(1j * w * dt)
+    d = complex(D[0, 0])
+    n = A.shape[0]
+    if n == 0 or w.size == 0:
+        return np.full(w.shape, d)
+    M = s[:, None, None] * np.eye(n) - A
+    Bc = B.astype(complex)
+    try:
+        return (C @ np.linalg.solve(M, np.broadcast_to(Bc, (w.size, n, 1))))[:, 0, 0] + d
+    except np.linalg.LinAlgError:
+        out = np.empty(w.size, dtype=complex)
+        for k in range(w.size):
+            try:
+                out[k] = (C @ np.linalg.solve(M[k], Bc))[0, 0] + d
+            except np.linalg.LinAlgError:
+                out[k] = _limit_at_axis_eigenvalue(A, B, C, D, dt, w[k])
+        return out
+
+
+def _limit_at_axis_eigenvalue(A, B, C, D, dt, w):
+    """``G`` at a frequency where ``A`` has an eigenvalue: its limit when the
+    mode is hidden (uncontrollable or unobservable, so it cancels), else inf."""
+    eps = 1e-7 * max(abs(w), 1.0)
+    if dt is not None:
+        eps = min(eps, 1e-7 * np.pi / dt)
+    near, nearer = (_siso_response(A, B, C, D, dt, [w + e])[0] for e in (eps, eps / 10))
+    if np.isfinite(near) and np.isfinite(nearer) and abs(near - nearer) <= 1e-6 * max(1.0, abs(nearer)):
+        return nearer
+    return np.inf
+
+
+def _seen_eigenvalues(A, B, C):
+    """Eigenvalues of ``A`` whose modes are controllable from ``B`` and
+    observable at ``C`` (PBH rank test): the poles a transfer function has."""
+    n = A.shape[0]
+    eig = np.linalg.eigvals(A)
+    scale = max(np.linalg.norm(A), np.linalg.norm(B), np.linalg.norm(C), 1.0)
+    seen = []
+    for lam in eig:
+        shifted = A - lam * np.eye(n)
+        ctrb = np.linalg.svd(np.hstack([shifted, B]), compute_uv=False)
+        obsv = np.linalg.svd(np.vstack([shifted, C]), compute_uv=False)
+        tol = 1e-9 * scale
+        if ctrb[n - 1] > tol and obsv[n - 1] > tol:
+            seen.append(lam)
+    return np.asarray(seen)
+
+
+def _frequency_sweep(A, B, C, D, dt, A_closed=None):
+    """Log sweep spanning three decades past every pole and zero (open and,
+    if given, closed loop), plus those frequencies themselves so a lightly
+    damped resonance is sampled at its peak.  Ends at Nyquist when discrete.
+    """
+    roots = []
+    if A.shape[0]:
+        roots.append(np.linalg.eigvals(A))
+        zeros = pole_zero_map(LinearizedSystem(A, B, C, D, {}))["zeros"]
+        roots.append(np.asarray(zeros, dtype=complex))
+    if A_closed is not None and A_closed.shape[0]:
+        roots.append(np.linalg.eigvals(A_closed))
+    r = np.concatenate(roots) if roots else np.zeros(0, dtype=complex)
+    if dt is None:
+        f = np.abs(r)
+    else:
+        r = r[np.abs(r) > 0]
+        f = np.abs(np.log(r.astype(complex))) / dt
+    f = f[np.isfinite(f)]
+    f = f[f > 1e-9 * max(1.0, f.max(initial=0.0))]
+    if f.size:
+        lo, hi = f.min() / 1e3, f.max() * 1e3
+    else:
+        lo, hi = 1e-3, 1e3
+    if dt is not None:
+        hi = np.pi / dt
+        lo = min(lo, hi * 1e-5)
+    n = max(200, int(100 * np.log10(hi / lo)) + 1)
+    grid = np.logspace(np.log10(lo), np.log10(hi), n)
+    grid[0], grid[-1] = lo, hi
+    return np.unique(np.concatenate([grid, f[(f > lo) & (f < hi)]]))
+
+
+def _crossing_cells(v, phase_like=False):
+    """Indices ``i`` where ``v`` changes sign or hits zero between samples
+    ``i`` and ``i+1`` (a crossover can land exactly on a sweep point).
+
+    For an angle (``phase_like``) only continuous passes through zero count,
+    not the ±π wrap: the two samples must sum to less than π in magnitude.
+    """
+    with np.errstate(invalid="ignore"):
+        prod = np.sign(v[:-1]) * np.sign(v[1:])
+        cells = (prod <= 0) & ((v[:-1] != 0) | (v[1:] != 0))
+        if phase_like:
+            cells &= np.abs(v[:-1]) + np.abs(v[1:]) < np.pi
+    return np.nonzero(cells)[0]
+
+
+def _distinct(w, values=None):
+    """Sorted crossings with near-duplicates (a zero shared by two cells)
+    merged; ``values`` paired with ``w`` are reordered and merged alike."""
+    w = np.asarray(w, dtype=float)
+    order = np.argsort(w)
+    w = w[order]
+    keep = np.concatenate([[True], np.diff(w) > 1e-9 * w[1:]])[: w.size]
+    if values is None:
+        return w[keep]
+    return w[keep], np.asarray(values)[order][keep]
+
+
+def _refine_roots(func, w, cells, tol):
+    """Roots of ``func`` in each bracketing cell, by Brent's method in log ω.
+
+    A bracketed sign change that is not a root (a jump through a pole) fails
+    the ``|func| < tol`` check and is dropped.
+    """
+    from scipy.optimize import brentq
+
+    def g(u):
+        return func(np.exp(u))
+
+    roots = []
+    for i in cells:
+        a, b = np.log(w[i]), np.log(w[i + 1])
+        try:
+            u = brentq(g, a, b, xtol=1e-14, maxiter=200)
+        except ValueError:  # endpoint sign flipped on re-evaluation
+            u = a if abs(g(a)) < abs(g(b)) else b
+        if abs(g(u)) < tol:
+            roots.append(np.exp(u))
+    return np.asarray(roots, dtype=float)
+
+
+def _interp_cells(w, v, cells):
+    """Linear zero crossing of ``v`` in each cell, in log ω (linear from ω = 0).
+
+    Returns the crossing frequencies and the fractions ``t`` along each cell.
+    """
+    t = v[cells] / (v[cells] - v[cells + 1])
+    w0, w1 = w[cells], w[cells + 1]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        logw = np.log(w0) + t * (np.log(w1) - np.log(w0))
+    wc = np.where(w0 > 0, np.exp(logw), w0 + t * (w1 - w0))
+    return wc, t
+
+
+def _peak(mag_fn, w, continuous_limit):
+    """``(sup |G|, ω at the sup)`` over ``[0, w[-1]]`` (``[0, ∞)`` if a limit is given).
+
+    ``mag_fn`` maps a frequency array to ``|G|``.  The sweep maximum is
+    refined by bounded maximization between its neighbours.
+    """
+    from scipy.optimize import minimize_scalar
+
+    w_all = np.concatenate([[0.0], w])
+    mag = mag_fn(w_all)
+    k = int(np.nanargmax(mag))
+    peak, w_peak = float(mag[k]), float(w_all[k])
+    if np.isfinite(peak) and 0 < k < w_all.size - 1:
+        lo = np.log(w_all[k - 1]) if w_all[k - 1] > 0 else np.log(w_all[k]) - 1.0
+        res = minimize_scalar(
+            lambda u: -mag_fn(np.exp(np.atleast_1d(u)))[0],
+            bounds=(lo, np.log(w_all[k + 1])),
+            method="bounded",
+            options={"xatol": 1e-12},
+        )
+        if -res.fun > peak:
+            peak, w_peak = float(-res.fun), float(np.exp(res.x))
+    if continuous_limit is not None and continuous_limit >= peak:
+        peak, w_peak = float(continuous_limit), np.inf
+    return peak, w_peak
+
+
+def _bandwidth_from_magnitude(mag_fn, w, dc, dbdrop, refine):
+    """First ω where ``|G|`` drops ``dbdrop`` dB below ``dc`` (python-control's rule)."""
+    from scipy.optimize import brentq
+
+    if not np.isfinite(dc):
+        return float("nan")
+    level = dc * 10.0 ** (dbdrop / 20.0)
+    mag = mag_fn(w)
+    below = np.nonzero(mag < level)[0]
+    if below.size == 0:
+        return float("inf")
+    k = int(below[0])
+    if k == 0:
+        lo, hi = 0.0, w[0]
+    else:
+        lo, hi = w[k - 1], w[k]
+    if refine:
+        return float(brentq(lambda x: mag_fn(np.atleast_1d(x))[0] - level, lo, hi,
+                            xtol=1e-15 * hi, rtol=4 * np.finfo(float).eps))
+    if lo <= 0:
+        return float(hi)
+    # Between samples: log magnitude linear in log frequency.
+    v0, v1 = np.log(mag[k - 1] / level), np.log(mag[k] / level)
+    return float(np.exp(np.log(lo) + v0 / (v0 - v1) * (np.log(hi) - np.log(lo))))
+
+
+def _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, closed_loop_stable):
+    with np.errstate(divide="ignore"):
+        gms = 1.0 / np.abs(L_pc)
+        if gms.size and not np.all(np.isinf(gms)):
+            k = int(np.argmin(np.abs(np.log(gms))))
+            gm, w_gm = float(gms[k]), float(w_pc[k])
+        else:
+            gm, w_gm = float("inf"), float("nan")
+    if w_gc.size:
+        pms = np.remainder(np.angle(L_gc, deg=True), 360.0) - 180.0
+        k = int(np.argmin(np.abs(pms)))
+        pm, w_pm = float(pms[k]), float(w_gc[k])
+        dm = float(np.min(np.deg2rad(np.remainder(pms, 360.0)) / w_gc))
+    else:
+        pm, w_pm, dm = float("inf"), float("nan"), float("inf")
+    if closed_loop_stable is False:
+        dm = 0.0
+    return gm, pm, dm, w_gm, w_pm
+
+
+def loop_margins(loop) -> LoopMargins:
+    """Gain, phase and delay margins, Ms, Mt and bandwidth of a SISO loop.
+
+    ``loop`` is the loop transfer function ``L`` with the negative-feedback
+    sign convention of python-control (the loop closes as ``e = r - y``):
+    break the loop at one point and linearize from there around the loop
+    back to that point, or multiply controller and plant.
+
+    Args:
+        loop: One of
+
+            * a SISO :class:`LinearizedSystem`, continuous or discrete;
+            * an ``LTISystem``, ``TransferFunction``, ``LTISystemDiscrete``
+              or ``TransferFunctionDiscrete`` block (its declared matrices);
+            * frequency-response data: the dict from :func:`bode_data` or
+              :func:`nyquist_data`, a :class:`FrequencyResponse` (such as
+              the empirical one from :func:`estimate_frequency_response`),
+              or a tuple ``(omega, response)`` of increasing angular
+              frequencies (rad/s) and complex ``L(jω)``.
+
+    Returns:
+        :class:`LoopMargins`; its docstring gives each convention and the
+        value reported when a crossover does not exist.
+
+    For a system, crossovers and peaks are located on a sweep set by the
+    open- and closed-loop poles and zeros, then refined on the exact response
+    (root finding, bounded maximization).  A discrete loop is swept up to
+    the Nyquist frequency, and a crossing of the negative real axis exactly
+    there counts — unlike python-control, which misses it (e.g. the gain
+    margin of ``k/(z - 1)``).  For data, crossovers are interpolated between
+    samples (in log frequency) and the peaks are the largest samples: the
+    result is only as good as the grid, features outside it are not seen,
+    and the closed-loop DC gain for the bandwidth is the lowest-frequency
+    sample.
+
+    Not traceable (host-side, Python floats); for a margin inside a
+    ``jax.grad`` objective, build it from :func:`frequency_response`.
+
+    Raises:
+        TypeError: ``loop`` is none of the above.
+        ValueError: a MIMO system or response, or malformed data.
+    """
+    ss = _siso_state_space(loop, "loop_margins")
+    if ss is None:
+        return _loop_margins_from_data(*_frequency_data(loop, "loop_margins"))
+    A, B, C, D, dt = ss
+    one_plus_d = 1.0 + D[0, 0]
+    if abs(one_plus_d) < 1e-12:
+        raise ValueError(
+            "loop_margins: L(∞) = D = -1, so the unity-feedback loop is "
+            "ill-posed (1 + L has no inverse at high frequency)."
+        )
+    # T = L/(1 + L) closed with u = r - y; S = 1 - T shares its realization.
+    A_cl = A - B @ C / one_plus_d
+    T = (A_cl, B / one_plus_d, C / one_plus_d, D / one_plus_d)
+    S = (A_cl, B / one_plus_d, -C / one_plus_d, 1.0 - D / one_plus_d)
+    # A mode the loop neither drives nor sees (a hidden state) has no bearing
+    # on the loop transfer, so stability is judged on the poles it has.
+    eig_cl = _seen_eigenvalues(A_cl, B, C) if A_cl.size else np.zeros(0)
+    stable = bool(
+        np.all(eig_cl.real < 0) if dt is None else np.all(np.abs(eig_cl) < 1)
+    )
+
+    w = _frequency_sweep(A, B, C, D, dt, A_cl)
+
+    def L_of(x):
+        return _siso_response(A, B, C, D, dt, x)
+
+    L = L_of(w)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_mag = np.log(np.abs(L))
+    w_gc = _distinct(_refine_roots(lambda x: np.log(np.abs(L_of(x)[0])), w,
+                                   _crossing_cells(log_mag), 1e-8))
+    w_pc = _refine_roots(lambda x: np.angle(-L_of(x)[0]), w,
+                         _crossing_cells(np.angle(-L), phase_like=True), 1e-8)
+    if dt is not None:
+        # L(e^{jπ}) = L(-1) is real: a phase crossover can sit at Nyquist.
+        L_ny = L[-1]
+        if np.isfinite(L_ny) and L_ny.real < 0 and abs(L_ny.imag) <= 1e-9 * abs(L_ny):
+            w_pc = np.append(w_pc, w[-1])
+    w_pc = _distinct(w_pc)
+    gm, pm, dm, w_gm, w_pm = _margins_from_crossings(
+        w_pc, L_of(w_pc), w_gc, L_of(w_gc), stable
+    )
+
+    def mag_of(realization):
+        return lambda x: np.abs(_siso_response(*realization, dt, x))
+
+    def high_frequency_limit(realization):
+        # sup over [0, ∞) includes ω → ∞ for a continuous loop.
+        return None if dt is not None else abs(complex(realization[3][0, 0]))
+
+    ms, w_ms = _peak(mag_of(S), w, high_frequency_limit(S))
+    mt, w_mt = _peak(mag_of(T), w, high_frequency_limit(T))
+    T_dc = float(mag_of(T)([0.0])[0])
+    bw = _bandwidth_from_magnitude(mag_of(T), w, T_dc, -3.0, refine=True)
+    return LoopMargins(gm, pm, dm, w_gm, w_pm, ms, w_ms, mt, w_mt, bw, stable)
+
+
+def _loop_margins_from_data(w, L):
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_mag = np.log(np.abs(L))
+    phase = np.angle(L)
+
+    cells = _crossing_cells(log_mag)
+    w_gc, t = _interp_cells(w, log_mag, cells)
+    dphase = np.angle(np.exp(1j * (phase[cells + 1] - phase[cells])))
+    w_gc, L_gc = _distinct(w_gc, np.exp(1j * (phase[cells] + t * dphase)))
+
+    g = np.angle(-L)
+    cells = _crossing_cells(g, phase_like=True)
+    w_pc, t = _interp_cells(w, g, cells)
+    w_pc, L_pc = _distinct(
+        w_pc, -np.exp(log_mag[cells] + t * (log_mag[cells + 1] - log_mag[cells]))
+    )
+
+    gm, pm, dm, w_gm, w_pm = _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, None)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        S = np.abs(1.0 / (1.0 + L))
+        T = np.abs(L / (1.0 + L))
+    ks, kt = int(np.nanargmax(S)), int(np.nanargmax(T))
+    bw = _bandwidth_from_magnitude(lambda x: T, w, float(T[0]), -3.0, refine=False)
+    return LoopMargins(gm, pm, dm, w_gm, w_pm, float(S[ks]), float(w[ks]),
+                       float(T[kt]), float(w[kt]), bw, None)
+
+
+def bandwidth(system, dbdrop: float = -3.0) -> float:
+    """First frequency (rad/s) where the gain drops ``dbdrop`` dB below DC.
+
+    python-control's ``bandwidth`` convention: relative to the DC gain
+    ``|G(0)|``, ``nan`` when that is infinite (an integrator), ``inf`` when
+    the gain never drops that far (e.g. a feedthrough ``|D|`` above it).
+    For the closed-loop bandwidth of a loop ``L`` use
+    :attr:`LoopMargins.bandwidth` from :func:`loop_margins`, which applies
+    this to ``T = L/(1 + L)``.
+
+    Args:
+        system: A SISO :class:`LinearizedSystem` or LTI block, or
+            frequency-response data as :func:`loop_margins` takes it (the
+            lowest-frequency sample then stands for DC, and the crossing is
+            interpolated between samples).
+        dbdrop: The drop, a negative number of dB.
+
+    Not traceable (host-side, Python float).
+    """
+    if not np.isscalar(dbdrop) or not dbdrop < 0:
+        raise ValueError(f"bandwidth: dbdrop must be a negative number of dB; got {dbdrop!r}.")
+    ss = _siso_state_space(system, "bandwidth")
+    if ss is None:
+        w, G = _frequency_data(system, "bandwidth")
+        mag = np.abs(G)
+        return _bandwidth_from_magnitude(lambda x: mag, w, float(mag[0]), dbdrop, refine=False)
+    A, B, C, D, dt = ss
+    w = _frequency_sweep(A, B, C, D, dt)
+
+    def mag_fn(x):
+        return np.abs(_siso_response(A, B, C, D, dt, x))
+
+    return _bandwidth_from_magnitude(mag_fn, w, float(mag_fn([0.0])[0]), dbdrop, refine=True)
+
+
+def _first_reach(t, d, level):
+    """Earliest time ``d`` reaches ``level`` (interpolated), ``inf`` if never."""
+    k = int(np.argmax(d >= level))
+    if not d[k] >= level:
+        return np.inf
+    if k == 0:
+        return t[0]
+    return t[k - 1] + (level - d[k - 1]) / (d[k] - d[k - 1]) * (t[k] - t[k - 1])
+
+
+def step_metrics(
+    t,
+    y,
+    *,
+    step_time: Optional[float] = None,
+    initial_value: Optional[float] = None,
+    final_value: Optional[float] = None,
+    reference: Optional[float] = None,
+    settling_band: float = 0.02,
+    rise_limits: tuple = (0.1, 0.9),
+) -> StepMetrics:
+    """Rise time, settling time, overshoot, peak and steady-state error of a step.
+
+    Works on any recorded step: :func:`step_response` output, or the time
+    and output of a nonlinear ``simulate`` run (non-uniform samples are fine).
+
+    Conventions are python-control's ``step_info``, generalized to a step
+    from ``initial_value`` at ``step_time`` (python-control measures from 0
+    at ``t = 0``; with those values the two agree):
+
+    * rise time from 10 % to 90 % of the step ``final_value -
+      initial_value``;
+    * settling: inside ``±settling_band`` times the step amplitude around
+      ``final_value``, from the settling time to the end of the trace;
+    * overshoot and undershoot in percent of the step amplitude, so a
+      downward step (to a negative value, say) overshoots *below* it;
+    * peak: the sample farthest from ``initial_value``.
+
+    Threshold crossings are interpolated linearly between samples
+    (python-control snaps to the next sample, so the two differ by up to one
+    sample interval); peaks are samples.
+
+    The final value: without ``final_value`` it is the last sample, which is
+    only meaningful if the response has stopped moving.  It is trusted, and
+    ``settled`` is True, only if the response stays inside the band around
+    it for at least as long as it took to get there (a record at least twice
+    the settling time); otherwise everything that depends on it is ``nan``
+    and ``settling_time`` is ``inf``.  A drift slower than the band over the
+    whole record cannot be told from a settled response: pass
+    ``final_value`` (a DC gain, a setpoint under integral action) when you
+    know it.  With ``final_value`` given, a trace that ends outside the band
+    (unstable, undamped, cut short) reports ``settled=False`` and
+    ``settling_time=inf``, and a rise that never reaches 90 % is ``inf``.
+
+    Args:
+        t: Times, non-decreasing.
+        y: Values, one per time; a ``(K, 1, 1)`` :func:`step_response`
+            array is accepted.
+        step_time: When the step is applied; samples before it are ignored
+            and times are measured from it.  Default ``t[0]``.
+        initial_value: The pre-step value.  Default: the response at
+            ``step_time``.  A response with direct feedthrough jumps at the
+            step (``step_response`` of a system with ``D != 0`` starts at
+            ``D``); pass the pre-step value (0 for ``step_response``) to
+            measure from it, as python-control does.
+        final_value: The value the response settles to; see above.
+        reference: The commanded value, for ``steady_state_error``.
+        settling_band: Half-width of the band, as a fraction of the step
+            amplitude.
+        rise_limits: ``(low, high)`` fractions of the step for the rise
+            time.
+
+    Raises:
+        ValueError: mismatched or non-finite arrays, a ``step_time`` outside
+            the trace, a zero-amplitude step, or out-of-range options.
+    """
+    t = np.asarray(t, dtype=float).ravel()
+    y = np.asarray(y, dtype=float)
+    if y.ndim == 0 or y.shape[0] != t.size:
+        raise ValueError(
+            f"step_metrics: t and y need the same number of samples; got "
+            f"{t.size} times and y of shape {y.shape}."
+        )
+    y = y.reshape(t.size, -1)
+    if y.shape[1] != 1:
+        raise ValueError(
+            f"step_metrics takes one output channel; got {y.shape[1]} values "
+            f"per sample. Select one, e.g. y[:, i, j]."
+        )
+    y = y[:, 0]
+    if t.size < 2 or np.any(np.diff(t) < 0):
+        raise ValueError("step_metrics: t must hold at least two non-decreasing times.")
+    if not (np.all(np.isfinite(t)) and np.all(np.isfinite(y))):
+        raise ValueError("step_metrics: t and y must be finite.")
+    if not 0.0 < settling_band < 1.0:
+        raise ValueError(f"step_metrics: settling_band must be in (0, 1); got {settling_band}.")
+    lo, hi = rise_limits
+    if not 0.0 <= lo < hi <= 1.0:
+        raise ValueError(f"step_metrics: rise_limits must satisfy 0 <= low < high <= 1; got {rise_limits}.")
+
+    t0 = t[0] if step_time is None else float(step_time)
+    if not t[0] <= t0 < t[-1]:
+        raise ValueError(
+            f"step_metrics: step_time={t0} lies outside the trace "
+            f"[{t[0]}, {t[-1]})."
+        )
+    keep = t >= t0
+    ts, ys = t[keep], y[keep]
+    if ts[0] > t0:
+        ts = np.concatenate([[t0], ts])
+        ys = np.concatenate([[np.interp(t0, t, y)], ys])
+    y0 = float(np.interp(t0, t, y)) if initial_value is None else float(initial_value)
+    known_final = final_value is not None
+    yf = float(final_value) if known_final else float(ys[-1])
+    amplitude = yf - y0
+    if amplitude == 0.0:
+        raise ValueError(
+            f"step_metrics: the final value equals the initial value ({yf}); "
+            f"a zero-amplitude step has no step metrics."
+        )
+    d = (ys - y0) / amplitude  # normalized: 0 before the step, 1 at the end
+
+    outside = np.abs(d - 1.0) > settling_band
+    if not outside.any():
+        t_in = ts[0]
+    elif outside[-1]:
+        t_in = np.inf
+    else:
+        k = int(np.nonzero(outside)[0][-1])
+        edge = 1.0 + settling_band if d[k] > 1.0 else 1.0 - settling_band
+        t_in = ts[k] + (edge - d[k]) / (d[k + 1] - d[k]) * (ts[k + 1] - ts[k])
+    settled = bool(np.isfinite(t_in))
+    if settled and not known_final:
+        settled = bool(ts[-1] - t_in >= t_in - t0)
+
+    k_peak = int(np.argmax(np.abs(ys - y0)))
+    peak_value, peak_time = float(ys[k_peak]), float(ts[k_peak] - t0)
+
+    if not settled and not known_final:
+        nan = float("nan")
+        return StepMetrics(nan, float("inf"), nan, nan, peak_value, peak_time,
+                           yf, nan, False)
+    t_hi = _first_reach(ts, d, hi)
+    rise = np.inf if np.isinf(t_hi) else t_hi - _first_reach(ts, d, lo)
+    return StepMetrics(
+        rise_time=float(rise),
+        settling_time=float(t_in - t0) if settled else float("inf"),
+        overshoot=float(100.0 * max(0.0, d.max() - 1.0)),
+        undershoot=float(100.0 * max(0.0, -d.min())),
+        peak_value=peak_value,
+        peak_time=peak_time,
+        final_value=yf,
+        steady_state_error=float("nan") if reference is None else float(reference) - yf,
+        settled=settled,
+    )
 
 
 # ---------------------------------------------------------------------------
