@@ -217,15 +217,29 @@ def _recorded_signal_key(recorded_signals, system=None) -> tuple:
     these cache sources), so two calls may share a kernel only if they record
     the same ports under the same names. A port is identified by its position
     in the system's evaluation order, which is the same for every member of a
-    kernel lineage; a port outside that order falls back to ``id()``, which
-    the cache entry keeps valid by keeping the resolved options alive.
+    kernel lineage.  A subsystem's exported port is not in that order; it is
+    identified by its path of block names below the system, which every copy
+    shares too.  Any other port falls back to ``id()``, which the cache entry
+    keeps valid by keeping the resolved options alive.
     """
     if not recorded_signals:
         return ()
     slots = system._port_cache_slots() if system is not None else {}
+
+    def identity(port):
+        slot = slots.get(id(port))
+        if slot is not None:
+            return slot
+        path, owner = [], getattr(port, "system", None)
+        while owner is not None and owner is not system:
+            path.append(owner.name)
+            owner = owner.parent
+        if system is not None and owner is system:
+            return ("path", tuple(reversed(path)), port.direction, port.index)
+        return ("id", id(port))
+
     return tuple(
-        (name, slots.get(id(recorded_signals[name]), ("id", id(recorded_signals[name]))))
-        for name in sorted(recorded_signals)
+        (name, identity(recorded_signals[name])) for name in sorted(recorded_signals)
     )
 
 

@@ -409,6 +409,40 @@ class TestKernelSharing:
         assert float(recorded.outputs["y"][-1]) == pytest.approx(10.0, rel=1e-9)
         assert simulate_cache_info()["misses"] == built + 1
 
+    def test_copies_recording_a_subsystem_output_share_the_kernel(self):
+        # The recorded port is the sub-diagram's exported output, which is not
+        # in the evaluation order; every copy has a new port object for it.
+        def inner():
+            b = jaxonomy.DiagramBuilder()
+            g = b.add(Gain(2.0, name="g"))
+            i = b.add(Integrator(0.0, name="ii"))
+            b.connect(g.output_ports[0], i.input_ports[0])
+            b.export_input(g.input_ports[0], "u")
+            b.export_output(i.output_ports[0], "y")
+            return b.build(name="inner")
+
+        b = jaxonomy.DiagramBuilder()
+        c = b.add(Constant(1.0, name="c"))
+        sub = b.add(inner())
+        k = b.add(Gain(1.0, name="k"))
+        b.connect(c.output_ports[0], k.input_ports[0])
+        b.connect(k.output_ports[0], sub.input_ports[0])
+        diagram = b.build(name="outer")
+        diagram.create_context()
+        opts = SimulatorOptions(math_backend="jax", max_major_steps=200)
+
+        misses = []
+        for value in (1.0, 2.0, 3.0):
+            swept = diagram.with_parameters({"k.gain": jnp.asarray(value)})
+            before = simulate_cache_info()["misses"]
+            r = jaxonomy.simulate(
+                swept, swept.create_context(), (0.0, 1.0), options=opts,
+                recorded_signals={"y": swept["inner"].output_ports[0]},
+            )
+            misses.append(simulate_cache_info()["misses"] - before)
+            assert float(r.outputs["y"][-1]) == pytest.approx(2.0 * value, rel=1e-9)
+        assert misses == [1, 0, 0]
+
     def test_a_copy_configured_differently_gets_its_own_kernel(self):
         # A zero gain makes the PID non-feedthrough: another traced program,
         # which never reads the block's input.
