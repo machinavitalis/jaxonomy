@@ -401,16 +401,50 @@ class LeafContext(ContextBase):
         return dataclasses.replace(self, parameters=new_parameters)
 
     def with_new_state(self) -> ContextBase:
-        return dataclasses.replace(self, state=self.owning_system.create_state())
+        """Create a copy of this context with the default state its parameters give.
+
+        The state is computed from this context's parameter values; the block
+        keeps its declared values and the defaults they give.
+        """
+        system = self.owning_system
+        declared = system.dynamic_parameters
+        overrides = {
+            declared[name]: value
+            for name, value in self.parameters.items()
+            if name in declared
+        }
+        # ``create_state`` stores the defaults it computes in the block (its
+        # attributes, its default cache, its ports' default values); put back
+        # what was there so no context value, or tracer, stays in the block.
+        attributes = dict(system.__dict__)
+        cache = list(system._default_cache)
+        port_defaults = [(port, port.default_value) for port in system.output_ports]
+        try:
+            with ParameterCache.overrides(overrides):
+                state = system.create_state()
+        finally:
+            system.__dict__.clear()
+            system.__dict__.update(attributes)
+            system._default_cache[:] = cache
+            for port, value in port_defaults:
+                port.default_value = value
+        return dataclasses.replace(self, state=state)
 
     def with_parameters(self, new_parameters: Mapping[str, ArrayLike]) -> ContextBase:
-        """Create a copy of this context, replacing only the specified parameters."""
+        """Create a copy of this context, replacing only the specified parameters.
+
+        The block's own parameters are not changed: its declared values stay
+        what the next ``create_context`` starts from.
+        """
         parameters = {**self.parameters}
-        for name, value in new_parameters.items():
-            param = self.owning_system.dynamic_parameters[name]
-            value = _coerce_param_for_jit_cache(parameters.get(name), value)
-            param.set(value)
-            parameters[name] = param.get()
+        declared = self.owning_system.dynamic_parameters
+        overrides = {
+            declared[name]: _coerce_param_for_jit_cache(parameters.get(name), value)
+            for name, value in new_parameters.items()
+        }
+        with ParameterCache.overrides(overrides):
+            for name in new_parameters:
+                parameters[name] = declared[name].get()
         return dataclasses.replace(self, parameters=parameters)
 
     def _with_affected_parameters(self, affected) -> ContextBase:
@@ -588,13 +622,15 @@ class DiagramContext(ContextBase):
                     f" Static dependents in blocks: {static_dependents}"
                 )
 
-        for name, value in new_parameters.items():
-            value = _coerce_param_for_jit_cache(parameters.get(name), value)
-            self.owning_system.dynamic_parameters[name].set(value)
-            parameters[name] = value
-
-        context = dataclasses.replace(self, parameters=parameters)
-        return context.with_updated_parameters()
+        declared = self.owning_system.dynamic_parameters
+        overrides = {
+            declared[name]: _coerce_param_for_jit_cache(parameters.get(name), value)
+            for name, value in new_parameters.items()
+        }
+        # Recompute the replaced parameters and everything computed from them
+        # (expressions in blocks below); the declared values stay unchanged.
+        with ParameterCache.overrides(overrides) as affected:
+            return self._with_affected_parameters(affected)
 
     def _with_affected_parameters(self, affected) -> ContextBase:
         """Re-read the parameters in ``affected`` (inside an override scope)."""

@@ -80,7 +80,7 @@ def test_context_update_param_in_jit():
     )
 
 
-def test_context_update_param_twice():
+def test_context_update_twice_recomputes_dependents_in_the_context():
     def _make_diagram():
         k = Parameter(name="k", value=1)
         builder = DiagramBuilder()
@@ -89,15 +89,20 @@ def test_context_update_param_twice():
 
     diagram = _make_diagram()
     context = diagram.create_context()
-    value_param = context.owning_system["Constant"].dynamic_parameters["value"]
+    constant = context.owning_system["Constant"]
+    value_param = constant.dynamic_parameters["value"]
 
     assert value_param.get() == 2
 
+    # Each update recomputes the block parameter computed from "k", in the
+    # new context; the block keeps its declared value.
     context = context.with_parameter("k", 2)
-    assert value_param.get() == 3
+    assert context[constant.system_id].parameters["value"] == 3
+    assert value_param.get() == 2
 
     context = context.with_parameter("k", 3)
-    assert value_param.get() == 4
+    assert context[constant.system_id].parameters["value"] == 4
+    assert value_param.get() == 2
 
 
 def test_context_update_param_in_submodel():
