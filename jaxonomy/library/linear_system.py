@@ -5,10 +5,12 @@
 from abc import ABC, abstractmethod
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
+import dataclasses
 from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..framework import LeafSystem, parameters
 from ..logging import logger
@@ -440,6 +442,12 @@ class LinearizedSystem:
         dt: Sampling period in seconds when the linsys is discrete-time;
             ``None`` for continuous-time. Default ``None`` so existing
             constructor calls remain byte-equivalent.
+        delays: For :func:`linearize`, the delay each ZeroOrderHold and
+            TransportDelay on the path adds, by block name path, in seconds:
+            ``linearize`` passes them with gain 1 and leaves the delay to the
+            caller (half the sample period for a ZeroOrderHold, its
+            ``delay_seconds`` for a TransportDelay). Empty when
+            ``pade_order > 0`` put them in the model.
     """
     A: Any   # jax.Array
     B: Any
@@ -447,6 +455,7 @@ class LinearizedSystem:
     D: Any
     operating_point: dict
     dt: Optional[float] = None
+    delays: dict = dataclasses.field(default_factory=dict)
 
     def __repr__(self) -> str:
         # The generated dataclass repr dumps the full A/B/C/D arrays (~100
@@ -528,8 +537,21 @@ def linearize(
     output_index: int = None,
     input_port = None,
     output_port = None,
+    *,
+    pade_order: int = 0,
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
+
+    Blocks with no continuous-time linearization are never zeroed in silence.
+    A ZeroOrderHold or a TransportDelay on the path from the input or a state
+    to a state or the output gets the standard continuous treatment: gain 1
+    (Simulink's default, Padé order 0), with the delay it adds reported in
+    ``LinearizedSystem.delays``; ``pade_order=n`` instead puts an order-``n``
+    Padé approximant of each delay into the model, as ``n`` extra states per
+    signal element appended after the system's own. Every other discrete or
+    discontinuous block on the path (UnitDelay, a discrete filter, Quantizer,
+    Relay, ...) is held at its operating-point output, i.e. zero gain, and
+    named in one warning.
 
     Note: Deprecated return type. Previously returned LTISystem directly, now returns 
     a LinearizedSystem object. Use `.to_lti()` on the result if you need an LTISystem block.
@@ -554,7 +576,14 @@ def linearize(
         output_port = system.output_ports[output_index]
 
     xc0 = base_context.continuous_state
-    u0 = input_port.eval(base_context)
+    u0 = jnp.asarray(input_port.eval(base_context))
+    if not jnp.issubdtype(u0.dtype, jnp.inexact):
+        port_name = ".".join([*input_port.system.name_path, input_port.name])
+        raise TypeError(
+            f"linearize(): input port {port_name} carries a value of shape "
+            f"{u0.shape} and dtype {u0.dtype}; linearize perturbs the input, "
+            f"so it needs a floating-point array."
+        )
 
     # --- validate operating point ---
     from jax.flatten_util import ravel_pytree
@@ -593,13 +622,47 @@ def linearize(
 
     restore_fixed_val = input_port.is_fixed
 
+    passed, held = _blocks_without_continuous_linearization(
+        system, input_port, output_port
+    )
+    if held:
+        warnings.warn(
+            "linearize(): these blocks have no continuous-time linearization "
+            "and were held at their operating-point output (zero gain): "
+            + ", ".join(f"{_block_label(b)} ({type(b).__name__})" for b in held)
+            + ". Linearize a discrete-time model, or replace them with a "
+            "continuous equivalent, for their dynamics.",
+            UserWarning,
+            stacklevel=2,
+        )
+    delays = {
+        _block_label(b): _delay_of(b, base_context) for b in passed
+    }
+    pade = (
+        [_pade_realization(delays[_block_label(b)], pade_order) for b in passed]
+        if pade_order > 0 else []
+    )
+    if pade:
+        with input_port.fixed(u0), _pass_through(passed):
+            u_in0 = [jnp.asarray(b.input_ports[0].eval(base_context)) for b in passed]
+        z0 = tuple(
+            # Padé states at the equilibrium of the delay's input.
+            jnp.kron(jnp.ravel(u), jnp.asarray(np.linalg.solve(-Ap, Bp))[:, 0])
+            for (Ap, Bp, _, _), u in zip(pade, u_in0)
+        )
+        xc0 = (xc0, z0)
+
     # Map from (state, inputs) to (state derivatives, outputs)
     @jax.jit
     def f(xc, u):
+        if pade:
+            xc, z = xc
         context = base_context.with_continuous_state(xc)
-        with input_port.fixed(u):
+        with input_port.fixed(u), _pass_through(passed, pade, z if pade else None) as zdot:
             xdot = system.eval_time_derivatives(context)
             y = output_port.eval(context)
+            if pade:
+                xdot = (xdot, tuple(zd(context) for zd in zdot))
         return xdot, y
 
     # --- equilibrium check: warn if ẋ(x0, u0) is not near zero ---
@@ -624,12 +687,158 @@ def linearize(
         return tangents
 
     A, B, C, D = _jvp_to_ss(jac, xc0, u0)
-    operating_point = {"x": xc0, "u": u0}
+    operating_point = {"x": xc0[0] if pade else xc0, "u": u0}
 
     if restore_fixed_val:
         input_port.fix_value(u0)
 
-    return LinearizedSystem(A=A, B=B, C=C, D=D, operating_point=operating_point)
+    return LinearizedSystem(
+        A=A, B=B, C=C, D=D, operating_point=operating_point,
+        delays={} if pade else delays,
+    )
+
+
+def _block_label(block) -> str:
+    return ".".join(block.name_path)
+
+
+def _blocks_without_continuous_linearization(system, input_port, output_port):
+    """Leaves on a path from the input or a state to a state or the output
+    that have no continuous-time linearization: ``(passed, held)``, the
+    ZeroOrderHold / TransportDelay blocks passed with gain 1 and the others,
+    held at their operating-point output."""
+    from ..framework.diagram import Diagram
+    from ..framework.flatten import (
+        leaf_connections, _resolve_input_locator, _resolve_output_locator,
+    )
+    from .dynamics import TransportDelay, ZeroOrderHold
+    from .nonlinearities import Quantizer
+
+    if not isinstance(system, Diagram):
+        return [], []
+    leaves = list(system.leaf_systems)
+    downstream, upstream = {}, {}
+    for (in_sys, _), (out_sys, _) in leaf_connections(system):
+        downstream.setdefault(out_sys.system_id, set()).add(in_sys.system_id)
+        upstream.setdefault(in_sys.system_id, set()).add(out_sys.system_id)
+
+    def _entry_leaves(port):
+        if port.system is system:  # an exported diagram port
+            locs = [loc for loc, i in system._input_port_map.items() if i == port.index]
+            return {leaf.system_id for loc in locs
+                    for leaf, _ in _resolve_input_locator(system, loc)}
+        return {port.system.system_id}
+
+    def _exit_leaf(port):
+        if port.system is system:
+            loc = next(loc for loc, i in system._output_port_map.items() if i == port.index)
+            return {_resolve_output_locator(system, loc)[0].system_id}
+        return {port.system.system_id}
+
+    states = {leaf.system_id for leaf in leaves if leaf.has_continuous_state}
+
+    def _reach(start, edges):
+        seen, todo = set(start), list(start)
+        while todo:
+            for nxt in edges.get(todo.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        return seen
+
+    on_path = _reach(_entry_leaves(input_port) | states, downstream) & _reach(
+        _exit_leaf(output_port) | states, upstream
+    )
+    passed, held = [], []
+    for leaf in leaves:
+        if leaf.system_id not in on_path:
+            continue
+        if isinstance(leaf, (ZeroOrderHold, TransportDelay)):
+            passed.append(leaf)
+        elif (
+            leaf.has_discrete_state
+            or any(getattr(p, "cache_index", None) is not None for p in leaf.output_ports)
+            # A block whose output follows a mode (Relay, a state machine).
+            # A zero crossing alone only locates a kink (Saturate, Abs).
+            or getattr(leaf, "_default_mode", None) is not None
+            or isinstance(leaf, Quantizer)
+        ):
+            held.append(leaf)
+    return passed, held
+
+
+def _delay_of(block, context) -> float:
+    from .dynamics import ZeroOrderHold
+
+    if isinstance(block, ZeroOrderHold):
+        return float(block.dt) / 2.0  # the average delay of a sample-and-hold
+    return float(np.asarray(context[block.system_id].parameters["delay_seconds"]))
+
+
+def _pade_realization(tau: float, order: int):
+    """State-space realization of the order-``order`` Padé approximant of
+    ``exp(-s tau)`` (controllable canonical form)."""
+    from math import factorial
+
+    n = int(order)
+    c = [
+        factorial(2 * n - k) * factorial(n)
+        / (factorial(2 * n) * factorial(k) * factorial(n - k))
+        for k in range(n + 1)
+    ]
+    den = np.array([c[k] * tau**k for k in range(n + 1)])  # ascending in s
+    num = np.array([c[k] * (-tau) ** k for k in range(n + 1)])
+    a, b = den / den[n], num / den[n]
+    D = b[n]
+    resid = b - D * a
+    A = np.zeros((n, n))
+    A[:-1, 1:] = np.eye(n - 1)
+    A[-1, :] = -a[:n]
+    B = np.zeros((n, 1))
+    B[-1, 0] = 1.0
+    C = resid[:n].reshape(1, n)
+    return A, B, C, np.array([[D]])
+
+
+class _pass_through:
+    """Within the block, each ``passed`` block's output is its input (gain 1),
+    or with Padé realizations its approximant driven by its input; yields the
+    Padé state derivative callbacks."""
+
+    def __init__(self, passed, pade=(), z=None):
+        self.passed, self.pade, self.z = passed, pade, z
+
+    def __enter__(self):
+        self.saved = [b.output_ports[0]._callback for b in self.passed]
+        zdots = []
+        for j, block in enumerate(self.passed):
+            port_in = block.input_ports[0]
+            if self.pade:
+                Ap, Bp, Cp, Dp = (jnp.asarray(M) for M in self.pade[j])
+                z = self.z[j]
+
+                def _out(ctx, port_in=port_in, z=z, Cp=Cp, Dp=Dp):
+                    u = jnp.asarray(port_in.eval(ctx))
+                    m = u.size
+                    y = jnp.kron(jnp.eye(m), Cp) @ z + Dp[0, 0] * jnp.ravel(u)
+                    return y.reshape(u.shape).astype(u.dtype)
+
+                def _zdot(ctx, port_in=port_in, z=z, Ap=Ap, Bp=Bp):
+                    u = jnp.ravel(jnp.asarray(port_in.eval(ctx)))
+                    m = u.size
+                    return jnp.kron(jnp.eye(m), Ap) @ z + jnp.kron(jnp.eye(m), Bp) @ u
+
+                zdots.append(_zdot)
+            else:
+                def _out(ctx, port_in=port_in):
+                    return port_in.eval(ctx)
+            block.output_ports[0]._callback = _out
+        return zdots
+
+    def __exit__(self, *exc):
+        for block, cb in zip(self.passed, self.saved):
+            block.output_ports[0]._callback = cb
+        return False
 
 
 def derivative_filter(N, dt, filter_type="forward"):
@@ -672,17 +881,20 @@ def _jvp_to_ss(J, xc0, u0):
     from jax.flatten_util import ravel_pytree
 
     vec, unflatten = ravel_pytree(xc0)
+    # A scalar (0-d) input, as a Gain or an Integrator gives, is one entry.
+    u_vec, u_unflatten = ravel_pytree(u0)
     _, y0 = J(xc0, u0)  # One forward evaluation
+    y0, _ = ravel_pytree(y0)
 
     n = vec.size
-    p = u0.size
+    p = u_vec.size
     m = y0.size
     A = jnp.zeros((n, n))
     B = jnp.zeros((n, p))
     C = jnp.zeros((m, n))
     D = jnp.zeros((m, p))
 
-    ucp = jnp.zeros_like(u0)
+    ucp = u_unflatten(jnp.zeros_like(u_vec))
     for i in range(n):
         xcp = jnp.zeros_like(vec).at[i].set(1.0)
         xdot, y = J(unflatten(xcp), ucp)
@@ -693,7 +905,7 @@ def _jvp_to_ss(J, xc0, u0):
 
     xcp = jnp.zeros_like(vec)
     for i in range(p):
-        ucp = jnp.zeros_like(u0).at[i].set(1.0)
+        ucp = u_unflatten(jnp.zeros_like(u_vec).at[i].set(1.0))
         xdot, y = J(unflatten(xcp), ucp)
         xdot, _ = ravel_pytree(xdot)
         y, _ = ravel_pytree(y)

@@ -254,6 +254,8 @@ class OperatingPoint:
         converged: True if ``residual_norm`` met ``tol`` within
             ``max_iter`` steps.
         iterations: Number of Newton iterations actually executed.
+        residual: The final residual vector (scaled like ``residual_norm``),
+            every entry of it: what ``converged=False`` could not meet.
     """
 
     x: Any
@@ -261,6 +263,7 @@ class OperatingPoint:
     residual_norm: float
     converged: bool
     iterations: int
+    residual: Any = None
 
 
 def findop(
@@ -311,8 +314,11 @@ def findop(
             convergence.  ``None`` (default) solves the full state.
         residual_fn: Optional ``(x) -> residual_vector`` overriding the default
             ``ẋ(x, u₀)`` — e.g. to add a custom equilibrium condition or drop
-            terms.  Receives the full state ``x``; its output is masked /
-            scaled like the default residual.
+            terms.  Receives the full state ``x``.  An output with one entry
+            per state component is masked / scaled like the default residual;
+            any other length is used whole, solved in the least-squares sense
+            when it has more entries than unknowns, and ``converged`` then
+            requires every entry within ``tol``.
         residual_scaling: Optional per-component residual weighting to put
             disparate units on a common footing (cf. MATLAB ``findop``'s
             ``XScaling`` / ``YScaling``) — e.g. a chassis residual in ``m/s²``
@@ -327,8 +333,11 @@ def findop(
 
     Returns:
         :class:`OperatingPoint` carrying the equilibrium state and convergence
-        metadata.  ``x`` always has the shape of ``initial_guess`` (held
-        components carry their initial values when ``axis_mask`` is used).
+        metadata.  ``x`` always has the structure of ``initial_guess`` — for a
+        Diagram, the list of per-block states, so ``context.with_continuous_state
+        (op.x)`` works (held components carry their initial values when
+        ``axis_mask`` is used).  ``axis_mask`` indexes the flattened state, in
+        the order of ``jax.flatten_util.ravel_pytree``.
 
     Notes:
         The returned ``x`` is a JAX array, so the residual function used here
@@ -364,9 +373,12 @@ def findop(
 
     if initial_guess is None:
         initial_guess = base_context.continuous_state
-    x = jnp.asarray(initial_guess)
-    x_shape = x.shape
-    x0_flat = x.ravel()
+    # A Diagram's state is a list of per-block arrays: solve on its flat form.
+    from jax.flatten_util import ravel_pytree
+
+    x0_flat, unravel = ravel_pytree(
+        jax.tree.map(jnp.asarray, initial_guess)
+    )
     n_total = x0_flat.shape[0]
 
     # Resolve axis_mask -> integer indices of the components the Newton
@@ -390,11 +402,14 @@ def findop(
     free_idx_j = jnp.asarray(free_idx)
 
     def _full_from_z(z):
-        return x0_flat.at[free_idx_j].set(z).reshape(x_shape)
+        return unravel(x0_flat.at[free_idx_j].set(z))
 
     def _masked_residual(z):
-        r = jnp.atleast_1d(jnp.ravel(residual(_full_from_z(z))))
-        return r[free_idx_j]
+        r = jnp.atleast_1d(ravel_pytree(residual(_full_from_z(z)))[0])
+        # The state's own residual is masked to the solved components; a
+        # residual of another length (extra equilibrium conditions) is kept
+        # whole, every entry of it.
+        return r[free_idx_j] if r.shape[0] == n_total else r
 
     z = x0_flat[free_idx_j]
 
@@ -457,6 +472,7 @@ def findop(
         residual_norm=res_norm,
         converged=converged,
         iterations=iterations,
+        residual=res_val,
     )
 
 
