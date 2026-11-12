@@ -175,15 +175,53 @@ Each entry has the same shape:
   memory grows with `max_checkpoints` times the number of states for
   every interval of continuous integration.
 
-### Container blocks
+### Linearization — no sampled-data linearization
 
-- **Area**: control-flow container blocks
-- **Status**: partial
-- **What works**: `EnabledSubsystem`, `TriggeredSubsystem`, `ForEach`
-  in `jaxonomy/framework/containers.py`; `Conditional` (boolean-enabled
-  submodel with `reset` / `passthrough` / `hold` disabled-branch
-  semantics, T-009) in `jaxonomy/library/`
-- **What doesn't**: `ForLoop`, `WhileLoop` are not yet implemented
+- **Area**: `jaxonomy.linearize` on diagrams with discrete-time blocks
+- **Status**: known limitation
+- **What works**: a continuous-time linearization through
+  `ZeroOrderHold` and `TransportDelay` blocks, passed with gain 1 and
+  their delays reported in `LinearizedSystem.delays`, or modelled as
+  Padé approximants with `pade_order=n`
+  (`test/library/test_linear_analysis_on_diagrams.py`)
+- **What doesn't**: a sampled-data (discrete-time or multirate)
+  linearization. Other discrete or discontinuous blocks on the path
+  (`UnitDelay`, discrete filters, `Quantizer`, `Relay`) are held at
+  their operating-point output, so their dynamics are absent; `linearize`
+  names them in a warning
+- **Workaround**: linearize the continuous plant alone and discretize it
+  with `discretize`, or replace a discrete block with its continuous
+  equivalent for the analysis
+
+### Solver selection — `auto` decides once, at the start
+
+- **Area**: `SimulatorOptions(ode_solver_method="auto")` in `simulate`
+- **Status**: known limitation
+- **What works**: BDF for a mass matrix or a model whose Jacobian
+  eigenvalues at the initial state, or a short way along its initial
+  direction of motion, spread over three decades or more; Dopri5
+  otherwise (`test/simulation/test_auto_solver_stiffness.py`)
+- **What doesn't**: no switching during a run, so a model that becomes
+  stiff later keeps Dopri5; above 200 continuous states the estimate is
+  skipped and Dopri5 is used. `simulate_batch` and a `Simulator` built by
+  hand keep the mass-matrix rule
+- **Workaround**: set `ode_solver_method="bdf"` for a model known to be
+  stiff
+
+### Early-stop report — not under an outer transformation
+
+- **Area**: `EarlyStopWarning` / `SimulationResults.early_stop`
+- **Status**: known limitation
+- **What works**: a `simulate` call reports a solver that cannot advance,
+  a state that goes non-finite, a major-step budget that runs out, and
+  a chattering switch left frozen or dropped
+  (`test/simulation/test_early_stop_report.py`)
+- **What doesn't**: inside an outer `jax.jit`, `jax.vmap` or `jax.grad`
+  the run's facts are traced values, so no report is made; neither do
+  the vectorized paths of `simulate_batch` (its per-element loop, which
+  calls `simulate`, does)
+- **Workaround**: check `results.context.time` against the horizon and
+  the final state for finite values in the traced code
 
 ### FMU support
 
@@ -237,10 +275,17 @@ Each entry has the same shape:
 
 - **Area**: state-machine modelling
 - **Status**: partial
-- **What works**: flat Mealy-semantics state machines via
+- **What works**: Mealy-semantics state machines via
   `StateMachineBuilder` with deterministic-by-transition-order
-  semantics (DEC-026); guards, resets, transitions
-- **What doesn't**: hierarchical state machines
+  semantics (DEC-026); guards, resets, transitions; hierarchical states
+  through `add_state(parent=...)`: a transition into a composite state
+  descends to its initial child, and one that crosses a composite's
+  boundary runs its entry or exit actions
+  (`test/framework/test_hierarchical_sm_simulation.py`,
+  `test/framework/test_hierarchical_sm.py`)
+- **What doesn't**: orthogonal (parallel) regions, history states, and
+  events or messages between state machines (they communicate through
+  signals only)
 
 ### JSON model documents — what does not round-trip or load strictly
 
