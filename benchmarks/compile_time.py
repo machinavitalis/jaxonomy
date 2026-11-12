@@ -107,7 +107,7 @@ def _build_rc_acausal():
 
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(ev, name="c1", C=1.0,
                         initial_voltage=0.0, initial_voltage_fixed=True)

@@ -137,7 +137,10 @@ def test_cross_domain(show_plot=False):
         initial_current=0.0,
         initial_current_fixed=True,
     )
-    v = elec.VoltageSource(ev, name="v1", V=100.0, enable_voltage_port=False)
+    # The expected values below are those of a 1 V source: this test was
+    # written with ``V=100.0``, which the source ignored, so it always ran at
+    # its 1 V default.
+    v = elec.VoltageSource(ev, name="v1", v=1.0, enable_voltage_port=False)
     gnd = elec.Ground(ev, name="gnd")
     r = elec.Resistor(ev, name="r", R=0.1, enable_heat_port=True)
     whl = rot.IdealWheel(ev, name="whl", r=0.1)
@@ -423,7 +426,7 @@ def test_acausal_param_invalid():
     # make acausal diagram
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=cap_c, initial_voltage=0.0, initial_voltage_fixed=True
@@ -448,7 +451,7 @@ def test_acausal_param_invalid_after_change():
     # make acausal diagram
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=cap_c, initial_voltage=0.0, initial_voltage_fixed=True
@@ -514,7 +517,7 @@ def test_ill_conditioned_warning_mentions_scale():
     ad = AcausalDiagram()
     # Mix vastly different magnitudes: voltage source at 1e6 V, tiny capacitor 1e-9 F.
     # This creates an ill-conditioned Jacobian at t=0.
-    v1 = elec.VoltageSource(ev, name="v1", V=1e6)
+    v1 = elec.VoltageSource(ev, name="v1", v=1e6)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=1e-9, initial_voltage=0.0, initial_voltage_fixed=True
@@ -545,7 +548,7 @@ def test_purely_algebraic_error_is_actionable():
     ev = EqnEnv()
     ad = AcausalDiagram()
     # Pure resistor network: R1-R2 voltage divider, no capacitor/inductor/mass.
-    v1 = elec.VoltageSource(ev, name="v1", V=5.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=5.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     r2 = elec.Resistor(ev, name="r2", R=1.0)
     gnd = elec.Ground(ev, name="gnd")

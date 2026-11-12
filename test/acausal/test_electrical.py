@@ -33,7 +33,7 @@ def test_basic_RC(show_plot=False):
     # make acausal diagram
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=1.0, initial_voltage=0.0, initial_voltage_fixed=True
@@ -112,7 +112,7 @@ def test_basic_RC_with_outputs(show_plot=False):
     # make acausal diagram
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=2.0)
     r2 = elec.Resistor(ev, name="r2", R=2.0)
     c1 = elec.Capacitor(
@@ -436,7 +436,7 @@ def test_lowpass_filter(show_plot=False):
 def test_parallel_caps(show_plot=False):
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=0.5, initial_voltage=0.0, initial_voltage_fixed=True
@@ -513,7 +513,7 @@ def test_parallel_caps(show_plot=False):
 def test_parallel_caps_and_resistors(show_plot=False):
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=2.0)
     r2 = elec.Resistor(ev, name="r2", R=2.0)
     c1 = elec.Capacitor(
@@ -592,7 +592,7 @@ def test_parallel_caps_and_resistors(show_plot=False):
 
 def make_circuit_act1(ev):
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1")
     r2 = elec.Resistor(ev, name="r2")
     c1 = elec.Capacitor(
@@ -622,7 +622,7 @@ def make_circuit_act1(ev):
 
 def make_circuit_act2(ev):
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1")
     r2 = elec.Resistor(ev, name="r2")
     r3 = elec.Resistor(ev, name="r3")
@@ -642,7 +642,7 @@ def make_circuit_act2(ev):
 
 def make_circuit_act3(ev):
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
     r1 = elec.Resistor(ev, name="r1")
     r2 = elec.Resistor(ev, name="r2")
     c1 = elec.Capacitor(ev, name="c1", initial_voltage=0.0, initial_voltage_fixed=True)

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 from abc import ABCMeta
+import difflib
 from functools import wraps
 import inspect
 from typing import Tuple, List, Dict, Set, TYPE_CHECKING, Callable
@@ -241,6 +242,28 @@ def _init_kwargs(init_fn, component, args, kwargs) -> Dict[str, object]:
     return recorded
 
 
+def _check_keywords(cls_name: str, init: Callable, kwargs: dict) -> None:
+    """Raise ``TypeError`` for a keyword ``init`` does not accept, naming the
+    accepted ones and the closest match (``V=`` for ``v=``)."""
+    params = inspect.signature(init).parameters
+    accepted = [
+        n for n, p in list(params.items())[1:]
+        if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    ]
+    unknown = [k for k in kwargs if k not in accepted]
+    if not unknown:
+        return
+    hints = []
+    for k in unknown:
+        close = [a for a in accepted if a.lower() == k.lower()]
+        close = close or difflib.get_close_matches(k, accepted, n=1, cutoff=0.6)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise TypeError(
+        f"{cls_name}() got an unexpected keyword argument "
+        f"{', '.join(hints)}; it accepts {', '.join(accepted)}."
+    )
+
+
 class AcausalBlockMeta(ABCMeta):
     def __new__(cls, name, bases, dct):
         if "__init__" in dct:
@@ -248,6 +271,7 @@ class AcausalBlockMeta(ABCMeta):
 
             @wraps(orig_init)
             def new_init(self, *args, **kwargs):
+                _check_keywords(name, orig_init, kwargs)
                 orig_init(self, *args, **kwargs)
                 # The outermost __init__ of the class chain returns last, so the
                 # recorded arguments are those of the instantiated class; the

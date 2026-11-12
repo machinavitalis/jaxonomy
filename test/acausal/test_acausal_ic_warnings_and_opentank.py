@@ -47,7 +47,7 @@ def _compile_borderline_rc(*, scale):
     IndexReduction.clear_cache()  # warnings are skipped on a SED cache hit
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=1.0)
+    v = elec.VoltageSource(ev, name="v", v=1.0)
     r = elec.Resistor(ev, name="r", R=10.0)
     c = elec.Capacitor(
         ev, name="c", C=1e-3, initial_voltage=0.0, initial_voltage_fixed=True

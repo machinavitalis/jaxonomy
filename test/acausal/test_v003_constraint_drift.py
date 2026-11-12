@@ -77,7 +77,7 @@ def test_rc_circuit_kcl_drift():
     """Index-1 RC: |i_R - i_C| at every sampled step over t=1000s."""
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=1.0)
+    v = elec.VoltageSource(ev, name="v", v=1.0)
     r = elec.Resistor(ev, name="r", R=10.0)
     c = elec.Capacitor(
         ev, name="c", C=1e-3, initial_voltage=0.0, initial_voltage_fixed=True
@@ -115,7 +115,7 @@ def test_rlc_series_kcl_drift():
     node.  Residual = |i_R - i_C|."""
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=1.0)
+    v = elec.VoltageSource(ev, name="v", v=1.0)
     r = elec.Resistor(ev, name="r", R=1.0)
     l = elec.Inductor(  # noqa: E741
         ev, name="l", L=0.5, initial_current=0.0, initial_current_fixed=True
@@ -157,7 +157,7 @@ def test_two_stage_rc_kcl_drift():
     i_R2 = i_C2 (KCL on the series branch), over t=500s."""
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=1.0)
+    v = elec.VoltageSource(ev, name="v", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=5.0)
     c1 = elec.Capacitor(
         ev, name="c1", C=1e-3, initial_voltage=0.0, initial_voltage_fixed=True

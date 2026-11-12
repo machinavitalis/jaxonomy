@@ -44,7 +44,7 @@ def test_golden_electrical_rc_lowpass():
     Rv, Cv = 1.0, 1.0
     tau_rc = Rv * Cv
 
-    v1 = elec.VoltageSource(ev, name="v1", V=v_s)
+    v1 = elec.VoltageSource(ev, name="v1", v=v_s)
     r1 = elec.Resistor(ev, name="r1", R=Rv)
     c1 = elec.Capacitor(
         ev,

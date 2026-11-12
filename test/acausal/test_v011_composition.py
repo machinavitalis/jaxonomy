@@ -39,7 +39,7 @@ def _build_rc(R=10.0, C=1e-3, V=1.0, vc0=0.0, sys_name="acausal_system"):
     """Compile an RC: V -> R -> C -> ground.  Returns (sys, sensV, sensI)."""
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=V)
+    v = elec.VoltageSource(ev, name="v", v=V)
     r = elec.Resistor(ev, name="r", R=R)
     c = elec.Capacitor(
         ev, name="c", C=C, initial_voltage=vc0, initial_voltage_fixed=True
@@ -231,7 +231,7 @@ def test_outer_param_into_acausal_initial_condition():
     vc0 = Parameter(value=0.25, name="vc0")
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=1.0)
+    v = elec.VoltageSource(ev, name="v", v=1.0)
     r = elec.Resistor(ev, name="r", R=1.0)
     try:
         c = elec.Capacitor(
@@ -288,8 +288,8 @@ def test_two_voltage_sources_in_parallel_raises_clear_error():
     structural error rather than silently succeeding."""
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v1 = elec.VoltageSource(ev, name="v1", V=1.0)
-    v2 = elec.VoltageSource(ev, name="v2", V=2.0)
+    v1 = elec.VoltageSource(ev, name="v1", v=1.0)
+    v2 = elec.VoltageSource(ev, name="v2", v=2.0)
     c = elec.Capacitor(
         ev, name="c", C=1.0, initial_voltage=0.0, initial_voltage_fixed=True
     )
@@ -325,7 +325,7 @@ def test_grad_wrt_acausal_resistor_R():
     V, C_val, T = 1.0, 1.0, 1.0
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=V)
+    v = elec.VoltageSource(ev, name="v", v=V)
     r = elec.Resistor(ev, name="r", R=1.0)
     c = elec.Capacitor(
         ev, name="c", C=C_val,
@@ -393,7 +393,7 @@ def test_end_to_end_acausal_causal_cost_grad():
 
     ev = EqnEnv()
     ad = AcausalDiagram()
-    v = elec.VoltageSource(ev, name="v", V=V)
+    v = elec.VoltageSource(ev, name="v", v=V)
     r = elec.Resistor(ev, name="r", R=R)
     c = elec.Capacitor(
         ev, name="c", C=C_val,

@@ -170,7 +170,7 @@ def test_acausal_dangling_pin_names_diagram():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="bad_circuit")
-    v1 = elec.VoltageSource(ev, name="vs1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="vs1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     # Only one connection -- v1.p and r1.p are both dangling.
     ad.connect(v1, "n", r1, "n")
@@ -271,9 +271,9 @@ def test_t036f_parallel_voltage_sources_names_components():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="parallel_vsrcs")
-    v1 = elec.VoltageSource(ev, name="vs1", V=1.0)
-    v2 = elec.VoltageSource(ev, name="vs2", V=2.0)
-    v3 = elec.VoltageSource(ev, name="vs3", V=3.0)
+    v1 = elec.VoltageSource(ev, name="vs1", v=1.0)
+    v2 = elec.VoltageSource(ev, name="vs2", v=2.0)
+    v3 = elec.VoltageSource(ev, name="vs3", v=3.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     g = elec.Ground(ev, name="gnd")
     ad.connect(v1, "p", v2, "p")
@@ -310,7 +310,7 @@ def test_t036f_two_grounds_names_grounds():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="two_grounds")
-    v1 = elec.VoltageSource(ev, name="vs1", V=1.0)
+    v1 = elec.VoltageSource(ev, name="vs1", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     g1 = elec.Ground(ev, name="gnd1")
     g2 = elec.Ground(ev, name="gnd2")
@@ -355,7 +355,7 @@ def _make_alias_conflict_diagram(mode="conflict", with_third=False):
     ad = AcausalDiagram(name="alias_conflict_test")
     sensor_a = _Conflict(ev, "sensor_a", s1=+1, s2=s2)
     sensor_b = _Conflict(ev, "sensor_b", s1=+1, s2=s2)
-    vs = elec.VoltageSource(ev, name="vs", V=1.0)
+    vs = elec.VoltageSource(ev, name="vs", v=1.0)
     g = elec.Ground(ev, name="gnd")
     ad.connect(vs, "p", sensor_a, "p")
     ad.connect(sensor_a, "n", sensor_b, "p")
@@ -455,7 +455,7 @@ def test_t036f_well_formed_rc_no_likely_cause_section():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="rc")
-    v = elec.VoltageSource(ev, name="vs", V=1.0)
+    v = elec.VoltageSource(ev, name="vs", v=1.0)
     r = elec.Resistor(ev, name="r", R=1.0)
     c = elec.Capacitor(ev, name="c", C=1.0, initial_voltage=0.0)
     g = elec.Ground(ev, name="gnd")
@@ -507,7 +507,7 @@ def test_t036f_cross_component_alias_conflict_named():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="cross_component_test")
-    vs = elec.VoltageSource(ev, name="vs", V=1.0)
+    vs = elec.VoltageSource(ev, name="vs", v=1.0)
     r = elec.Resistor(ev, name="r", R=1.0)
     g = elec.Ground(ev, name="gnd")
     ad.connect(vs, "p", r, "p")
@@ -564,7 +564,7 @@ def test_t036f_cross_component_consistent_no_error():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="cross_component_consistent")
-    vs = elec.VoltageSource(ev, name="vs", V=1.0)
+    vs = elec.VoltageSource(ev, name="vs", v=1.0)
     r = elec.Resistor(ev, name="r", R=1.0)
     g = elec.Ground(ev, name="gnd")
     ad.connect(vs, "p", r, "p")
@@ -602,7 +602,7 @@ def test_t036f_cross_component_different_aliasee_no_error():
 
     ev = EqnEnv()
     ad = AcausalDiagram(name="cross_component_distinct")
-    vs = elec.VoltageSource(ev, name="vs", V=1.0)
+    vs = elec.VoltageSource(ev, name="vs", v=1.0)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     r2 = elec.Resistor(ev, name="r2", R=2.0)
     g = elec.Ground(ev, name="gnd")

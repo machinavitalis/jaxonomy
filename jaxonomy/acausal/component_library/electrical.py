@@ -435,7 +435,6 @@ class CurrentSource(ElecTwoPin):
         name=None,
         i=1.0,  # noqa
         enable_current_port=False,
-        **kwargs,
     ):
         # NOTE: CurrentSource uses the Modelica passive-sign convention.
         # Eq(self.Ip.s, i.s) sets the current flowing INTO cs.p equal to i.
@@ -991,7 +990,7 @@ class VoltageSource(ElecTwoPin):
             value is from 'v'.
     """
 
-    def __init__(self, ev, name=None, v=1.0, enable_voltage_port=False, **kwargs):
+    def __init__(self, ev, name=None, v=1.0, enable_voltage_port=False):
         self.name = self.__class__.__name__ if name is None else name
         super().__init__(ev, self.name)
 
