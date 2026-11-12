@@ -385,8 +385,9 @@ acausal layer ship in the core install.
   "Testing" — the canonical list. Consult it before debugging a red test.
 - The library's capabilities are enumerated under "Scope — what
   Jaxonomy owns" above; the published gap list is `/KNOWN_GAPS.md`.
-- Not yet shipped: hierarchical state machines, `ForLoop` / `WhileLoop`
-  container blocks, fully implicit DAE solver (DEC-027 rejects the last).
+- Not yet shipped: a fully implicit DAE solver (DEC-027 rejects it).
+  Hierarchical state machines (`add_state(parent=...)`, C-041) and the
+  `ForLoop` / `WhileLoop` containers have shipped.
 - Current priorities emphasize correctness guarantees (determinism,
   precision, gradient correctness, conservation laws) and performance
   characterization over capability expansion.
