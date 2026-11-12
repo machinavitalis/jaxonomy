@@ -67,6 +67,7 @@ from .results_recorder import (
     fixed_results_grid_spec,
 )
 from .early_stop import EventStats, report_early_stop, stop_facts
+from .sliding_mode import make_sliding_modes
 from ..backend._jax.ode_solver_impl import track_last_finite
 
 # T-137: modest floor for the auto-sized time-series recording buffer. The old
@@ -1443,6 +1444,9 @@ def simulate(
     # dropped on the way. Host-side, once, from facts the kernel returned
     # (skipped when traced, e.g. under an outer jit or vmap).
     early_stop = report_early_stop(system, options, t_span, final_context, stop)
+    sliding = sim._sliding.records(stop.get("sliding")) if sim._sliding else None
+    if sliding is None and getattr(options, "sliding_mode", False):
+        sliding = ()
 
     # T-138 — decimated-recording diagnostic.  When the recording buffer
     # filled, the JAX backend now degrades to uniform decimation (keep
@@ -1699,6 +1703,7 @@ def simulate(
         dae_drift_trace=dae_drift_trace,
         event_times=event_times,
         early_stop=early_stop,
+        sliding=sliding,
         units=recorded_signal_units(options.recorded_signals) if outputs is not None else None,
         timings=clock.finish(),
     )
@@ -2068,6 +2073,8 @@ class Simulator:
         self.zeno_recovery_period = getattr(
             options, "zeno_recovery_period", 10,
         )
+        # Opt-in sliding motion of chattering switches (``sliding_mode``).
+        self._sliding = make_sliding_modes(system, options)
         # T-027a-followup-vector-tprev: count zero-crossing events at
         # construction time so ``initialize`` can allocate per-event
         # ``zeno_tprev`` / ``zeno_active`` vectors of the correct shape.
@@ -2354,6 +2361,7 @@ class Simulator:
             None if self.enable_autodiff
             else EventStats.initial(self.n_zero_crossing_events)
         )
+        sliding = self._sliding.initial() if self._sliding is not None else None
 
         # T-027a-followup-vector-tprev: when simulator-level Zeno
         # protection is enabled, allocate per-event ``zeno_tprev`` /
@@ -2394,6 +2402,7 @@ class Simulator:
                 zeno_frozen_steps=zeno_frozen_steps,
                 zeno_recovery_just_cleared=zeno_recovery_just_cleared,
                 event_stats=event_stats,
+                sliding=sliding,
             )
 
         return SimulatorState(
@@ -2404,6 +2413,7 @@ class Simulator:
             results_data=results_data,
             ode_solver_state=self.ode_solver.initialize(context),
             event_stats=event_stats,
+            sliding=sliding,
         )
 
 
@@ -2419,6 +2429,7 @@ class Simulator:
         zc_events: EventCollection,
         recovery_just_cleared=None,
         prior_zeno_active=None,
+        sliding=None,
     ) -> tuple[bool, ODESolverState, ContextBase, ResultsData, EventCollection]:
         """Guarded ODE integration.
 
@@ -2462,6 +2473,17 @@ class Simulator:
         # signature `func(y, t)`.
         def _func(y, t):
             return func(y, t, context)
+
+        if sliding is not None:
+            # Sliding switches move with their blended vector field; the
+            # solver's stored derivative is refreshed to match.
+            unravel = self._sliding.unravel(context)
+            _func = self._sliding.rhs(func, unravel, context, sliding)
+            ctx_major = context
+            solver_state = dataclasses.replace(
+                solver_state,
+                f=_func(solver_state.y, solver_state.t).astype(solver_state.f.dtype),
+            )
 
         def _localize_zc_minor(
             solver_state, context_t0, context_tf, zc_events, results_data
@@ -2588,6 +2610,10 @@ class Simulator:
                 zc_events = self._mask_triggered_for_active_latch(
                     zc_events, prior_zeno_active,
                 )
+            if sliding is not None:
+                zc_events = self._mask_triggered_for_active_latch(
+                    zc_events, self._sliding.event_mask(sliding),
+                )
 
             triggered = zc_events.has_triggered
 
@@ -2604,6 +2630,19 @@ class Simulator:
                     results_data, context_t0, step_state, t_end, tf, triggered,
                 )
 
+            if sliding is not None:
+                # End the major step where a sliding switch must be released.
+                leave = self._sliding.must_leave(
+                    func, unravel, solver_state.y, solver_state.t, ctx_major, sliding
+                )
+                solver_state, context = backend.cond(
+                    leave & ~triggered,
+                    partial(self._sliding.localize_release, func, unravel, solver,
+                            n_bisect=self.zc_bisection_loop_count),
+                    lambda s, c, _: (s, c),
+                    solver_state, context, sliding,
+                )
+                triggered = triggered | leave
             return (triggered, solver_state, context, results_data, zc_events)
 
         def _cond_fun(carry):
@@ -2676,7 +2715,7 @@ class Simulator:
             # equivalent default-off path is preserved.
             rjc = cdata.recovery_just_cleared
             pza = cdata.prior_zeno_active
-            if rjc is None and pza is None:
+            if rjc is None and pza is None and cdata.sliding is None:
                 (
                     triggered,
                     solver_state,
@@ -2705,6 +2744,7 @@ class Simulator:
                     zc_events,
                     recovery_just_cleared=rjc,
                     prior_zeno_active=pza,
+                    sliding=cdata.sliding,
                 )
 
             context = context.with_time(solver_state.t)
@@ -3422,6 +3462,12 @@ class Simulator:
             context, timed_events
         )
         logger.debug("Terminate early after discrete update: %s", terminate_early)
+        sliding = sim_state.sliding
+        if sliding is not None:
+            t_step0 = context.time
+            context, sliding = self._sliding.begin_step(
+                self.ode_solver.flat_ode_rhs, context, sliding
+            )
 
         # T-113-followup-event-reprojection: project the post-reset state
         # back onto the constraint manifold *before* continuous integration
@@ -3567,6 +3613,7 @@ class Simulator:
             recovery_just_cleared=prior_recovery_just_cleared,
             per_event_triggered=per_event_triggered_initial,
             prior_zeno_active=prior_zeno_active,
+            sliding=sliding,
         )
         cdata = backend.cond(
             (self.has_terminal_events & cdata.terminate_early),
@@ -3589,6 +3636,11 @@ class Simulator:
         event_stats = sim_state.event_stats
         if event_stats is not None:
             event_stats = event_stats.update(cdata.per_event_triggered, context.time)
+        if sliding is not None:
+            sliding = self._sliding.end_step(
+                self.ode_solver.flat_ode_rhs, context, sliding,
+                cdata.per_event_triggered, t_step0,
+            )
 
         # Determine the reason why the major step ended.  Did a zero-crossing
         # trigger, did a timed event trigger, neither, or both?
@@ -3907,6 +3959,7 @@ class Simulator:
             zeno_frozen_steps=zeno_frozen_steps,
             zeno_recovery_just_cleared=zeno_recovery_just_cleared,
             event_stats=event_stats,
+            sliding=sliding,
         )
 
     # This method is marked private because it will be wrapped with a custom autodiff
@@ -3998,6 +4051,7 @@ class Simulator:
             zeno_frozen_steps=sim_state.zeno_frozen_steps,
             zeno_recovery_just_cleared=sim_state.zeno_recovery_just_cleared,
             event_stats=sim_state.event_stats,
+            sliding=sim_state.sliding,
         )
 
         logger.debug(

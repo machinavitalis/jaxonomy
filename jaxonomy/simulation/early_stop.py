@@ -143,6 +143,7 @@ def stop_facts(sim_state) -> dict:
         "y_finite": getattr(solver_state, "y_finite", None),
         "t_finite": getattr(solver_state, "t_finite", None),
         "event_stats": sim_state.event_stats,
+        "sliding": sim_state.sliding,
     }
 
 
@@ -398,14 +399,48 @@ def _window(b) -> str:
     return f"{b.count} zero-crossings in {b.last - b.first:.3g} s from t={_fmt(b.first)}"
 
 
+def _switch_blocks(system) -> set:
+    """Blocks with a relay-type switch, which ``sliding_mode`` can hold on
+    its switching surface."""
+    from .sliding_mode import find_switch_pairs
+
+    try:
+        return {p.block for p in find_switch_pairs(system)}
+    except Exception:
+        return set()
+
+
+def _slid_blocks(system, facts) -> set:
+    """Blocks the run held on their switching surface."""
+    from .sliding_mode import find_switch_pairs
+
+    state = facts.get("sliding")
+    if state is None:
+        return set()
+    entries = np.asarray(state.entries)
+    return {
+        p.block for i, p in enumerate(find_switch_pairs(system))
+        if i < entries.size and entries[i] > 0
+    }
+
+
 def _remedy(system, options, bursts) -> str:
     tips = []
+    if not getattr(options, "sliding_mode", False) and any(
+        b.block in _switch_blocks(system) for b in bursts
+    ):
+        tips.append(
+            "set SimulatorOptions(sliding_mode=True) (the switch then follows "
+            "the sliding motion its switching averages to)"
+        )
     if any(_is_relay(system, b.block) for b in bursts):
         tips.append(
             "give the relay hysteresis (on_threshold above off_threshold)"
         )
     if not getattr(options, "zeno_protection_enabled", False):
         tips.append("set SimulatorOptions(zeno_protection_enabled=True)")
+    if len(tips) > 2:
+        return ", ".join(tips[:-1]) + ", or " + tips[-1]
     return " or ".join(tips)
 
 
@@ -497,7 +532,12 @@ def diagnose(
         )
 
     if final_context is not None and bursts:
-        stuck = _inconsistent_modes(system, final_context, bursts, tf - t0)
+        slid = _slid_blocks(system, facts)
+        stuck = [
+            (name, g) for name, g in
+            _inconsistent_modes(system, final_context, bursts, tf - t0)
+            if name not in slid
+        ]
         if stuck:
             blocks = tuple(dict.fromkeys(name for name, _ in stuck))
             per_block = {b.block: b for b in _per_block(bursts)}
@@ -519,6 +559,13 @@ def diagnose(
                 msg += (
                     " A zero-hysteresis relay in a feedback loop chatters; give "
                     "it hysteresis (on_threshold above off_threshold)."
+                )
+            if not getattr(options, "sliding_mode", False) and (
+                set(blocks) & _switch_blocks(system)
+            ):
+                msg += (
+                    " To follow the sliding motion the switching averages to, "
+                    "set SimulatorOptions(sliding_mode=True)."
                 )
             return EarlyStop(
                 "switching", last, tf, blocks, events=bursts, message=msg

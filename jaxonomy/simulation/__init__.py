@@ -52,6 +52,7 @@ from .provenance import (
     ResultsWithProvenance,
     verify_manifest,
 )
+from .sliding_mode import SlidingMode
 from .seeding import (
     derive_block_seed,
     member_seed,
@@ -105,6 +106,7 @@ __all__ = [
     "SimulateTimings",
     "SimulationResults",
     "simulate",
+    "SlidingMode",
     "simulate_batch",
     "simulate_distributed",
     "simulate_cloud",

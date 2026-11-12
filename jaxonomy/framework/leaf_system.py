@@ -268,6 +268,10 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
         # own guard function and, optionally, reset map, start mode, and end mode.
         # These can be created using the `declare_zero_crossing` method.
         self._zero_crossing_events: List[ZeroCrossingEvent] = []
+        # ``(event index, start mode, end mode)`` of the transitions that only
+        # change the mode (no reset map): a relay-type switch the simulator
+        # can hold on its switching surface (``SimulatorOptions.sliding_mode``).
+        self._mode_switches: List[Tuple[int, int, int]] = []
 
         # T-115-followup-saturate-rate-classification: count only ZC events
         # that have *behavioral* side effects (a user-supplied ``reset_map``
@@ -1684,6 +1688,8 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
             if start_mode not in self.transition_map:
                 self.transition_map[start_mode] = []
             self.transition_map[start_mode].append((event_index, event))
+            if reset_map is None and _zeno_companion is None and not terminal:
+                self._mode_switches.append((event_index, start_mode, end_mode))
 
         # T-027: register the companion `_exit_zeno` event AFTER the main event
         # so the slot index is finalized first.

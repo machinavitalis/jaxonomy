@@ -127,6 +127,9 @@ class ContinuousIntervalData(NamedTuple):
     # behaviour where every active trigger terminates the ODE step.
     prior_zeno_active: Any = None
 
+    # ``sliding_mode.SlidingState`` when ``SimulatorOptions.sliding_mode``.
+    sliding: Any = None
+
 
 # Internal data structure to carry through the main simulation loop
 class SimulatorState(NamedTuple):
@@ -181,6 +184,9 @@ class SimulatorState(NamedTuple):
     # major steps taken, for the early-stop report (``early_stop.EventStats``).
     # ``None`` under the reverse-mode adjoint and for states built elsewhere.
     event_stats: Any = None
+    # Which switches slide (``sliding_mode.SlidingState``); ``None`` unless
+    # ``SimulatorOptions.sliding_mode``.
+    sliding: Any = None
 
 
 # Container for options related to the Simulator class.
@@ -553,6 +559,16 @@ class SimulatorOptions:
     zeno_tolerance: float = 1e-6
     zeno_recovery_period: int = 10
 
+    # Hold a chattering relay-type switch (two transitions that only change
+    # a block's mode, as a ``Relay``'s) on its switching surface with
+    # Filippov's sliding motion: the convex combination of its two modes'
+    # vector fields that keeps the guard at zero. A switch slides from a
+    # switching where both fields point at its surface and its two guards
+    # share it (no hysteresis), and is released when that stops holding.
+    # Each switch that slid is listed on ``SimulationResults.sliding``. See
+    # :mod:`jaxonomy.simulation.sliding_mode`. Not with ``enable_autodiff``.
+    sliding_mode: bool = False
+
     # T-013a: opt-in per-signal timestamp capture.  The recording pipeline
     # stores every recorded signal at every major step (legacy global-vector
     # behaviour).  When ``per_signal_timestamps=True``, an out-of-JIT post-
@@ -843,6 +859,12 @@ class SimulationResults(NamedTuple):
     # parameter units, carried through the diagram by
     # ``propagate_diagram_units``.  ``None`` when nothing was recorded.
     units: Optional[dict] = None
+
+    # The switches held on their switching surface under
+    # ``SimulatorOptions(sliding_mode=True)``: a tuple of
+    # :class:`~jaxonomy.simulation.sliding_mode.SlidingMode` records (empty
+    # when none slid); ``None`` when the option is off.
+    sliding: Optional[tuple] = None
 
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.
