@@ -11,10 +11,13 @@ path previously had no unit test — which is how the mismatch shipped.
 """
 
 import types
+import warnings
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
+import jaxonomy
 from jaxonomy.library import (
     LTISystem,
     LTISystemDiscrete,
@@ -120,3 +123,113 @@ def test_discrete_model_dt_mismatch_raises():
     model = LinearizedSystem(_A_D, _B_D, np.eye(2), np.zeros((2, 1)), {}, dt=0.05)
     with pytest.raises(ValueError, match="discrete-time with dt"):
         LinearDiscreteTimeMPC(model, **_mpc_args())
+
+
+# ---------------------------------------------------------------------------
+# Infeasible QPs. The terminal state is pinned to the reference by an
+# equality, so from 100 m away no force within +-1 N reaches the origin in
+# one horizon (1 s): the QP is primal infeasible.
+# ---------------------------------------------------------------------------
+
+_FAR = np.array([100.0, 0.0])
+_NEAR = np.array([0.1, 0.0])  # reachable within the horizon at |u| <= 1
+
+
+def _bounded_mpc(**kwargs):
+    plant = LTISystem(_A_C, _B_C, np.eye(2), np.zeros((2, 1)))
+    return LinearDiscreteTimeMPC(
+        plant, np.eye(2), np.eye(1), 10, _DT, np.zeros(2), lbu=-1.0, ubu=1.0,
+        name="mpc", **kwargs,
+    )
+
+
+def _eval_outputs(mpc, x0):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with mpc.input_ports[0].fixed(jnp.asarray(x0)):
+            ctx = mpc.create_context()
+            u = mpc.output_ports[0].eval(ctx)
+            status = mpc.output_ports[1].eval(ctx)
+    ours = [w for w in caught if "LinearDiscreteTimeMPC" in str(w.message)]
+    return np.asarray(u), int(status), ours
+
+
+def test_infeasible_qp_keeps_command_within_bounds():
+    mpc = _bounded_mpc()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with mpc.input_ports[0].fixed(jnp.asarray(_FAR)):
+            u = mpc.output_ports[0].eval(mpc.create_context())
+    assert abs(float(u[0])) <= 1.0, float(u[0])
+
+
+def test_infeasible_qp_warns_naming_block_and_time():
+    _, _, ours = _eval_outputs(_bounded_mpc(), _FAR)
+    assert ours, "an infeasible solve must warn"
+    msg = str(ours[0].message)
+    assert "'mpc'" in msg and "t=0" in msg and "infeasible" in msg, msg
+
+
+def test_status_port_reports_infeasible_and_solved():
+    mpc = _bounded_mpc()
+    u, status, _ = _eval_outputs(mpc, _FAR)
+    assert status == LinearDiscreteTimeMPC.STATUS_INFEASIBLE
+    u, status, ours = _eval_outputs(_bounded_mpc(), _NEAR)
+    assert status == LinearDiscreteTimeMPC.STATUS_SOLVED
+    assert not ours
+    assert -1.0 <= float(u[0]) <= 1.0
+
+
+def _closed_loop(x0, t_end, **kwargs):
+    builder = jaxonomy.DiagramBuilder()
+    plant = builder.add(
+        LTISystem(_A_C, _B_C, np.eye(2), np.zeros((2, 1)),
+                  initialize_states=x0, name="plant")
+    )
+    mpc = builder.add(_bounded_mpc(**kwargs))
+    builder.connect(plant.output_ports[0], mpc.input_ports[0])
+    builder.connect(mpc.output_ports[0], plant.input_ports[0])
+    diagram = builder.build()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = jaxonomy.simulate(
+            diagram, diagram.create_context(), (0.0, t_end),
+            recorded_signals={"u": mpc.output_ports[0], "status": mpc.output_ports[1]},
+        )
+    ours = [str(w.message) for w in caught if "LinearDiscreteTimeMPC" in str(w.message)]
+    return res, ours
+
+
+def test_infeasible_closed_loop_stays_in_bounds_and_records_status():
+    # Under simulate the solve runs in a host callback inside jit; the
+    # command, the status port and the warning must all hold there too.
+    res, ours = _closed_loop(_FAR, 0.3)
+    u = np.asarray(res.outputs["u"])
+    status = np.asarray(res.outputs["status"])
+    assert np.all(np.abs(u) <= 1.0), u
+    assert np.all(status == LinearDiscreteTimeMPC.STATUS_INFEASIBLE), status
+    assert any("t=0.2" in m for m in ours), ours
+
+
+def test_soft_terminal_weight_recovers_far_start():
+    # Opt-in: the terminal equality becomes a terminal cost, so the QP stays
+    # feasible and the best admissible command pushes toward the origin.
+    res, ours = _closed_loop(_FAR, 0.3, soft_terminal_weight=100.0)
+    u = np.asarray(res.outputs["u"])
+    status = np.asarray(res.outputs["status"])
+    assert not ours
+    assert np.all(status == LinearDiscreteTimeMPC.STATUS_SOLVED), status
+    np.testing.assert_allclose(u, -1.0, atol=1e-6)
+
+
+def test_soft_terminal_weight_keeps_hard_default():
+    # The default formulation is unchanged: a feasible start gives the same
+    # command as before, and the soft option moves it.
+    hard = _bounded_mpc()
+    soft = _bounded_mpc(soft_terminal_weight=1.0)
+    u_hard, s_hard, _ = _eval_outputs(hard, _NEAR)
+    u_soft, s_soft, _ = _eval_outputs(soft, _NEAR)
+    assert s_hard == s_soft == LinearDiscreteTimeMPC.STATUS_SOLVED
+    z = np.asarray(_bounded_mpc()._np_solve(0.0, None, _NEAR))
+    np.testing.assert_allclose(u_hard, np.clip(z[2:3], -1.0, 1.0), atol=1e-9)
+    assert abs(float(u_hard[0]) - float(u_soft[0])) > 1e-3
