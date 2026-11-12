@@ -297,29 +297,25 @@ def propagate_diagram_units(diagram, *, overwrite: bool = False) -> int:
     if not isinstance(diagram, Diagram):
         return 0
 
-    # Conn lookup: input port → driving output port.  Locators in
-    # Diagram.connection_map are ``(system, port_index)`` pairs (the
-    # full SystemBase object, not just its id).
+    # Leaf-level wiring: a connection through a subsystem's exported ports
+    # resolves to the leaf ports on either side, so units cross subsystem
+    # boundaries in both directions.
+    from .flatten import leaf_connections
+
+    feeds = {
+        (in_sys.system_id, in_idx): out_sys.output_ports[out_idx]
+        for (in_sys, in_idx), (out_sys, out_idx) in leaf_connections(diagram)
+        if out_idx < len(out_sys.output_ports)
+    }
+
     def _source_for(input_port):
-        """Return the output Port driving ``input_port``, or None if
-        the input is unconnected (e.g. an exported diagram input)."""
-        sys = input_port.system
-        parent = _find_parent_diagram(diagram, sys)
-        if parent is None:
-            return None
-        conn_map = getattr(parent, "connection_map", None)
-        if conn_map is None:
-            return None
-        loc_in = (sys, input_port.index)
-        out_loc = conn_map.get(loc_in)
-        if out_loc is None:
-            return None
-        src_sys, src_idx = out_loc
-        if src_idx >= len(src_sys.output_ports):
-            return None
-        return src_sys.output_ports[src_idx]
+        """The leaf output port driving ``input_port``, or None if it is
+        unconnected (e.g. an exported input of the root diagram)."""
+        return feeds.get((input_port.system.system_id, input_port.index))
 
     stamped_count = 0
+    # Where each propagated unit was declared: id(port) -> "block.port".
+    declared_at: dict = {}
     # Fixed-point iteration. Bounded by the diagram size so a
     # pathological case can't loop forever; in practice 2-3 passes
     # suffice for any reasonable signal flow.
@@ -330,17 +326,19 @@ def propagate_diagram_units(diagram, *, overwrite: bool = False) -> int:
             rule = get_unit_rule(type(leaf).__name__)
             if rule is None:
                 continue
-            input_units: list[Optional[Unit]] = []
-            for ip in leaf.input_ports:
-                src = _source_for(ip)
-                input_units.append(getattr(src, "units", None) if src is not None else None)
+            sources = [_source_for(ip) for ip in leaf.input_ports]
+            input_units: list[Optional[Unit]] = [
+                getattr(src, "units", None) if src is not None else None
+                for src in sources
+            ]
             params = _block_params_for_units(leaf)
             try:
                 new_unit = rule(input_units, params)
-            except UnitMismatchError:
-                raise
+            except UnitMismatchError as exc:
+                raise _locate_mismatch(leaf, sources, input_units, exc, declared_at) from None
             if new_unit is None:
                 continue
+            first = next((src for src, u in zip(sources, input_units) if u is not None), None)
             for op in leaf.output_ports:
                 existing = getattr(op, "units", None)
                 if existing is not None and not overwrite:
@@ -348,11 +346,78 @@ def propagate_diagram_units(diagram, *, overwrite: bool = False) -> int:
                 if existing == new_unit and existing is not None:
                     continue
                 op.units = new_unit
+                if first is not None:
+                    declared_at[id(op)] = declared_at.get(id(first), _port_label(first))
                 stamped_count += 1
                 changed = True
         if not changed:
             break
+    _stamp_exported_ports(diagram, feeds, overwrite)
     return stamped_count
+
+
+def _port_label(port) -> str:
+    return f"{'.'.join(port.system.name_path)}.{port.name}"
+
+
+def _locate_mismatch(leaf, sources, input_units, exc, declared_at=None):
+    """Re-raise a rule's mismatch naming both conflicting input ports, the
+    ports driving them and where each unit was declared, located on
+    ``leaf``."""
+    from .units import are_units_compatible
+
+    typed = [i for i, u in enumerate(input_units) if u is not None]
+    first = typed[0] if typed else None
+    other = next(
+        (j for j in typed[1:] if not are_units_compatible(input_units[first], input_units[j])),
+        None,
+    )
+    if first is None or other is None:
+        return UnitMismatchError(str(exc.message or exc), system=leaf)
+
+    def _side(i):
+        ip = leaf.input_ports[i]
+        src = sources[i]
+        via = ""
+        if src is not None:
+            origin = (declared_at or {}).get(id(src))
+            via = f" (from {_port_label(src)}" + (
+                f", declared at {origin})" if origin else ")"
+            )
+        return f"{_port_label(ip)}{via} has units {resolve_unit(input_units[i])!r}"
+
+    return UnitMismatchError(
+        f"Unit mismatch at {type(leaf).__name__} '{'.'.join(leaf.name_path)}': "
+        f"{_side(first)} but {_side(other)}",
+        system=leaf,
+        port_index=other,
+        port_direction="in",
+    )
+
+
+def _stamp_exported_ports(diagram, feeds, overwrite):
+    """Carry propagated units onto every subsystem's exported ports, so
+    ``subsystem.output_ports[i].units`` reads what its inner port carries."""
+    from .diagram import Diagram
+    from .flatten import _resolve_input_locator, _resolve_output_locator
+
+    for node in diagram.nodes:
+        if not isinstance(node, Diagram):
+            continue
+        for loc, idx in node._output_port_map.items():
+            leaf, port_index = _resolve_output_locator(node, loc)
+            unit = getattr(leaf.output_ports[port_index], "units", None)
+            port = node.output_ports[idx]
+            if unit is not None and (overwrite or getattr(port, "units", None) is None):
+                port.units = unit
+        for loc, idx in node._input_port_map.items():
+            for leaf, port_index in _resolve_input_locator(node, loc):
+                src = feeds.get((leaf.system_id, port_index))
+                unit = getattr(src, "units", None)
+                port = node.input_ports[idx]
+                if unit is not None and (overwrite or getattr(port, "units", None) is None):
+                    port.units = unit
+        _stamp_exported_ports(node, feeds, overwrite)
 
 
 def _iter_leaves(diagram):
@@ -366,28 +431,6 @@ def _iter_leaves(diagram):
             yield from _iter_leaves(node)
         else:
             yield node
-
-
-def _find_parent_diagram(root, system):
-    """Return the immediate parent Diagram of ``system`` within
-    ``root``, or ``None`` if ``system`` is not in the tree.
-
-    Walks the diagram tree depth-first. O(N) per call; called once per
-    input port so total cost is O(N · in-degree), fine for diagrams
-    of realistic size.
-    """
-    from .diagram import Diagram
-
-    if not isinstance(root, Diagram):
-        return None
-    for node in root.nodes:
-        if node is system:
-            return root
-        if isinstance(node, Diagram):
-            found = _find_parent_diagram(node, system)
-            if found is not None:
-                return found
-    return None
 
 
 def _block_params_for_units(block) -> dict:
