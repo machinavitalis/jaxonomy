@@ -194,7 +194,11 @@ notebooks — prefer those over guessing an API.
   `numpy.random`, so two runs differ. Pass `seed=N` to `simulate` to fix every
   such block from one integer (`simulate(..., seed=7)`: same `N`, same
   bits), or `require_seed=True` to refuse a run that is not fixed. A block
-  given its own `seed=` keeps it.
+  given its own `seed=` keeps it, unless it was built with
+  `fold_in_batch_index=True`. `simulate_batch(..., seed=N)` runs member `i`
+  with `member_seed(N, i)`, so `simulate(diagram.with_parameters(row), ...,
+  seed=res.seeds[i])` replays row `i`; `res.parameters` holds each row's
+  swept values, and `estimate_batch_cost(...)` prices a batch before it runs.
 
 ## Common pitfalls & idioms
 
@@ -229,7 +233,10 @@ Hard-won usage tips (harvested from prior consumer sessions):
 - **Long / stiff / multi-rate runs:** bump `SimulatorOptions(buffer_length=...)`
   (the recorder silently truncates to the *tail* when its ring buffer fills) and
   use `ode_solver_method="bdf"` for stiff fast+slow coupling (the explicit
-  default collapses its step size).
+  default collapses its step size; `results.early_stop.collapse` names the
+  window, state and cause, and `step_size_profile(system, context, t_span)`
+  returns every step to plot). A zero-hysteresis `Relay` in a feedback loop
+  chatters: `SimulatorOptions(sliding_mode=True)` follows its sliding motion.
 - **Stateful feedback controller as a LeafSystem:** declare integrator state
   with `declare_continuous_state(..., ode=cb, requires_inputs=True)` and the
   command with `declare_output_port(..., requires_inputs=True,

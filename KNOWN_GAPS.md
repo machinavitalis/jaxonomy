@@ -179,8 +179,9 @@ Each entry has the same shape:
   otherwise (`test/simulation/test_auto_solver_stiffness.py`)
 - **What doesn't**: no switching during a run, so a model that becomes
   stiff later keeps Dopri5; above 200 continuous states the estimate is
-  skipped and Dopri5 is used. `simulate_batch` and a `Simulator` built by
-  hand keep the mass-matrix rule
+  skipped and Dopri5 is used. `simulate_batch` decides once for all its
+  members, from member 0; a `Simulator` built by hand keeps the
+  mass-matrix rule
 - **Workaround**: set `ode_solver_method="bdf"` for a model known to be
   stiff
 
@@ -190,8 +191,10 @@ Each entry has the same shape:
 - **Status**: known limitation
 - **What works**: a `simulate` call reports a solver that cannot advance,
   a state that goes non-finite, a major-step budget that runs out, and
-  a chattering switch left frozen or dropped
-  (`test/simulation/test_early_stop_report.py`)
+  a chattering switch left frozen or dropped, steps accepted at
+  `min_minor_step_size` above tolerance, and a window where the steps
+  collapsed (`test/simulation/test_early_stop_report.py`,
+  `test/simulation/test_step_collapse_report.py`)
 - **What doesn't**: inside an outer `jax.jit`, `jax.vmap` or `jax.grad`
   the run's facts are traced values, so no report is made; neither do
   the vectorized paths of `simulate_batch` (its per-element loop, which
@@ -275,12 +278,21 @@ Each entry has the same shape:
   semantics (DEC-026); guards, resets, transitions; hierarchical states
   through `add_state(parent=...)`: a transition into a composite state
   descends to its initial child, and one that crosses a composite's
-  boundary runs its entry or exit actions
+  boundary runs its entry or exit actions; in zero-crossing time a
+  state's exits are tested when it is entered, as in Stateflow, and the
+  chart passes through several states in one instant, at most
+  `MAX_TRANSITIONS_PER_INSTANT` (1000) transitions, a loop that never
+  settles raising an error that names its states
+  (`test/library/test_state_machine_guards_on_entry.py`)
   (`test/framework/test_hierarchical_sm_simulation.py`,
   `test/framework/test_hierarchical_sm.py`)
 - **What doesn't**: orthogonal (parallel) regions, history states, and
   events or messages between state machines (they communicate through
-  signals only)
+  signals only); a periodic chart (`time_mode="discrete"`) takes one
+  transition per update; a zero-crossing chart's chain is traced as a
+  1000-step loop for every event when the run is differentiated, and
+  its loop check is a host callback, so `with_parameters` copies of a
+  diagram holding one compile their own kernel
 
 ### JSON model documents — what does not round-trip or load strictly
 
@@ -288,13 +300,13 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 137 of the 145 registered kinds round-trip through
+  registry, and 145 of the 153 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 128 kinds (a `StateMachine` whose guards and
+  deterministic; the strict loader accepts 136 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 17
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`)
@@ -322,6 +334,12 @@ Each entry has the same shape:
     `acausal.electrical.BLDC`), the `core.CustomLeafSystem` fallback, the
     Kalman filters built from Python callables, a `ModelicaFMU` built with
     pythonfmu (one instance per process), `PyTwin` and `QuanserHAL`
+  - a container block (`EnabledSubsystem`, `TriggeredSubsystem`,
+    `ZeroCrossingTriggeredSubsystem`) exports only with a stateless
+    `Diagram` as its submodel; one built from a Python callable or with
+    `state_dynamics` raises `ContainerExportError`.
+    `FiniteHorizonLinearQuadraticRegulator`, built from a plant and cost
+    callables, has no kind
   - the MCP tools (`validate_model`, `run_simulation`, ...) load
     documents with `load_model`, which runs code from the document;
     `list_blocks` lists the kinds `load_model_strict` accepts
@@ -358,15 +376,19 @@ Each entry has the same shape:
   draw from `numpy.random`
   (`test/simulation/test_job_seed.py`, `test/determinism/`)
 - **What doesn't**:
-  - `simulate_batch`, `simulate_distributed` and `Simulator.advance_to`
-    take no `seed`; `seed_context(system, context, seed)` seeds a context
-    for them
+  - `simulate_distributed` and `Simulator.advance_to` take no `seed`;
+    `seed_context(system, context, seed)` seeds a context for them.
+    `simulate_distributed` and `FastRestartSimulator.run_batch` fold the
+    vmap index into a `fold_in_batch_index` block's draws, so their
+    members are not replayable by `simulate` and differ from
+    `simulate_batch`'s
   - the initial weights of an `MLP` block built without `seed` or
     `file_name` are drawn from `numpy.random` when the block is built, so
     the job seed does not reach them and `require_seed` does not refuse
     them
   - a block seeded by its author keeps its seed whatever the job seed
-    is, and `PRBSLFSR` (default seed 1) is always seeded
+    is, unless it was built with `fold_in_batch_index=True`, and
+    `PRBSLFSR` (default seed 1) is always seeded
   - a block's id for the derivation is its model-document id where it has
     one, otherwise the id the exporter would write; a diagram built in
     Python with reference submodels draws other streams than its exported
@@ -399,6 +421,114 @@ Each entry has the same shape:
   though rows between events use the cubic Hermite
 - **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
   `max_minor_step_size`
+
+### Units — scope
+
+- **Area**: `propagate_diagram_units`, `SimulationResults.units`,
+  `SystemBase.parameter_table()`
+- **Status**: partial
+- **What works**: units carried through `Adder`, `Gain`, `Product`,
+  `Reciprocal`, the continuous and discrete integrators and derivatives
+  and the pass-through blocks, across subsystem ports, from declared port
+  units and `Parameter` units, in both directions
+  (`test/units/test_units_on_results_and_parameters.py`)
+- **What doesn't**: other blocks (LTI systems, PIDs, transfer functions,
+  lookup tables, MuJoCo, custom blocks) pass no unit unless their ports
+  declare one; acausal sensor outputs carry none; an undeclared `Gain`
+  off a feedback loop is taken as a pure number; `BatchSimulationResults`
+  has no units; units set by hand after a diagram's first `simulate` need
+  an explicit `propagate_diagram_units` call
+- **Workaround**: declare units on those blocks' ports or parameters
+
+### Rate-transition check — scope
+
+- **Area**: `DiagramBuilder(auto_insert_rate_transitions=True)`,
+  `detect_rate_mismatches`, `SimulatorOptions(check_rate_transitions=...)`
+- **Status**: partial
+- **What works**: every discrete-rate crossing between a diagram's direct
+  children, periods set in `initialize()` and crossings through memoryless
+  blocks included, is reported and bridged, for every library block with a
+  period (`test/framework/test_diagram_builder_rate_transitions.py`)
+- **What doesn't**: a crossing at a sub-diagram boundary is not seen; a
+  discrete block wired straight into a continuous one fails the strict
+  check even when every discrete crossing is bridged; auto-inserted
+  bridges are zero-order holds, never `hold="foh"`
+- **Workaround**: place a `RateTransition` by hand at a sub-diagram
+  boundary or where a first-order hold is wanted
+
+### Validation scoring — scope
+
+- **Area**: `jaxonomy.optimization.free_run`, `whiteness_test`
+- **Status**: known limitation
+- **What works**: fit percentage per channel, a free run from an initial
+  state fitted to the start of a uniformly sampled record, and the
+  residual autocorrelation and Ljung–Box test
+  (`test/optimization/test_validation.py`)
+- **What doesn't**: `free_run` estimates continuous states only and needs
+  a uniform time grid; `whiteness_test` does not test the cross-correlation
+  of residuals and input; none of it is differentiable
+- **Workaround**: `resample` a record onto a uniform grid first
+
+### PX4 ULog reader
+
+- **Area**: `jaxonomy.library.read_ulog`
+- **Status**: known limitation
+- **What works**: well-formed logs and, with `allow_truncated=True`,
+  truncated ones; multi-instance topics, nested and array fields,
+  parameters and their defaults, logged strings, dropouts and appended
+  data, built byte by byte from the format specification
+  (`test/library/test_ulog.py`)
+- **What doesn't**: no real flight log is in the tests; a corrupt message
+  inside a log is not skipped by searching for the next sync message, so
+  the read stops with `ULogError`; the whole log is read into memory; the
+  format gives units only for timestamps, so field units are not reported
+- **Workaround**: cut a log at the corrupt message with
+  `allow_truncated=True`
+
+### `Diagram.with_parameters` — blocks it cannot copy
+
+- **Area**: `Diagram.with_parameters` and the copies `simulate_batch`
+  replay recipes use
+- **Status**: known limitation
+- **What works**: every other registered block kind
+  (`test/framework/test_with_parameters_copies.py`)
+- **What doesn't**: a diagram holding a `LinearDiscreteTimeMPC` (its OSQP
+  solver) or a `VideoSource` (its OpenCV capture) cannot be copied
+- **Workaround**: build the diagram again with the new value
+
+### Sliding mode — one switch at a time
+
+- **Area**: `SimulatorOptions(sliding_mode=True)`
+- **Status**: partial
+- **What works**: a relay-type switch with no hysteresis and no reset map
+  slides with Filippov's motion under Dopri5 and BDF and is released when
+  its vector fields stop pointing at the surface
+  (`test/simulation/test_sliding_mode.py`)
+- **What doesn't**: several switches sliding at once are blended each on
+  its own, which is exact only when they act on separate states; switches
+  with reset maps or hysteresis, `enable_autodiff`, the NumPy backend and
+  `enable_tracing=False` are not supported; the switch's recorded output
+  keeps its held mode's value (the duty is on `results.sliding`); BDF holds
+  the surface only to its tolerance; an input kink with no event (a `Ramp`
+  start) leaves the state a few tolerances off the surface
+- **Workaround**: add hysteresis to the switch for the cases above
+
+### Step-collapse report — windows of steps
+
+- **Area**: `EarlyStop.collapse`, `step_size_profile`
+- **Status**: known limitation
+- **What works**: a collapse over at least 1000 accepted steps is reported
+  with its window, limiting state, block and likely cause
+  (`test/simulation/test_step_collapse_report.py`)
+- **What doesn't**: a shorter collapse is not reported; steps are counted
+  in windows of 50, so the reported start may be up to one window (under
+  1/20 of the major step) early; steps limited by stability above 1e-6 of
+  the major step (the Robertson problem on Dopri5) are slow but not
+  reported; the cause is judged at one snapshot, with the run's
+  final discrete state and modes, and the Jacobian only up to 200 states;
+  under BDF the limiting state comes from a Dopri5 trial step
+- **Workaround**: `step_size_profile(system, context, t_span)` shows every
+  step
 
 ### Precision is process-wide while `simulate` runs
 
