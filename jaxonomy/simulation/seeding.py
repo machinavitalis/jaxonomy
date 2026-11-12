@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_JOB_SEED",
+    "initial_random_states",
     "UnseededRandomBlockError",
     "derive_block_seed",
     "seed_context",
@@ -241,3 +242,22 @@ def seed_context(
     context for a runner that does not take ``seed`` itself.
     """
     return apply_seed(find_random_blocks(system), context, seed)
+
+
+def initial_random_states(system: "SystemBase", context: "ContextBase") -> dict:
+    """A canonical handle over each random block's initial state, by name
+    path: where the run's randomness starts, whether the job seed or the
+    block's own seed put it there."""
+    import numpy as np
+
+    from .canonical import canonical_handle
+
+    states = {}
+    for block in find_random_blocks(system):
+        try:
+            sub = context if block.system is system else context[block.system.system_id]
+            leaves = [np.asarray(x) for x in jax.tree_util.tree_leaves(sub.discrete_state)]
+            states[block.name_path] = canonical_handle(leaves)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return states

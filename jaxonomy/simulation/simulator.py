@@ -1639,8 +1639,10 @@ def simulate(
     provenance_manifest = None
     if getattr(options, "record_provenance", False):
         from .provenance import compute_provenance
+        from .seeding import initial_random_states
         provenance_manifest = compute_provenance(
-            system, options, solver_choice=solver_choice
+            system, options, solver_choice=solver_choice, seed=seed,
+            random_states=initial_random_states(system, context),
         )
 
     # T-113 Phase 1: opt-in per-major-step DAE drift trace.  Pull the

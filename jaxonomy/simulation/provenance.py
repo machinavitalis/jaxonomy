@@ -778,6 +778,8 @@ def _compute_config_hash(
     system: dict[str, Any],
     jaxonomy_version: str,
     jax_version: str,
+    seed: Optional[int] = None,
+    random_states: Optional[dict[str, Any]] = None,
 ) -> str:
     """Deterministic SHA-256 over the configuration that defines a run.
 
@@ -798,6 +800,10 @@ def _compute_config_hash(
       byte-equivalent runs in different Python processes share the same
       hash, which is the headline T-110 reproducibility contract.
     * ``jaxonomy_version`` and ``jax_version`` — library identity.
+    * ``seed`` and ``random_states`` — the run's randomness: the job seed
+      passed to ``simulate`` and a handle over each random block's initial
+      state. Left out of the payload when the run has neither, so a model
+      without random blocks hashes as it did before they were recorded.
 
     Deliberately excluded:
 
@@ -828,12 +834,15 @@ def _compute_config_hash(
     # only (per-process auto-increment counter) and must not leak into
     # the digest.
     system_for_hash = {k: v for k, v in (system or {}).items() if k != "system_id"}
-    payload = canonicalize_for_hash({
+    identity = {
         "jaxonomy_version": jaxonomy_version,
         "jax_version": jax_version,
         "options": options,
         "system": system_for_hash,
-    })
+    }
+    if seed is not None or random_states:
+        identity["rng"] = {"seed": seed, "states": dict(random_states or {})}
+    payload = canonicalize_for_hash(identity)
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -879,6 +888,11 @@ class ProvenanceManifest:
     # T-110-followup-config-hash: deterministic run-identity hash.
     config_hash: str = ""
     fingerprint_algorithm: str = FINGERPRINT_ALGORITHM
+    # The job seed passed to ``simulate`` (``None`` without one) and a
+    # canonical handle over each random block's initial state, by name path.
+    # Both are folded into ``config_hash``.
+    seed: Optional[int] = None
+    random_states: dict[str, Any] = dataclasses.field(default_factory=dict)
     # How ``ode_solver_method="auto"`` was resolved (the method is also in
     # ``options``): the rule that decided and, for a stiffness estimate, the
     # ratio and the states carrying the fast and slow scales. ``None`` when
@@ -902,6 +916,8 @@ class ProvenanceManifest:
             "git_head_commit_time": self.git_head_commit_time,
             "config_hash": self.config_hash,
             "fingerprint_algorithm": self.fingerprint_algorithm,
+            "seed": self.seed,
+            "random_states": dict(self.random_states),
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
         }
 
@@ -934,6 +950,8 @@ class ProvenanceManifest:
             fingerprint_algorithm=str(
                 data.get("fingerprint_algorithm") or FINGERPRINT_ALGORITHM_LEGACY
             ),
+            seed=data.get("seed"),
+            random_states=dict(data.get("random_states", {}) or {}),
             solver_choice=data.get("solver_choice"),
         )
 
@@ -946,6 +964,8 @@ def compute_provenance(
     timestamp: Optional[str] = None,
     fingerprint_algorithm: str = FINGERPRINT_ALGORITHM,
     solver_choice: Optional[dict[str, Any]] = None,
+    seed: Optional[int] = None,
+    random_states: Optional[dict[str, Any]] = None,
 ) -> ProvenanceManifest:
     """Build a :class:`ProvenanceManifest` for ``system`` + ``options``.
 
@@ -969,6 +989,9 @@ def compute_provenance(
             manifest written before the canonical form.
         solver_choice: how ``ode_solver_method="auto"`` was resolved, if it
             was (see :mod:`jaxonomy.simulation.stiffness`).
+        seed: the job seed passed to ``simulate``, if any.
+        random_states: a handle over each random block's initial state, by
+            name path (:func:`jaxonomy.simulation.seeding.initial_random_states`).
 
     Returns:
         A populated :class:`ProvenanceManifest`.
@@ -994,6 +1017,8 @@ def compute_provenance(
         system=sys_fp,
         jaxonomy_version=versions.get("jaxonomy", ""),
         jax_version=versions.get("jax", ""),
+        seed=seed,
+        random_states=random_states,
     )
     return ProvenanceManifest(
         jaxonomy_version=versions.get("jaxonomy", ""),
@@ -1011,6 +1036,8 @@ def compute_provenance(
         config_hash=config_hash,
         fingerprint_algorithm=fingerprint_algorithm,
         solver_choice=None if solver_choice is None else _json_safe(solver_choice),
+        seed=None if seed is None else int(seed),
+        random_states=dict(random_states or {}),
     )
 
 
