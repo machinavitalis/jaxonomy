@@ -23,6 +23,7 @@ from .graph_utils import (
     augmentpath,
     delete_var_nodes_with_zero_A,
     is_structurally_feasible,
+    singular_blocks,
     sort_block_by_number_of_eq_derivatives,
 )
 
@@ -695,12 +696,88 @@ class IndexReduction:
         mm = bipartite.matching.maximum_matching(G, top_nodes=self.v_nodes)
 
         if len(mm) != 2 * (2 * self.n + self.m):
-            # raise ValueError(
-            #     "The system of equations is structurally singular. The DAE system "
-            #     "is ill-posed. Aborting!"
-            # )
             message = "The system of equations is structurally singular. The DAE system is ill-posed. Aborting!"
-            raise AcausalModelError(message=message, dpd=self.dpd)
+            details, parts = self._describe_singular_blocks(G, mm)
+            raise AcausalModelError(
+                message=message + details, components=parts or None, dpd=self.dpd
+            )
+
+    def _describe_singular_blocks(self, G, matching, cap=10):
+        """Name the equations and unknowns of the over- and under-determined
+        blocks of a structurally singular system; return (text, parts)."""
+        e_nodes = [n for n, d in G.nodes(data=True) if d["bipartite"] == 0]
+        v_nodes = [n for n, d in G.nodes(data=True) if d["bipartite"] == 1]
+        over, under = singular_blocks(G, matching, e_nodes, v_nodes)
+
+        dpd = self.dpd
+        dp_eqs = getattr(dpd, "eqs", None) or {}
+        if len(self.eqs_idx_dp) != self.N:  # equal exprs collapsed the index
+            dp_eqs = {}
+        ad = getattr(dpd, "ad", None)
+        comps = list(getattr(ad, "comps", []) or [])
+        sym_to_cmp = getattr(ad, "sym_to_cmp", {}) or {}
+        syms = getattr(dpd, "syms_map_original", {}) or {}
+        nodes = getattr(dpd, "nodes", {}) or {}
+
+        def name(expr):
+            return str(expr).replace(f"({self.t})", "")
+
+        def parts_of(expr):
+            atoms = set(expr.atoms(sp.Function)) | set(expr.atoms(sp.Symbol))
+            found = (sym_to_cmp.get(syms.get(a)) for a in atoms if a != self.t)
+            return {c for c in found if c is not None}
+
+        def describe(i):
+            """(text, owner part or None) for equation node ``i``."""
+            if i >= self.N:  # the x_dot = d/dt x links added for this check
+                x = self.x[i - self.N]
+                text = f"{name(sp.diff(x, self.t))} is the derivative of {name(x)}"
+                return text, None
+            eqn = dp_eqs.get(self.eqs_idx_dp[i])
+            if eqn is None:
+                return f"0 = {name(self.eqs[i])}", None
+            text = f"{name(eqn.e.lhs)} = {name(eqn.e.rhs)}"
+            owner = next((c for c in comps if eqn in c.eqs), None)
+            if owner is not None:
+                return f"{text}  (from {owner.name})", owner
+            if eqn.node_id is not None and eqn.node_id in nodes:
+                pins = sorted(f"{c.name}.{p}" for c, p in nodes[eqn.node_id])
+                text += f"  (balance at the node joining {', '.join(pins)})"
+            return text, None
+
+        lines, culprits = [], set()
+        for label, (eqs, vars_) in (
+            ("Over-determined", over),
+            ("Under-determined", under),
+        ):
+            if not eqs and not vars_:
+                continue
+            unknowns = sorted(name(v) for v in vars_)
+            lines.append(
+                f"{label} block: {len(eqs)} equation(s) for {len(vars_)} "
+                f"unknown(s){': ' + ', '.join(unknowns) if unknowns else ''}"
+            )
+            for k, i in enumerate(sorted(eqs)):
+                text, owner = describe(i)
+                if k < cap:
+                    lines.append(f"  - {text}")
+                if owner is not None:
+                    culprits.add(owner)
+                if label == "Over-determined" and i < self.N:
+                    culprits |= parts_of(self.eqs[i])
+            if len(eqs) > cap:
+                lines.append(f"  ... and {len(eqs) - cap} more equation(s)")
+            for v in vars_:
+                culprits |= parts_of(v)
+        if not lines:
+            return "", []
+        lines.append(
+            "Typical causes: two ideal sources that fix the same quantity "
+            "(e.g. voltage sources in parallel, current sources in series), "
+            "or a quantity fixed twice. Remove one, or put an element with "
+            "its own equation (e.g. a resistance) between them."
+        )
+        return "\n" + "\n".join(lines), [c for c in comps if c in culprits]
 
     def pantelides(self, max_steps=20):
         """

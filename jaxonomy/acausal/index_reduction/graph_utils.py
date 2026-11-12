@@ -74,6 +74,42 @@ def is_structurally_feasible(ics, Graph):
     return len(mm) == len(v_nodes)
 
 
+def _alternating_reach(G, matching, starts):
+    # From a start-side node follow every edge; from the other side follow
+    # only the matched edge back.
+    near, far = set(starts), set()
+    stack = list(starts)
+    while stack:
+        for w in G.neighbors(stack.pop()):
+            if w in far:
+                continue
+            far.add(w)
+            m = matching.get(w)
+            if m is not None and m not in near:
+                near.add(m)
+                stack.append(m)
+    return near, far
+
+
+def singular_blocks(G, matching, e_nodes, v_nodes):
+    """Dulmage-Mendelsohn coarse blocks of a bipartite equation/variable graph.
+
+    Given a maximum ``matching`` (both directions, as networkx returns it),
+    returns ``((over_eqs, over_vars), (under_eqs, under_vars))``: the nodes
+    reachable by alternating paths from an unmatched equation (more equations
+    than unknowns) and from an unmatched variable (more unknowns than
+    equations). Both are empty for a structurally nonsingular system, and
+    neither depends on which maximum matching was found.
+    """
+    over_eqs, over_vars = _alternating_reach(
+        G, matching, [e for e in e_nodes if e not in matching]
+    )
+    under_vars, under_eqs = _alternating_reach(
+        G, matching, [v for v in v_nodes if v not in matching]
+    )
+    return (over_eqs, over_vars), (under_eqs, under_vars)
+
+
 def sort_block_by_number_of_eq_derivatives(eq_diff_graph, eq_block):
     G = eq_diff_graph
 

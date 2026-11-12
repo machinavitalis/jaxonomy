@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 from .acausal_diagram import AcausalDiagram
 from .component_library.base import Sym
 
@@ -20,6 +20,9 @@ class DiagramProcessingData(NamedTuple):
     alias_map: dict
     aliaser_map: dict
     params: dict
+    # dict{idx: Eqn}: the equations after diagram processing, keyed like
+    # IndexReductionInputs.exprs_idx, so index reduction can name their source.
+    eqs: Optional[dict] = None
 
 
 class IndexReductionInputs(NamedTuple):

@@ -361,6 +361,7 @@ class DiagramProcessing:
             self.alias_map,
             self.aliaser_map,
             self.params,
+            eqs=self.eqs,
         )
 
     def _print_ics(self, step="0"):
@@ -1595,6 +1596,15 @@ class DiagramProcessing:
         def ic_mismatch(ic1, ic2):
             return not np.allclose(ic1, ic2)
 
+        # ic_origin[sym] = (origin, expr): the IC now on ``sym`` was set by the
+        # user on ``origin``, and ``expr`` gives sym's value in terms of
+        # ``origin.s``. A conflict is reported against the origins, so it names
+        # the parts that declared the values, not the symbol they met on.
+        ic_origin = {}
+
+        def _origin_of(sym):
+            return ic_origin.get(sym, (sym, sym.s))
+
         # Propagate ICs to fixed point. We track (aliaser_id, ic_value) pairs seen
         # during the iteration; if the same pair appears twice the algorithm has
         # entered a cycle and we terminate (the conflict check earlier guarantees
@@ -1613,10 +1623,12 @@ class DiagramProcessing:
                 alias_ic = alias.ic
                 if alias_ic is not None:
                     alias_to_aliaser_ic = float(alias_expr.subs(alias.s, alias_ic))
+                    origin, origin_expr = _origin_of(alias)
+                    via = (origin, alias_expr.subs(alias.s, origin_expr))
                     if alias.ic_fixed:
-                        aliasees_ics.append(alias_to_aliaser_ic)
+                        aliasees_ics.append((alias_to_aliaser_ic, via))
                     else:
-                        aliasees_weak_ics.append(alias_to_aliaser_ic)
+                        aliasees_weak_ics.append((alias_to_aliaser_ic, via))
 
             # print(f"{aliasees_ics=}")
             # print(f"{aliasees_weak_ics=}")
@@ -1624,26 +1636,22 @@ class DiagramProcessing:
                 # this aliaser has a weak IC, but some aliasees have strong ICs, so reset
                 # this aliaser IC to None.
                 aliaser.ic = None
-            for ic in aliasees_ics:
+            for ic, via in aliasees_ics:
                 aliaser_ic = aliaser.ic
                 if aliaser_ic is None and ic is not None:
                     aliaser.ic = ic
                     aliaser.ic_fixed = True
+                    ic_origin[aliaser] = via
                     if self.verbose:
                         print(f"for {aliaser} assign ic={ic}")
                 elif ic is not None and ic_mismatch(ic, aliaser_ic):
-                    message = (
-                        f"Detected conflicting initial conditions."
-                        f" Values are: {ic} and {aliaser_ic}."
-                    )
-                    raise AcausalModelError(
-                        message=message, variables=[aliaser], dpd=self.dpd
-                    )
+                    self._raise_ic_conflict(via, _origin_of(aliaser))
             if aliaser.ic is None and aliasees_weak_ics:
-                for ic in aliasees_weak_ics:
+                for ic, via in aliasees_weak_ics:
                     aliaser_ic = aliaser.ic
                     if aliaser_ic is None and ic is not None:
                         aliaser.ic = ic
+                        ic_origin[aliaser] = via
                         if self.verbose:
                             print(f"for {aliaser} assign weak ic={ic}")
                     elif ic is not None and ic_mismatch(ic, aliaser_ic):
@@ -1670,6 +1678,43 @@ class DiagramProcessing:
                 seen_ic_states[aliaser].add(ic_key)
 
                 workset.update(set(other_aliasers))
+
+    def _raise_ic_conflict(self, via_a, via_b):
+        """Raise for two fixed initial conditions the connections make
+        incompatible. ``via_a``/``via_b`` are ``(origin Sym, expr)`` pairs whose
+        ``expr`` gives the same shared variable in terms of ``origin.s``."""
+        # name order, so the message does not depend on set iteration order
+        (sym_a, expr_a), (sym_b, expr_b) = sorted(
+            (via_a, via_b), key=lambda v: v[0].name
+        )
+        sym_to_cmp = getattr(self.diagram, "sym_to_cmp", {}) or {}
+        cmps = []
+        lines = ["Conflicting fixed initial conditions:"]
+        for sym in (sym_a, sym_b):
+            cmp = sym_to_cmp.get(sym)
+            owner = f"{cmp.name} ({type(cmp).__name__})" if cmp else "<diagram>"
+            lines.append(f"  - {owner} fixes {sym.name} = {sym.ic}")
+            if cmp is not None and cmp not in cmps:
+                cmps.append(cmp)
+        try:
+            plain = {s.s: sp.Symbol(s.name) for s in (sym_a, sym_b)}
+            rel = sp.solve(
+                sp.Eq(expr_a, expr_b).subs(plain), plain[sym_b.s], dict=False
+            )
+            if sym_a is not sym_b and len(rel) == 1:
+                lines.append(
+                    f"The connections force {sym_b.name} = {rel[0]}, so both "
+                    "values cannot hold."
+                )
+        except Exception:  # pragma: no cover - the names above still stand
+            pass
+        lines.append(
+            "Make the values agree, or set the matching `*_fixed` flag to "
+            "False on one of these parts."
+        )
+        raise AcausalModelError(
+            message="\n".join(lines), components=cmps or None, dpd=self.dpd
+        )
 
     def prune_derivative_relations(self):
         """
@@ -2224,6 +2269,7 @@ class DiagramProcessing:
             self.alias_map,
             self.aliaser_map,
             self.params,
+            eqs=self.eqs,
         )
 
     def diagram_processing(self):
