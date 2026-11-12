@@ -267,6 +267,10 @@ class FastRestartSimulator:
 
         set_backend("jax")
 
+        # Creating the context first builds the dependency graph that
+        # option checking (event discovery) reads.
+        self._base_ctx = self.system.create_context()
+
         opts = _check_options(
             self.system,
             self._user_options,
@@ -278,8 +282,6 @@ class FastRestartSimulator:
         ode_solver = ODESolver(self.system, options=opts.ode_options)
         sim = Simulator(self.system, ode_solver=ode_solver, options=opts)
         self._sim = sim
-
-        self._base_ctx = self.system.create_context()
 
         t0, tf = self.t_span
 
@@ -592,6 +594,8 @@ class FastRestartSimulator:
 
         set_backend("jax")
 
+        # Context first: it builds the dependency graph _check_options reads.
+        base_ctx = diagram.create_context()
         opts = _check_options(
             diagram,
             self._user_options,
@@ -601,7 +605,6 @@ class FastRestartSimulator:
 
         ode_solver = ODESolver(diagram, options=opts.ode_options)
         sim = Simulator(diagram, ode_solver=ode_solver, options=opts)
-        base_ctx = diagram.create_context()
 
         t0, tf = self.t_span
 
