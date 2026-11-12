@@ -206,6 +206,11 @@ from .data_source import (
     DataSource,
     SimulationResultsSource,
 )
+from .ulog import (
+    ULogDataset,
+    ULogError,
+    read_ulog,
+)
 from .state_machine import (
     StateMachine,
 )
@@ -452,6 +457,9 @@ __all__ = [
     "CustomPythonBlock",
     "DataSource",
     "SimulationResultsSource",
+    "ULogDataset",
+    "ULogError",
+    "read_ulog",
     "DeadZone",
     "Derivative",
     "DerivativeDiscrete",
