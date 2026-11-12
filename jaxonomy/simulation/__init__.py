@@ -2,7 +2,9 @@
 
 from .batch import (
     attach_provenance_to_batch,
+    BatchCostEstimate,
     BatchSimulationResults,
+    estimate_batch_cost,
     simulate_batch,
 )
 from .fast_restart import FastRestartSimulator, fast_restart
@@ -52,6 +54,7 @@ from .provenance import (
 )
 from .seeding import (
     derive_block_seed,
+    member_seed,
     seed_context,
     unseeded_random_blocks,
     UnseededRandomBlockError,
@@ -66,6 +69,7 @@ from .types import (
 __all__ = [
     "algebraic_row_mask",
     "attach_provenance_to_batch",
+    "BatchCostEstimate",
     "BatchSimulationResults",
     "bundle_results",
     "clear_simulate_cache",
@@ -76,6 +80,7 @@ __all__ = [
     "derive_block_seed",
     "EarlyStop",
     "EarlyStopWarning",
+    "estimate_batch_cost",
     "estimate_max_major_steps",
     "EventBurst",
     "event_time_gradient",
@@ -86,6 +91,7 @@ __all__ = [
     "Decay",
     "load_manifest",
     "ManifestMismatch",
+    "member_seed",
     "multi_event_time_gradient",
     "ODESolver",
     "ODESolverOptions",

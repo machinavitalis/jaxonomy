@@ -1179,7 +1179,10 @@ class ManifestMismatch(AssertionError):
         super().__init__("\n".join(lines))
 
 
-_DEFAULT_IGNORE_FIELDS = frozenset({"timestamp"})
+# ``system.system_id`` is the per-process id counter: informational, left out
+# of ``config_hash`` too, and different on a replay in another process or on
+# a ``with_parameters`` copy.
+_DEFAULT_IGNORE_FIELDS = frozenset({"timestamp", "system.system_id"})
 
 
 def _save_manifest_impl(manifest: "ProvenanceManifest", path, indent: int) -> None:
@@ -1282,11 +1285,12 @@ def compare_manifests(
         actual: the manifest produced by the run being checked.
         expected: the reference manifest (e.g. loaded from a published
             release-tag artifact via :func:`load_manifest`).
-        ignore_fields: top-level field names whose drift is acceptable.
-            Defaults to ``{"timestamp"}`` since the timestamp is always
-            different and never load-bearing for reproducibility.  Pass
-            ``ignore_fields=set()`` to compare every field including
-            the timestamp.
+        ignore_fields: field names whose drift is acceptable: a top-level
+            name, or ``"parent.child"`` for one nested field.  Defaults to
+            ``{"timestamp", "system.system_id"}``: the timestamp always
+            differs and the system id is a per-process counter, neither
+            load-bearing for reproducibility.  Pass ``ignore_fields=set()``
+            to compare every field.
 
     Returns:
         A flat list of ``(dotted_path, actual_value, expected_value)``
@@ -1299,8 +1303,12 @@ def compare_manifests(
     actual_dict = actual.to_dict()
     expected_dict = expected.to_dict()
     for field in ignore_fields:
-        actual_dict.pop(field, None)
-        expected_dict.pop(field, None)
+        parent, _, child = field.partition(".")
+        for d in (actual_dict, expected_dict):
+            if not child:
+                d.pop(field, None)
+            elif isinstance(d.get(parent), dict):
+                d[parent] = {k: v for k, v in d[parent].items() if k != child}
     return _diff_value("", actual_dict, expected_dict)
 
 

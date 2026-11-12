@@ -656,18 +656,19 @@ class _PRNGState(NamedTuple):
 
 # T-122-followup-vmap-fold-in helper.
 #
-# When a stochastic-source block is run inside ``simulate_batch(use_vmap=True)``
-# (or ``simulate_distributed``), the underlying ``jax.vmap`` is wrapped with
-# ``axis_name="batch"`` (see jaxonomy/simulation/batch.py).  Blocks that opt
-# into ``fold_in_batch_index=True`` call ``jax.lax.axis_index("batch")``
-# inside their per-step ``_update`` to derive a per-replica unique salt and
-# fold it into the freshly-split subkey, so every vmap'd replica draws an
+# When a stochastic-source block is run inside ``simulate_distributed`` or
+# ``FastRestartSimulator.run_batch``, the underlying ``jax.vmap`` is wrapped
+# with ``axis_name="batch"``.  Blocks that opt into
+# ``fold_in_batch_index=True`` call ``jax.lax.axis_index("batch")`` inside
+# their per-step ``_update`` to derive a per-replica unique salt and fold it
+# into the freshly-split subkey, so every vmap'd replica draws an
 # *independent* random stream from the same master ``seed``.
 #
-# Outside any vmap context (plain ``simulate``, or ``simulate_batch`` without
-# ``use_vmap=True``), ``axis_index("batch")`` raises ``NameError`` at trace
-# time -- we catch it and fall back to the plain subkey.  The kwarg therefore
-# defaults to ``False`` and is byte-equivalent to T-122 phase 1 when unset.
+# ``simulate_batch`` does not name its axis "batch": it starts each member
+# from a seed of its own instead (``rng_state_for_seed``), so a member can be
+# replayed by a plain ``simulate``. Outside any "batch" axis,
+# ``axis_index("batch")`` raises ``NameError`` at trace time -- we catch it
+# and fall back to the plain subkey.
 #
 # Honest-fallback note: a more explicit ``seed_per_replica`` kwarg could
 # achieve the same effect without the vmap dependence; we ship both -- the
@@ -722,14 +723,17 @@ class UniformRandomNumber(LeafSystem):
         shape: Output shape. Default ``()`` (scalar).
 
     Notes:
-        Per-vmap-batch independence: pass ``fold_in_batch_index=True``
-        (T-122-followup-vmap-fold-in) to derive a per-replica
-        independent PRNG stream via ``jax.lax.axis_index("batch")``
-        inside ``simulate_batch(use_vmap=True)`` / ``simulate_distributed``.
-        Outside any vmap context the kwarg is a no-op (the unbound-axis
-        ``NameError`` is caught gracefully and the plain seed-derived
-        key is used).  The default ``False`` preserves bit-identical
-        behaviour with T-122 phase 1.
+        Per-member streams: pass ``fold_in_batch_index=True`` for a
+        stream of its own in each member of a batch. In
+        ``simulate_batch``, member ``i`` starts from
+        ``member_seed(seed, i)`` (member 0 draws what the block draws
+        alone), or from the job seed when the batch has one; see
+        :mod:`jaxonomy.simulation.seeding`. Inside
+        ``simulate_distributed`` / ``FastRestartSimulator.run_batch`` the
+        batch index is folded into each draw via
+        ``jax.lax.axis_index("batch")``. A plain ``simulate`` draws the
+        block's own stream. The default ``False`` gives every member the
+        same stream.
     """
 
     @parameters(
@@ -853,11 +857,10 @@ class PRBS(LeafSystem):
         maximal-length LFSR. Period-faithful PRBS-N (n_bits register
         size) is deferred — see ``T-122-followup-lfsr``.
 
-        Per-vmap-batch independence: pass ``fold_in_batch_index=True``
-        (T-122-followup-vmap-fold-in) to derive a per-replica
-        independent PRNG stream via ``jax.lax.axis_index("batch")``
-        inside ``simulate_batch(use_vmap=True)`` / ``simulate_distributed``.
-        Default ``False`` preserves bit-identical phase 1 behaviour.
+        Per-member streams: pass ``fold_in_batch_index=True`` for a
+        stream of its own in each member of a batch, as for
+        :class:`UniformRandomNumber`. The default ``False`` gives every
+        member the same stream.
     """
 
     @parameters(static=["seed", "fold_in_batch_index"], dynamic=["amplitude"])
@@ -1005,11 +1008,10 @@ class BandLimitedNoise(LeafSystem):
         through them under the standard reparameterisation; the
         ``z ~ N(0, 1)`` draw is ``stop_gradient``-wrapped.
 
-        Per-vmap-batch independence: pass ``fold_in_batch_index=True``
-        (T-122-followup-vmap-fold-in) to derive a per-replica
-        independent OU sample stream via ``jax.lax.axis_index("batch")``
-        inside ``simulate_batch(use_vmap=True)`` / ``simulate_distributed``.
-        Default ``False`` preserves bit-identical behaviour.
+        Per-member streams: pass ``fold_in_batch_index=True`` for an OU
+        sample stream of its own in each member of a batch, as for
+        :class:`UniformRandomNumber`. The default ``False`` gives every
+        member the same stream.
     """
 
     @parameters(
@@ -1325,12 +1327,10 @@ class RandomSource(LeafSystem):
     grad is zero by construction — the sampler is wrapped in
     ``stop_gradient``).  See T-122-followup-poisson.
 
-    Same seed -> bit-identical sequence (determinism contract).  Under
-    ``simulate_batch(use_vmap=True)`` / ``simulate_distributed``, pass
-    ``fold_in_batch_index=True`` (T-122-followup-vmap-fold-in) to derive
-    a per-replica independent stream from the same master seed via
-    ``jax.lax.axis_index("batch")``.  Default ``False`` preserves
-    bit-identical behaviour with the original distributions follow-up.
+    Same seed -> bit-identical sequence (determinism contract).  Pass
+    ``fold_in_batch_index=True`` for a stream of its own in each member
+    of a batch, as for :class:`UniformRandomNumber`.  Default ``False``
+    gives every member the same stream.
 
     All named ``params`` flow through smooth, differentiable
     reparameterisations of an underlying ``Uniform[0,1)`` or ``N(0,1)``
@@ -1895,11 +1895,14 @@ class PRBSLFSR(LeafSystem):
             is a fixed point of any LFSR (would emit a constant zero).
 
     Notes:
-        Per-vmap-batch independence: pass ``fold_in_batch_index=True``
-        (T-122-followup-vmap-fold-in) to derive a per-replica
-        independent starting phase on the same maximal-length cycle.
-        Inside ``simulate_batch(use_vmap=True)`` /
-        ``simulate_distributed`` (which wrap their vmap with
+        Per-member phases: pass ``fold_in_batch_index=True`` for a
+        starting phase of its own on the same maximal-length cycle in
+        each member of a batch. In ``simulate_batch`` member ``i``
+        starts from the register of ``member_seed(seed, i)`` (member 0
+        is the block alone), or of the job seed when the batch has one;
+        see :mod:`jaxonomy.simulation.seeding`. Inside
+        ``simulate_distributed`` / ``FastRestartSimulator.run_batch``
+        (which wrap their vmap with
         ``axis_name="batch"``), the LFSR register is XOR-perturbed by a
         per-replica non-zero salt derived from
         ``jax.lax.axis_index("batch")`` on the very first update step
@@ -1980,27 +1983,33 @@ class PRBSLFSR(LeafSystem):
         self._jnp = _jnp
         self._fold_in_batch_index = bool(fold_in_batch_index)
 
+        self._initial_amplitude = float(amplitude)
+        # The register is a function of the seed, never of entropy.
+        self.unseeded = False
+        default_state = self.rng_state_for_seed(1 if seed is None else seed)
+        self._seed_int = int(default_state.reg)
+        self.declare_discrete_state(default_value=default_state, as_array=False)
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``:
+        the register holds the low ``register_length`` bits of ``seed``."""
         # All-zero register is a fixed point of any LFSR; promote 0 -> 1
         # rather than silently emit a constant zero output.
-        seed_int = int(seed) if seed is not None else 1
-        seed_int = seed_int & self._reg_mask
+        seed_int = int(seed) & self._reg_mask
         if seed_int == 0:
             seed_int = 1
-        self._seed_int = seed_int
-
-        reg0 = _jnp.asarray(seed_int, dtype=_jnp.uint32)
-        bit0 = reg0 & _jnp.asarray(1, dtype=_jnp.uint32)
-        sel0 = _jnp.where(bit0 == 1, 1.0, -1.0)
-        val0 = float(amplitude) * sel0
+        reg0 = self._jnp.asarray(seed_int, dtype=self._jnp.uint32)
+        bit0 = reg0 & self._jnp.asarray(1, dtype=self._jnp.uint32)
+        sel0 = self._jnp.where(bit0 == 1, 1.0, -1.0)
+        val0 = self._initial_amplitude * sel0
         # ``phase_advanced=0`` means the per-replica LFSR phase shift
         # (T-122-followup-vmap-fold-in) has not yet been applied; it
         # gets flipped to ``1`` on the first ``_update`` call when
         # ``fold_in_batch_index=True``.  Always present in the state
         # tuple so the discrete-state pytree shape is independent of
         # the kwarg (keeps JIT cache keys stable).
-        flag0 = _jnp.asarray(0, dtype=_jnp.uint32)
-        default_state = _LFSRState(reg=reg0, val=val0, phase_advanced=flag0)
-        self.declare_discrete_state(default_value=default_state, as_array=False)
+        flag0 = self._jnp.asarray(0, dtype=self._jnp.uint32)
+        return _LFSRState(reg=reg0, val=val0, phase_advanced=flag0)
 
     def _maybe_perturb_lfsr_register(self, reg, phase_advanced):
         """One-shot per-replica derivation of a fresh LFSR register.

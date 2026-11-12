@@ -24,7 +24,27 @@ that one integer.
   the seed; the blocks turn the seed into a PRNG key through its two
   32-bit words, so the key does not depend on ``jax_enable_x64`` either.
 * A block the author seeded (``seed=`` or ``with_key``) keeps its seed:
-  the job seed fills in the blocks that would otherwise draw entropy.
+  the job seed fills in the blocks that would otherwise draw entropy. The
+  exception is a block built with ``fold_in_batch_index=True``, which asks
+  for a stream of its own in each member of a batch: the job seed is what
+  tells one member from another, so it seeds that block too.
+
+Batches (:func:`~jaxonomy.simulation.simulate_batch`):
+
+* Member ``i`` of a batch run with job seed ``N`` runs with the job seed
+  :func:`member_seed` ``(N, i)``: ``N`` itself for member 0, otherwise the
+  first eight bytes (little-endian, masked to 63 bits) of the BLAKE3 digest
+  of the canonical JSON ``{"index": i, "scope": "member", "seed": N}``.
+  Each member's seed is computed directly from ``(N, i)``, so
+  ``simulate(..., seed=member_seed(N, i))`` with the member's parameter
+  values replays that member alone, bit for bit, without drawing the
+  others.
+* Without a job seed, a block built with ``fold_in_batch_index=True`` and
+  a seed ``a`` of its own starts member ``i`` from ``member_seed(a, i)``:
+  member 0 draws what the block draws when the model runs alone, and the
+  block built with ``seed=member_seed(a, i)`` replays member ``i``. Such a
+  block without a seed draws a fresh seed from ``numpy.random`` for each
+  member after the first, as it does for itself.
 """
 
 from __future__ import annotations
@@ -49,6 +69,7 @@ __all__ = [
     "initial_random_states",
     "UnseededRandomBlockError",
     "derive_block_seed",
+    "member_seed",
     "seed_context",
     "unseeded_random_blocks",
 ]
@@ -57,6 +78,7 @@ MAX_JOB_SEED = 2**63 - 1
 """Largest job seed; a seed is a non-negative integer of at most 63 bits."""
 
 _BLOCK_SCOPE = "block"
+_MEMBER_SCOPE = "member"
 _BLOCK_SEED_ALGORITHM = "blake3"
 _BLOCK_SEED_BYTES = 8
 _BLOCK_SEED_MASK = (1 << 63) - 1
@@ -75,6 +97,12 @@ class RandomBlock(NamedTuple):
     block_id: str
     name_path: str
     unseeded: bool
+    # Built with ``fold_in_batch_index=True``: a stream per batch member.
+    per_member: bool = False
+
+    @property
+    def takes_job_seed(self) -> bool:
+        return self.unseeded or self.per_member
 
 
 def check_job_seed(seed: Any) -> int:
@@ -104,6 +132,36 @@ def derive_block_seed(seed: int, block_id: str) -> int:
     arguments: the same on every host, process and precision setting.
     """
     document = {"index": block_id, "scope": _BLOCK_SCOPE, "seed": check_job_seed(seed)}
+    raw = digest(
+        canonical_dumps(document, algorithm=_BLOCK_SEED_ALGORITHM),
+        algorithm=_BLOCK_SEED_ALGORITHM,
+    )
+    return int.from_bytes(raw[:_BLOCK_SEED_BYTES], "little") & _BLOCK_SEED_MASK
+
+
+def member_seed(seed: int, index: int) -> int:
+    """The job seed of member ``index`` of a batch run with job seed ``seed``.
+
+    ``seed`` itself for member 0, so the first member of a batch is the model
+    run alone with that seed; for any other member a non-negative 63-bit
+    integer that is a pure function of ``(seed, index)`` (see the module
+    docstring for the bytes hashed). Computed per index: replaying member
+    ``i`` does not involve any other member.
+    """
+    seed = check_job_seed(seed)
+    try:
+        if isinstance(index, bool):
+            raise TypeError
+        index = operator.index(index)
+    except TypeError:
+        raise ValueError(
+            f"a member index must be an integer, got {type(index).__name__}"
+        ) from None
+    if index < 0:
+        raise ValueError(f"a member index must be non-negative, got {index}")
+    if index == 0:
+        return seed
+    document = {"index": index, "scope": _MEMBER_SCOPE, "seed": seed}
     raw = digest(
         canonical_dumps(document, algorithm=_BLOCK_SEED_ALGORITHM),
         algorithm=_BLOCK_SEED_ALGORITHM,
@@ -144,6 +202,7 @@ def find_random_blocks(system: "SystemBase") -> list[RandomBlock]:
                     block_id="/".join((*ids, level)),
                     name_path=node.name_path_str,
                     unseeded=bool(getattr(node, "unseeded", False)),
+                    per_member=bool(getattr(node, "_fold_in_batch_index", False)),
                 )
             )
 
@@ -174,29 +233,64 @@ def require_seeded(blocks: list[RandomBlock]) -> None:
 def apply_seed(
     blocks: list[RandomBlock], context: "ContextBase", seed: int
 ) -> "ContextBase":
-    """``context`` with every unseeded block of ``blocks`` started from ``seed``."""
+    """``context`` with every block of ``blocks`` that takes the job seed
+    (unseeded, or a stream per batch member) started from ``seed``."""
     seed = check_job_seed(seed)
     for block in blocks:
-        if not block.unseeded:
-            continue
-        system_id = block.system.system_id
-        leaf_context = context[system_id]
-        old = leaf_context.discrete_state
-        new = block.system.rng_state_for_seed(derive_block_seed(seed, block.block_id))
-        if jax.tree_util.tree_structure(new) != jax.tree_util.tree_structure(old):
-            raise TypeError(
-                f"the random state of {block.name_path} changed structure when "
-                "it was seeded"
+        if block.takes_job_seed:
+            context = _start_block(
+                block, context, derive_block_seed(seed, block.block_id)
             )
-        # Keep the dtypes the block's context was created with.
-        new = jax.tree_util.tree_map(
-            lambda n, o: jnp.asarray(n, dtype=jnp.asarray(o).dtype), new, old
-        )
-        context = context.with_subcontext(
-            system_id, leaf_context.with_discrete_state(new)
-        )
-        context = _refresh_cached_outputs(block.system, context)
     return context
+
+
+def seed_member(
+    blocks: list[RandomBlock], context: "ContextBase", index: int, seed: int | None
+) -> "ContextBase":
+    """``context`` started as member ``index`` of a batch with job seed ``seed``.
+
+    With a job seed, :func:`apply_seed` under :func:`member_seed`
+    ``(seed, index)``. Without one, only the blocks that ask for a stream per
+    member move: each from :func:`member_seed` of its own seed.
+    """
+    if seed is not None:
+        return apply_seed(blocks, context, member_seed(seed, index))
+    if index == 0:
+        return context
+    import numpy as np
+
+    for block in blocks:
+        if not block.per_member:
+            continue
+        param = block.system.static_parameters.get("seed")
+        own = None if param is None else param.get()
+        if own is None:
+            block_seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
+        else:
+            block_seed = member_seed(own, index)
+        context = _start_block(block, context, block_seed)
+    return context
+
+
+def _start_block(block: RandomBlock, context: "ContextBase", block_seed: int):
+    """``context`` with ``block`` started from ``block_seed``."""
+    system_id = block.system.system_id
+    leaf_context = context[system_id]
+    old = leaf_context.discrete_state
+    new = block.system.rng_state_for_seed(block_seed)
+    if jax.tree_util.tree_structure(new) != jax.tree_util.tree_structure(old):
+        raise TypeError(
+            f"the random state of {block.name_path} changed structure when "
+            "it was seeded"
+        )
+    # Keep the dtypes the block's context was created with.
+    new = jax.tree_util.tree_map(
+        lambda n, o: jnp.asarray(n, dtype=jnp.asarray(o).dtype), new, old
+    )
+    context = context.with_subcontext(
+        system_id, leaf_context.with_discrete_state(new)
+    )
+    return _refresh_cached_outputs(block.system, context)
 
 
 def _refresh_cached_outputs(system: "SystemBase", context: "ContextBase"):

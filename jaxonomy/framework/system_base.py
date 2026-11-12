@@ -20,6 +20,7 @@ from __future__ import annotations
 import abc
 import copy
 import traceback
+import types
 from functools import partial
 from typing import (
     List,
@@ -369,6 +370,11 @@ class SystemBase:
                 continue
             if key == "_phase1_reach_cache":
                 # derived from _dependency_graph (holds it), rebuilt on demand
+                continue
+            if isinstance(value, types.ModuleType):
+                # A module a block keeps a handle on (``jax.random``) is shared,
+                # not copied: it cannot be, and there is only one.
+                setattr(result, key, value)
                 continue
             setattr(result, key, copy.deepcopy(value, memo))
         return result

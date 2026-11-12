@@ -80,6 +80,21 @@ def test_step_diagram_copies_before_any_context():
     assert float(copy["g"].output_ports[0].eval(ctx)) == 3.0
 
 
+def test_a_block_holding_a_module_copies_after_its_context_exists():
+    # Sources such as UniformRandomNumber keep a handle on ``jax.random`` from
+    # ``initialize``; a copy shares the module instead of failing to copy it.
+    b = jaxonomy.DiagramBuilder()
+    noise = b.add(lib.UniformRandomNumber(0.1, seed=3, name="noise"))
+    lfsr = b.add(lib.PRBSLFSR(0.1, seed=5, name="lfsr"))
+    d = b.build(name="d")
+    d.create_context()
+    copy = d.with_parameters({"noise.high": 2.0})
+    assert copy["noise"]._jrandom is noise._jrandom
+    ctx = copy.create_context()
+    assert float(copy["noise"].output_ports[0].eval(ctx)) <= 2.0
+    assert copy["lfsr"].system_id != lfsr.system_id
+
+
 def _copy_before_context(kind, tmp_path):
     original = _build(kind, tmp_path)
     (tmp_path / "probe").mkdir()

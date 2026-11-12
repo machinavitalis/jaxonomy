@@ -1010,8 +1010,10 @@ def simulate(
             seed derived from this one and the block's id, so the run is a
             function of the model and this integer: the same seed gives
             bit-identical outputs, a different seed different noise. A block
-            seeded by its author keeps its seed. See
-            :mod:`jaxonomy.simulation.seeding` for the derivation.
+            seeded by its author keeps its seed, unless it was built with
+            ``fold_in_batch_index=True`` (a stream per batch member, which
+            the job seed picks). See :mod:`jaxonomy.simulation.seeding` for
+            the derivation.
         require_seed (bool): Refuse to run, with
             :class:`~jaxonomy.simulation.seeding.UnseededRandomBlockError`,
             when no ``seed`` is given and a random block would draw its seed

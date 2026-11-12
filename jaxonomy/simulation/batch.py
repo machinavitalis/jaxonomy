@@ -31,7 +31,10 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import functools
+import time as _time
 import warnings
+import weakref
 from typing import Any
 
 import jax
@@ -44,14 +47,29 @@ from ..framework.port import OutputPort
 from .errors import remap_simulation_errors
 from .provenance import ProvenanceManifest, compute_provenance
 from .results_recorder import maybe_warn_recording_truncation
+from .seeding import (
+    check_job_seed,
+    find_random_blocks,
+    initial_random_states,
+    member_seed,
+    seed_member,
+)
 from .simulator import simulate, _apply_results_options, _check_options
 from .types import ResultsOptions, SimulationResults, SimulatorOptions
 
 __all__ = [
     "attach_provenance_to_batch",
+    "BatchCostEstimate",
     "BatchSimulationResults",
+    "estimate_batch_cost",
     "simulate_batch",
 ]
+
+# The name of the batch axis of ``simulate_batch(use_vmap=True)``. Not
+# ``"batch"``: a block that folds ``axis_index("batch")`` into its draws would
+# make a member depend on where it sits in the vmap, which a plain ``simulate``
+# cannot replay; ``simulate_batch`` seeds each member's initial state instead.
+_MEMBER_AXIS = "simulate_batch_member"
 
 
 # ---------------------------------------------------------------------------
@@ -71,16 +89,30 @@ class BatchSimulationResults:
         provenance: Optional :class:`ProvenanceManifest` capturing library
             versions, options and the system fingerprint at batch-start
             (T-110-followup-attach-on-batch).  ``None`` unless
-            ``SimulatorOptions.record_provenance=True``.  One manifest is
-            shared across all batch replicas — they all share the same
-            system + options, only the parameter values differ (and those
-            are already in ``param_batches``).
+            ``SimulatorOptions.record_provenance=True``.  It describes the
+            batch as a whole; ``manifests`` describes each row.
+        parameters: The swept values of each row: ``{path: array}`` with the
+            batch size as leading axis, keyed by each parameter's full dot
+            path from the diagram (the spelling ``Diagram.with_parameters``
+            takes). ``None`` only for a result built by hand.
+        seeds: The job seed each row ran with (:func:`member_seed` of the
+            batch's ``seed`` and the row index), or ``None`` when the batch
+            had no job seed. ``simulate(diagram.with_parameters(row values),
+            ..., seed=seeds[i])`` replays row ``i``.
+        manifests: One :class:`ProvenanceManifest` per row when
+            ``record_provenance=True``, else ``None``: the manifest that
+            replaying that row with ``simulate`` records (same
+            ``config_hash``), so a row can be told apart from the others
+            and matched to its replay.
     """
 
     time: Any
     outputs: dict[str, Any]
     used_vmap: bool = False
     provenance: ProvenanceManifest | None = None
+    parameters: dict[str, Any] | None = None
+    seeds: list[int] | None = None
+    manifests: list[ProvenanceManifest] | None = None
 
     def mean(self, signal: str) -> Any:
         """Mean trajectory across the batch (axis 0)."""
@@ -101,6 +133,7 @@ class BatchSimulationResults:
             time=self.time,
             outputs={k: v[idx] for k, v in self.outputs.items()},
             parameters=None,
+            provenance=None if self.manifests is None else self.manifests[idx],
         )
 
 
@@ -476,6 +509,183 @@ def _pure_patch_context(ctx, updates: dict[str, Any]):
 
 
 # ---------------------------------------------------------------------------
+# Kernel reuse across calls
+# ---------------------------------------------------------------------------
+
+def _cached_batch_kernel(kind: str, diagram, opts, t_span, build):
+    """The jitted batch kernel ``build()`` makes, reused across calls.
+
+    Kept in ``simulate``'s kernel cache (so ``clear_simulate_cache`` releases
+    it and ``simulate_cache_info`` counts it), under the same key discipline:
+    the diagram, every resolved option, the recorded ports, the integer-time
+    scale, the x64 flag and the static-parameter epoch, plus the horizon,
+    which the batch kernels close over. ``build`` returns ``(sim, run)``.
+    """
+    from . import simulator as _sim
+
+    key = None
+    if opts.reuse_compiled_kernel:
+        key = _sim._simulate_cache_key(diagram, opts, t_span, None)
+    if key is not None:
+        key = ("simulate_batch", kind, float(t_span[0]), float(t_span[1]), *key)
+        entry = _sim._SIMULATE_CACHE.get(key)
+        if entry is not None and entry.system_ref() is diagram:
+            if key in _sim._SIMULATE_CACHE:
+                _sim._SIMULATE_CACHE.move_to_end(key)
+            _sim._SIMULATE_CACHE_STATS["hits"] += 1
+            return entry.run
+    sim, run = build()
+    if key is None:
+        _sim._SIMULATE_CACHE_STATS["uncacheable"] += 1
+        return run
+    _sim._SIMULATE_CACHE[key] = _sim._CachedKernel(
+        sim=sim, run=run, options=opts, system_ref=weakref.ref(diagram)
+    )
+    _sim._SIMULATE_CACHE.move_to_end(key)
+    while len(_sim._SIMULATE_CACHE) > _sim._SIMULATE_CACHE_MAXSIZE:
+        _sim._SIMULATE_CACHE.popitem(last=False)
+    _sim._SIMULATE_CACHE_STATS["misses"] += 1
+    return run
+
+
+# ---------------------------------------------------------------------------
+# Members: parameter values, seeds, solver choice, manifests
+# ---------------------------------------------------------------------------
+
+class _Members:
+    """What tells the members of one batch apart, and how to start one."""
+
+    def __init__(self, diagram, param_batches, n, seed):
+        self.diagram = diagram
+        self.param_batches = {p: jnp.asarray(v) for p, v in param_batches.items()}
+        self.n = n
+        self.seed = seed
+
+    # Made on first use: the loop path copies the diagram first, and a block
+    # that cannot be copied once initialized (a loaded FMU) must not be
+    # initialized by the batch before that.
+    @functools.cached_property
+    def base_ctx(self):
+        return self.diagram.create_context()
+
+    @functools.cached_property
+    def blocks(self):
+        # After a context: blocks decide in ``initialize`` whether they draw
+        # entropy and whether they want a stream per member.
+        self.base_ctx
+        return find_random_blocks(self.diagram)
+
+    @functools.cached_property
+    def seeded_ids(self):
+        if self.seed is not None:
+            moved = [b for b in self.blocks if b.takes_job_seed]
+        else:
+            moved = [b for b in self.blocks if b.per_member]
+        return [b.system.system_id for b in moved]
+
+    def updates(self, i):
+        return {path: jnp.asarray(arr[i]) for path, arr in self.param_batches.items()}
+
+    def seeds(self):
+        if self.seed is None:
+            return None
+        return [member_seed(self.seed, i) for i in range(self.n)]
+
+    def start(self, context, i):
+        """``context`` as member ``i`` starts it (only its random blocks move)."""
+        if not self.seeded_ids:
+            return context
+        return seed_member(self.blocks, context, i, self.seed)
+
+    def context(self, i):
+        """Member ``i``'s initial context: its parameter values, then its seed."""
+        return self.start(_pure_patch_context(self.base_ctx, self.updates(i)), i)
+
+    def stacked_random_leaves(self):
+        """``{system_id: leaf context}`` of the seeded blocks, stacked over
+        members, or ``{}`` when no member differs from another by its seed."""
+        if not self.seeded_ids:
+            return {}
+        rows = [
+            [ctx[sid] for sid in self.seeded_ids]
+            for ctx in (self.context(i) for i in range(self.n))
+        ]
+        return {
+            sid: jax.tree_util.tree_map(
+                lambda *xs: jnp.stack([jnp.asarray(x) for x in xs]),
+                *[row[k] for row in rows],
+            )
+            for k, sid in enumerate(self.seeded_ids)
+        }
+
+    def resolve_solver(self, options, t_span):
+        """``options`` with ``ode_solver_method="auto"`` resolved as
+        ``simulate`` resolves it, from member 0, and the reason (or ``None``).
+
+        ``simulate`` keeps one decision per model lineage, so a member
+        replayed alone on a ``with_parameters`` copy runs the same method.
+        """
+        if not (
+            options.ode_solver_method in ("auto", "default")
+            and options.math_backend == "jax"
+            and options.enable_tracing
+            and not options.record_solver_states
+        ):
+            return options, None
+        from .stiffness import resolve_auto_method
+
+        method, reason = resolve_auto_method(
+            self.diagram, self.context(0), t_span, options.rtol, options.atol
+        )
+        options = dataclasses.replace(options, ode_solver_method=method)
+        return options, {"method": method, **reason}
+
+    def manifests(self, options, solver_choice):
+        """The manifest ``simulate`` records for each member replayed alone."""
+        from ..framework.parameter import ParameterCache
+        from .provenance import _compute_config_hash, _system_fingerprint
+
+        shared = compute_provenance(self.diagram, options, solver_choice=solver_choice)
+        seeds = self.seeds() or [None] * self.n
+        states = None if self.seeded_ids else initial_random_states(
+            self.diagram, self.base_ctx
+        )
+        owners = {}
+        for path in self.param_batches:
+            owner, name = resolve_parameter_path(self.diagram, path)
+            owners[path] = owner.dynamic_parameters[name]
+        rows = []
+        for i in range(self.n):
+            overrides = {
+                param: self.param_batches[path][i] for path, param in owners.items()
+            }
+            with ParameterCache.overrides(overrides):
+                system = _system_fingerprint(self.diagram)
+            random_states = (
+                states if states is not None
+                else initial_random_states(self.diagram, self.context(i))
+            )
+            config_hash = _compute_config_hash(
+                options=shared.options,
+                system=system,
+                jaxonomy_version=shared.jaxonomy_version,
+                jax_version=shared.jax_version,
+                seed=seeds[i],
+                random_states=random_states,
+            )
+            rows.append(
+                dataclasses.replace(
+                    shared,
+                    system=system,
+                    config_hash=config_hash,
+                    seed=seeds[i],
+                    random_states=dict(random_states),
+                )
+            )
+        return rows
+
+
+# ---------------------------------------------------------------------------
 # Kernel path (single JIT compilation, optional vmap)
 # ---------------------------------------------------------------------------
 
@@ -538,8 +748,31 @@ def simulate_batch(
     use_vmap: bool = False,
     _force_loop: bool = False,
     lazy: bool = False,
+    seed: int | None = None,
 ) -> BatchSimulationResults:
     """Run ``N`` simulations differing only by parameters given in ``param_batches``.
+
+    **Reproducing a member.** With ``seed=N`` (a job seed, as for
+    :func:`simulate`), member ``i`` runs with the job seed
+    ``member_seed(N, i)`` (``N`` itself for member 0), recorded in
+    ``results.seeds``; its swept values are in ``results.parameters``. So::
+
+        row = {k: v[i] for k, v in results.parameters.items()}
+        simulate(diagram.with_parameters(row), ..., seed=results.seeds[i])
+
+    gives row ``i`` bit for bit (same options, recorded signals and results
+    options). The solver ``"auto"`` resolves to is picked once, from member
+    0, as ``simulate`` picks it. A random block built with
+    ``fold_in_batch_index=True`` draws a stream of its own in each member:
+    from the job seed when there is one, otherwise from
+    ``member_seed(<its seed>, i)``, so member 0 is the model run alone. The
+    rows are the same on every execution path. See
+    :mod:`jaxonomy.simulation.seeding`.
+
+    **Kernel reuse.** The compiled kernel is kept in ``simulate``'s kernel
+    cache, so a second call on the same diagram with the same options,
+    recorded signals and horizon compiles nothing (on the vmap path, for
+    the same batch size).
 
     **Execution paths**:
 
@@ -586,9 +819,14 @@ def simulate_batch(
             diagrams only). Raises ``ValueError`` if the diagram is not pure-JAX.
         _force_loop: If ``True``, always use the loop path regardless of diagram
             type (useful for testing / debugging).
+        seed: Optional job seed, an integer in ``[0, 2**63 - 1]``; each
+            member's seed is derived from it and the member's index.
 
     Returns:
-        :class:`BatchSimulationResults` with ``outputs[name].shape[0] == N``.
+        :class:`BatchSimulationResults` with ``outputs[name].shape[0] == N``,
+        the swept values in ``parameters``, the member seeds in ``seeds``
+        and, with ``record_provenance=True``, one manifest per row in
+        ``manifests``.
 
     Raises:
         ValueError: Inconsistent batch sizes, missing options, or invalid backend.
@@ -614,6 +852,8 @@ def simulate_batch(
             f"simulate_batch only supports math_backend='jax', got {options.math_backend!r}."
         )
 
+    if seed is not None:
+        seed = check_job_seed(seed)
     n = _infer_batch_size(param_batches)
     opts = dataclasses.replace(options, enable_autodiff=False)
 
@@ -636,30 +876,190 @@ def simulate_batch(
     param_batches = _canonical_parameter_names(diagram, param_batches)
 
     # T-110-followup-attach-on-batch: capture provenance ONCE at the start
-    # of the batch (shared across all replicas — the only thing that
-    # differs per-replica is the parameter dict, which is already in
-    # ``param_batches``).  Captured before dispatch so the manifest's
+    # of the batch.  Captured before dispatch so the manifest's
     # timestamp records when the batch began; default-off path stays
     # byte-equivalent because ``compute_provenance`` is never called when
     # ``record_provenance=False``.
     provenance_manifest: ProvenanceManifest | None = None
     if getattr(options, "record_provenance", False):
-        provenance_manifest = compute_provenance(diagram, options)
+        provenance_manifest = compute_provenance(diagram, options, seed=seed)
+
+    members = _Members(diagram, param_batches, n, seed)
 
     if use_kernel:
+        opts, solver_choice = members.resolve_solver(opts, t_span)
         result = _simulate_batch_kernel(
-            diagram, t_span, param_batches, opts, recorded_signals,
-            results_options, use_vmap, n, lazy=lazy,
+            diagram, t_span, opts, recorded_signals,
+            results_options, use_vmap, members, lazy=lazy,
         )
     else:
+        # ``simulate`` resolves "auto" for each member; a ``with_parameters``
+        # copy shares the decision of its original, which is read back after.
         result = _simulate_batch_loop(
             diagram, t_span, param_batches, opts, recorded_signals,
-            results_options, n,
+            results_options, n, seed,
         )
+        if provenance_manifest is not None:
+            opts, solver_choice = members.resolve_solver(opts, t_span)
 
+    result.parameters = {
+        path: np.asarray(values) for path, values in param_batches.items()
+    }
+    result.seeds = members.seeds()
     if provenance_manifest is not None:
         result.provenance = provenance_manifest
+        resolved = _apply_results_options(
+            _check_options(diagram, opts, t_span, recorded_signals),
+            results_options,
+            t_span,
+        )
+        result.manifests = members.manifests(resolved, solver_choice)
     return result
+
+
+# Members in the timed probe of ``estimate_batch_cost``: enough to share the
+# per-call overhead among them, few enough to stay cheap.
+_PROBE_MEMBERS = 8
+
+
+@dataclasses.dataclass(frozen=True)
+class BatchCostEstimate:
+    """What :func:`estimate_batch_cost` predicts for a batch of ``n`` members.
+
+    Attributes:
+        n: The number of members priced.
+        wall_time: Seconds for ``simulate_batch`` with ``n`` members on a cold
+            kernel cache: ``compile_time + n * time_per_member``.
+        memory: Bytes held at once: ``state_bytes_per_member`` for every
+            member resident on the device (all ``n`` on the vmap path, one
+            otherwise) plus ``n * result_bytes_per_member`` and the time
+            vector on the host.
+        compile_time: Seconds the first call took beyond a warm one (tracing
+            and compiling). A later call on the same diagram, options and
+            horizon reuses the kernel and does not pay it, except on the vmap
+            path with another batch size.
+        time_per_member: Seconds of the warm call divided by the members it
+            ran (its per-call overhead shared among them).
+        state_bytes_per_member: Bytes of one member's recording buffers and
+            context.
+        result_bytes_per_member: Bytes of one member's finished rows.
+        method: How the numbers were obtained, and what they leave out.
+    """
+
+    n: int
+    wall_time: float
+    memory: int
+    compile_time: float
+    time_per_member: float
+    state_bytes_per_member: int
+    result_bytes_per_member: int
+    method: str
+
+
+def estimate_batch_cost(
+    diagram: Diagram,
+    t_span: tuple[float, float],
+    param_batches: dict[str, Any],
+    options: SimulatorOptions | None = None,
+    recorded_signals: dict[str, OutputPort] | None = None,
+    results_options: ResultsOptions | None = None,
+    use_vmap: bool = False,
+    *,
+    n: int | None = None,
+    seed: int | None = None,
+) -> BatchCostEstimate:
+    """Estimate the wall time (seconds) and memory (bytes) of a batch.
+
+    Runs the first ``m = min(n, 8)`` members of ``param_batches`` (fewer if
+    it has fewer) through :func:`simulate_batch` twice, with the arguments
+    the batch would take: the first call traces and compiles, the second
+    reuses the compiled kernel. The time is linear in ``n`` from that warm
+    call, which shares the per-call overhead among its ``m`` members. It
+    takes the compile of the probe's size for the batch's, which on the
+    vmap path (compiled per batch size) may differ, and on a parallel device,
+    where the vmap path runs members side by side, the run part over-counts.
+    Memory counts the recording buffers and context of each
+    member resident at once and the finished rows of every member; it
+    leaves out solver workspace, XLA temporaries and compiled code. The
+    returned ``method`` says the same with the measured numbers.
+
+    Args:
+        diagram, t_span, param_batches, options, recorded_signals,
+            results_options, use_vmap, seed: As for :func:`simulate_batch`.
+        n: The number of members to price; defaults to the batch size of
+            ``param_batches``.
+
+    Returns:
+        A :class:`BatchCostEstimate`; ``wall_time`` in seconds, ``memory``
+        in bytes.
+    """
+    size = _infer_batch_size(param_batches)
+    n = size if n is None else int(n)
+    if n < 1:
+        raise ValueError(f"n must be a positive number of members, got {n}")
+    m = min(n, size, _PROBE_MEMBERS)
+    probe = {path: jnp.asarray(v)[:m] for path, v in param_batches.items()}
+
+    def run():
+        start = _time.perf_counter()
+        result = simulate_batch(
+            diagram, t_span, probe, options, recorded_signals,
+            results_options=results_options, use_vmap=use_vmap, seed=seed,
+        )
+        return _time.perf_counter() - start, result
+
+    cold, _ = run()
+    warm, result = run()
+    compile_time = max(cold - warm, 0.0)
+    per_member = warm / m
+
+    # Recorded rows per member: the fixed grid, or the recording buffer.
+    resolved = _apply_results_options(
+        _check_options(
+            diagram, dataclasses.replace(options, enable_autodiff=False),
+            t_span, recorded_signals,
+        ),
+        results_options,
+        t_span,
+    )
+    grid = getattr(resolved, "_fixed_results_grid", None)
+    rows = int(grid[2]) + 1 if grid is not None else int(resolved.buffer_length)
+    time_row = np.asarray(result.time).dtype.itemsize
+    signal_row = sum(
+        int(np.prod(np.shape(v)[2:], dtype=np.int64)) * np.asarray(v).dtype.itemsize
+        for v in result.outputs.values()
+    )
+    context_bytes = sum(
+        int(np.asarray(leaf).nbytes)
+        for leaf in jax.tree_util.tree_leaves(diagram.create_context())
+    )
+    state_bytes = rows * (time_row + signal_row) + context_bytes
+    result_bytes = sum(int(np.asarray(v).nbytes) // m for v in result.outputs.values())
+    time_bytes = int(np.asarray(result.time).nbytes)
+    resident = n if use_vmap else 1
+    method = (
+        f"Timed a batch of the first {m} member(s) twice: {cold:.3g} s cold "
+        f"(tracing and compiling) and {warm:.3g} s warm; wall time = compile "
+        f"({compile_time:.3g} s) + {n} x {per_member:.3g} s, linear in the "
+        f"number of members (the per-call overhead shared among {m}; the "
+        "vmap path compiles again for another batch size, and on a parallel "
+        "device runs members side by side). Memory = "
+        f"{resident} member(s) resident x {state_bytes} B ({rows} recorded "
+        f"rows of {time_row + signal_row} B plus a {context_bytes} B "
+        f"context) + {n} x {result_bytes} B of finished rows + the "
+        f"{time_bytes} B time vector; solver workspace, XLA temporaries "
+        "and compiled code are not counted."
+    )
+    return BatchCostEstimate(
+        n=n,
+        wall_time=compile_time + n * per_member,
+        memory=resident * state_bytes + n * result_bytes + time_bytes,
+        compile_time=compile_time,
+        time_per_member=per_member,
+        state_bytes_per_member=state_bytes,
+        result_bytes_per_member=result_bytes,
+        method=method,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -667,8 +1067,8 @@ def simulate_batch(
 # ---------------------------------------------------------------------------
 
 def _simulate_batch_kernel(
-    diagram, t_span, param_batches, opts, recorded_signals,
-    results_options, use_vmap, n, lazy=False,
+    diagram, t_span, opts, recorded_signals,
+    results_options, use_vmap, members, lazy=False,
 ):
     """Execute the batch using a single JIT-compiled kernel (or vmap)."""
     from ..backend import set_backend
@@ -679,26 +1079,18 @@ def _simulate_batch_kernel(
     # finalize below takes its exact-slicing path instead of resampling.
     opts_k = _apply_results_options(opts_k, results_options, t_span)
 
-    # Build one base context for the original diagram
-    base_ctx = diagram.create_context()
-
-    # Stacked parameter arrays: {path: jnp.array shape (N, ...)}
-    stacked = {path: jnp.asarray(arr) for path, arr in param_batches.items()}
-
     if use_vmap:
         return _vmap_path(
-            diagram, base_ctx, t_span, opts_k, recorded_signals,
-            stacked, n, lazy=lazy,
+            diagram, t_span, opts_k, recorded_signals, members, lazy=lazy,
         )
     else:
         return _scan_kernel_path(
-            diagram, base_ctx, t_span, opts_k, recorded_signals,
-            stacked, n, lazy=lazy,
+            diagram, t_span, opts_k, recorded_signals, members, lazy=lazy,
         )
 
 
 def _scan_kernel_path(
-    diagram, base_ctx, t_span, opts, recorded_signals, stacked, n, lazy=False,
+    diagram, t_span, opts, recorded_signals, members, lazy=False,
 ):
     """Single JIT compilation; run N times sequentially with different contexts."""
     from .simulator import Simulator
@@ -706,23 +1098,22 @@ def _scan_kernel_path(
 
     set_backend("jax")
 
-    # Build simulator ONCE
-    ode_solver = ODESolver(diagram, options=opts.ode_options)
-    sim = Simulator(diagram, ode_solver=ode_solver, options=opts)
-
     t0 = float(t_span[0])
     tf = float(t_span[1])
+    n = members.n
 
-    @jax.jit
-    def _kernel(context):
-        """JIT-compiled kernel: accepts context, returns SimulatorState."""
-        return sim.advance_to(tf, context.with_time(t0))
+    def build():
+        ode_solver = ODESolver(diagram, options=opts.ode_options)
+        sim = Simulator(diagram, ode_solver=ode_solver, options=opts)
 
-    # Extract output-port information ONCE
-    signal_port_indices = {
-        sig_name: (port.system.system_id, port.index)
-        for sig_name, port in recorded_signals.items()
-    }
+        @jax.jit
+        def _kernel(context):
+            """JIT-compiled kernel: accepts context, returns SimulatorState."""
+            return sim.advance_to(tf, context.with_time(t0))
+
+        return sim, _kernel
+
+    _kernel = _cached_batch_kernel("scan", diagram, opts, t_span, build)
 
     # Overflow (T-138 decimation) is detected host-side after each
     # kernel call; warn at most once per batch to avoid N repeats.
@@ -732,9 +1123,7 @@ def _scan_kernel_path(
         time_list = []
         out_lists = {k: [] for k in recorded_signals}
         for i in range(n):
-            updates = {path: jnp.asarray(stacked[path][i]) for path in stacked}
-            ctx_i = _pure_patch_context(base_ctx, updates)
-            sim_state = _kernel(ctx_i)
+            sim_state = _kernel(members.context(i))
             if not _overflow_warned:
                 _overflow_warned = maybe_warn_recording_truncation(
                     sim_state.results_data, opts.buffer_length,
@@ -755,10 +1144,7 @@ def _scan_kernel_path(
     # this drops ~1 s off wall clock vs. ``jnp.interp`` which re-jits per
     # shape combination.
     for i in range(n):
-        updates = {path: jnp.asarray(stacked[path][i]) for path in stacked}
-        ctx_i = _pure_patch_context(base_ctx, updates)
-
-        sim_state = _kernel(ctx_i)
+        sim_state = _kernel(members.context(i))
         results_data = sim_state.results_data
         if not _overflow_warned:
             _overflow_warned = maybe_warn_recording_truncation(
@@ -797,7 +1183,7 @@ def _scan_kernel_path(
 
 
 def _vmap_path(
-    diagram, base_ctx, t_span, opts, recorded_signals, stacked, n, lazy=False,
+    diagram, t_span, opts, recorded_signals, members, lazy=False,
 ):
     """True vmap: vectorise the simulation over the batch dimension.
 
@@ -810,35 +1196,38 @@ def _vmap_path(
 
     set_backend("jax")
 
-    ode_solver = ODESolver(diagram, options=opts.ode_options)
-    sim = Simulator(diagram, ode_solver=ode_solver, options=opts)
-    sim.batched = True  # run under jax.vmap below
-    sim.batch_axis_name = "batch"
-
     t0 = float(t_span[0])
     tf = float(t_span[1])
+    n = members.n
 
-    def _kernel_single(context, updates):
-        """Unbatched kernel used as vmap target."""
-        # Patched per member, so a parameter computed from a varied one is
-        # recomputed from that member's value.
-        context = _pure_patch_context(context, updates)
-        return sim.advance_to(tf, context.with_time(t0))
+    def build():
+        ode_solver = ODESolver(diagram, options=opts.ode_options)
+        sim = Simulator(diagram, ode_solver=ode_solver, options=opts)
+        sim.batched = True  # run under jax.vmap below
+        sim.batch_axis_name = _MEMBER_AXIS
+
+        def _kernel_single(context, updates):
+            """Unbatched kernel used as vmap target."""
+            # Patched per member, so a parameter computed from a varied one is
+            # recomputed from that member's value.
+            context = _pure_patch_context(context, updates)
+            return sim.advance_to(tf, context.with_time(t0))
+
+        return sim, jax.jit(jax.vmap(_kernel_single, axis_name=_MEMBER_AXIS))
+
+    batched_kernel = _cached_batch_kernel("vmap", diagram, opts, t_span, build)
 
     # Build a batched context by broadcasting all arrays to shape (N, ...); the
-    # batch-varied parameters are patched in per member inside the vmap.
+    # batch-varied parameters are patched in per member inside the vmap, and
+    # the random blocks a member seed moves start from each member's state.
     batched_ctx = jax.tree_util.tree_map(
         lambda x: jnp.broadcast_to(jnp.asarray(x)[None], (n,) + jnp.asarray(x).shape),
-        base_ctx,
+        members.base_ctx,
     )
+    for system_id, leaf in members.stacked_random_leaves().items():
+        batched_ctx = batched_ctx.with_subcontext(system_id, leaf)
 
-    # vmap over axis-0 of all arrays in batched_ctx.
-    # ``axis_name="batch"`` is required so that stochastic-source blocks
-    # opting into ``fold_in_batch_index=True`` (T-122-followup-vmap-fold-in)
-    # can call ``jax.lax.axis_index("batch")`` inside their per-step update
-    # to derive a per-replica independent PRNG stream.  The name is a no-op
-    # for blocks that don't use it.
-    batch_sim_states = jax.vmap(_kernel_single, axis_name="batch")(batched_ctx, stacked)
+    batch_sim_states = batched_kernel(batched_ctx, members.param_batches)
 
     # Finalize: the results_data has shape (N, T, ...) due to vmap
     results_data_batch = batch_sim_states.results_data
@@ -920,6 +1309,7 @@ def _vmap_path(
 
 def _simulate_batch_loop(
     diagram, t_span, param_batches, opts, recorded_signals, results_options, n,
+    seed=None,
 ):
     """Execute the batch using the safe Python loop (one simulate() call per element)."""
     time_ref = None
@@ -937,6 +1327,9 @@ def _simulate_batch_loop(
         updates = {path: jnp.asarray(arr[i]) for path, arr in param_batches.items()}
         d = diagram.with_parameters(updates)
         ctx = d.create_context()
+        if seed is None:
+            # Only the blocks that ask for a stream per member move.
+            ctx = seed_member(find_random_blocks(d), ctx, i, None)
         sig = _remap_recorded_signals(diagram, d, recorded_signals)
         opts_i = _check_options(d, opts, t_span, sig)
         res = simulate(
@@ -946,6 +1339,7 @@ def _simulate_batch_loop(
             options=opts_i,
             results_options=results_options,
             recorded_signals=sig,
+            seed=None if seed is None else member_seed(seed, i),
         )
         if res.outputs is None:
             raise RuntimeError("simulate_batch: simulate returned no outputs")
