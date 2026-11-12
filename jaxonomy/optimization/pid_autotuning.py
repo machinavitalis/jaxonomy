@@ -14,6 +14,7 @@ proportional–integral–derivative controller and measurement filter by optimi
 IET Control Theory & Applications, 11(3), pp.341-348.
 """
 
+import warnings
 from dataclasses import dataclass
 from functools import partial
 
@@ -82,6 +83,20 @@ class OptResults:
     fun: np.ndarray | float
     success: bool
     message: str
+    Ms_realized: float = float("nan")
+    Mt_realized: float = float("nan")
+
+
+# The constraints are imposed this far (relative) below the requested Ms / Mt,
+# so that the peak verified on the dense grid, which may sit between the
+# constraint grid's points or carry the solver's constraint tolerance, still
+# meets the request. 0.01 % is immaterial to a design and larger than what
+# SLSQP, trust-constr and IPOPT leave on their grid; a peak above the request
+# is a miss, however small.
+_PEAK_MARGIN = 1e-4
+# Rounds of constraint-grid refinement after a solve whose verified peak
+# exceeds the request (an exchange method for the semi-infinite constraint).
+_MAX_GRID_REFINEMENTS = 3
 
 
 def make_closed_loop_pid_system(system, metric, kp=0.1, ki=0.1, kd=0.1, n=100):
@@ -144,9 +159,12 @@ class AutoTuner:
         pid_gains_upper_bounds: list or Array, optional
             Upper bounds for PID gains [kp, ki, kd]. Lower bounds are set to 0
         Ms: float, optional
-            Maximum sensitivity
+            Maximum sensitivity, the peak of |1 / (1 + L(jw))|
         Mt: float, optional
-            Maximum complementary sensitivity
+            Maximum complementary sensitivity, the peak of |L / (1 + L)|.
+            Both peaks are taken on the loop L = P C with the PID block the
+            tuner designs, C(s) = kp + ki/s + kd n s / (s + n), so the
+            derivative filter `n` is included.
         add_filter: bool, optional
             Add measurement filter (currently not implemented)
         method: str, optional
@@ -161,6 +179,13 @@ class AutoTuner:
                 - "nlopt-isres"
                 - "nlopt-ags"
                 - "nlopt-direct"
+        omega_grid: array, optional
+            Frequencies (rad/s) at which the Ms and Mt constraints are imposed
+            during optimization. By default the grid is derived from the
+            plant's poles and zeros, the filter `n` and the PID zeros at the
+            initial gains and at the upper bounds, spanning two decades
+            beyond them; after each solve it is refined where the verified
+            peak exceeds the request. A grid given here is used as is.
 
     Notes:
 
@@ -170,6 +195,12 @@ class AutoTuner:
 
     Post initialization the `tune` method should be called to obtain the optimal PID
     gains. See `notebooks/opt_framework/pid_autotuning.ipynb` for an example.
+
+    `tune` checks the design it returns: the realised peaks, taken on a dense
+    grid that also spans the closed-loop poles, are in `res.Ms_realized` and
+    `res.Mt_realized` (infinite when the closed loop is unstable). When either
+    exceeds the request, or the closed loop is unstable, `res.success` is False
+    and a warning names the peaks.
 
     """
 
@@ -187,6 +218,7 @@ class AutoTuner:
         Mt=100.0,
         add_filter=False,  # NOTE: add measurement filter (currently not implemented)
         method="scipy-slsqp",
+        omega_grid=None,
     ):
         if isinstance(plant, LTISystem):  # LTISystem includes TransferFunction
             linear_plant = plant
@@ -230,8 +262,10 @@ class AutoTuner:
         self.add_filter = add_filter
         self.method = method
 
-        self.omega_grid = 10.0 ** jnp.linspace(-2, 2, 1000)
-        # self.omega_grid = 10.0 ** jnp.linspace(-1, 2, 150)
+        self._refine_grid = omega_grid is None
+        if omega_grid is None:
+            omega_grid = self._default_omega_grid()
+        self.omega_grid = jnp.sort(jnp.asarray(omega_grid, dtype=float).ravel())
         self.options = SimulatorOptions(
             enable_autodiff=True,
             max_major_step_length=0.01,  # rtol=1e-08, atol=1e-10
@@ -267,7 +301,8 @@ class AutoTuner:
 
     @partial(jax.jit, static_argnums=(0,))
     def Cs(self, kp, ki, kd, s):
-        return kp + ki / s + kd * s
+        # The PID block's own transfer function, derivative filter included.
+        return kp + ki / s + kd * self.n * s / (s + self.n)
 
     @partial(jax.jit, static_argnums=(0,))
     def circle_constraint_(self, kp, ki, kd, omega, c, r):
@@ -291,34 +326,190 @@ class AutoTuner:
         )
         return jnp.array([jnp.min(g_Ms), jnp.min(g_Mt)])
 
-    @partial(jax.jit, static_argnums=(0,))
     def constraints(self, pid_params):
+        """[Ms - max|S|, Mt - max|T|] over `self.omega_grid`; >= 0 when met."""
+        return self._constraints_on_grid(pid_params, self.omega_grid)
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _constraints_on_grid(self, pid_params, omega_grid):
         kp, ki, kd = pid_params
         S_grid = 1.0 / (
             1.0
-            + self.Ps_vectorized(self.omega_grid * 1.0j)
-            * self.Cs_vectorized(kp, ki, kd, self.omega_grid * 1.0j)
+            + self.Ps_vectorized(omega_grid * 1.0j)
+            * self.Cs_vectorized(kp, ki, kd, omega_grid * 1.0j)
         )
         T_grid = 1.0 - S_grid
 
         S_grid = self.vec_absolute(S_grid)
         T_grid = self.vec_absolute(T_grid)
 
-        return jnp.array([self.Ms - jnp.max(S_grid), self.Mt - jnp.max(T_grid)])
+        return jnp.array(
+            [
+                self.Ms * (1.0 - _PEAK_MARGIN) - jnp.max(S_grid),
+                self.Mt * (1.0 - _PEAK_MARGIN) - jnp.max(T_grid),
+            ]
+        )
+
+    # ------------------------------------------------------------------
+    # Frequency grids and verification of the realised design (numpy)
+    # ------------------------------------------------------------------
+
+    def _plant_matrices(self):
+        return tuple(np.asarray(m, dtype=float) for m in (self.A, self.B, self.C, self.D))
+
+    def _characteristic_frequencies(self, gain_sets):
+        """|poles| and |zeros| of the plant, the filter `n`, and the |zeros|
+        of the PID for each gain triple in `gain_sets`."""
+        A, B, C, D = self._plant_matrices()
+        num = np.atleast_1d(scipy.signal.ss2tf(A, B, C, D)[0][0])
+        # Leading numerator terms at roundoff level of the largest are zeros of
+        # a lower-degree numerator; kept, they read as spurious far-out zeros.
+        num = num[np.argmax(np.abs(num) > 1e-9 * np.abs(num).max()) :]
+        zeros, poles = np.roots(num), np.linalg.eigvals(A)
+        freqs = [np.abs(poles), np.abs(zeros), np.array([float(self.n)])]
+        for kp, ki, kd in gain_sets:
+            # numerator of kp + ki/s + kd n s/(s+n) over s (s + n)
+            num = [kp + kd * self.n, kp * self.n + ki, ki * self.n]
+            if np.all(np.isfinite(num)) and np.any(num):
+                freqs.append(np.abs(np.roots(np.trim_zeros(num, "f"))))
+        freqs = np.concatenate(freqs)
+        return freqs[np.isfinite(freqs) & (freqs > 0)]
+
+    @staticmethod
+    def _log_grid(freqs, decades_beyond, points_per_decade):
+        lo = np.log10(freqs.min()) - decades_beyond
+        hi = np.log10(freqs.max()) + decades_beyond
+        return np.logspace(lo, hi, int(np.ceil((hi - lo) * points_per_decade)) + 1)
+
+    def _default_omega_grid(self):
+        gain_sets = [np.asarray(self.pid_gains_0, dtype=float)]
+        if np.all(np.isfinite(np.asarray(self.ub, dtype=float))):
+            gain_sets.append(np.asarray(self.ub, dtype=float))
+        freqs = self._characteristic_frequencies(gain_sets)
+        # Peaks of |S| and |T| sit where |L| is near 1, between the slowest
+        # and the fastest of these frequencies for gains near the ones given;
+        # two decades on each side cover that, and the verification after
+        # each solve refines the grid wherever a peak still falls between or
+        # beyond its points.
+        return self._log_grid(freqs, decades_beyond=2, points_per_decade=100)
+
+    def _loop_response(self, pid_params, omega):
+        """L(jw) of the plant and the PID block (filter `n` included)."""
+        A, B, C, D = self._plant_matrices()
+        kp, ki, kd = (float(g) for g in pid_params)
+        s = 1j * np.asarray(omega, dtype=float)
+        X = np.linalg.solve(
+            s[:, None, None] * np.eye(A.shape[0]) - A,
+            np.broadcast_to(B, (s.size,) + B.shape).astype(complex),
+        )
+        P = (C @ X)[:, 0, 0] + D[0, 0]
+        return P * (kp + ki / s + kd * self.n * s / (s + self.n))
+
+    def _closed_loop_poles(self, pid_params):
+        A, B, C, D = self._plant_matrices()
+        kp, ki, kd = (float(g) for g in pid_params)
+        n = float(self.n)
+        if ki == 0.0:
+            # Without integral action the PID's integrator state does not
+            # reach the output; leave that hidden mode at s = 0 out.
+            Ac, Bc, Cc = np.array([[-n]]), np.array([[1.0]]), np.array([[-kd * n * n]])
+        else:
+            Ac = np.array([[0.0, 1.0], [0.0, -n]])
+            Bc = np.array([[0.0], [1.0]])
+            Cc = np.array([[ki * n, (kp * n + ki) - (kp + kd * n) * n]])
+        Dc = kp + kd * n
+        m = 1.0 / (1.0 + Dc * D[0, 0])
+        A_cl = np.block(
+            [
+                [A - m * Dc * B @ C, m * B @ Cc],
+                [-Bc @ (C - m * Dc * D[0, 0] * C), Ac - m * D[0, 0] * Bc @ Cc],
+            ]
+        )
+        return np.linalg.eigvals(A_cl)
+
+    def _realized_peaks(self, pid_params):
+        """Verified (Ms, w_Ms, Mt, w_Mt) of a design; Ms = Mt = inf if the
+        closed loop is unstable."""
+        gains = np.asarray(pid_params, dtype=float)
+        poles = self._closed_loop_poles(gains)
+        if not np.all(poles.real < 0.0):
+            return np.inf, np.nan, np.inf, np.nan
+        freqs = np.concatenate(
+            [self._characteristic_frequencies([gains]), np.abs(poles)]
+        )
+        freqs = freqs[np.isfinite(freqs) & (freqs > 0)]
+        # Three decades beyond every open- and closed-loop frequency at 200
+        # points per decade, then a fine pass around each maximum.
+        omega = self._log_grid(freqs, decades_beyond=3, points_per_decade=200)
+        peaks = []
+        for transfer in (lambda L: 1.0 / (1.0 + L), lambda L: L / (1.0 + L)):
+            mag = np.abs(transfer(self._loop_response(gains, omega)))
+            i = int(np.argmax(mag))
+            fine = np.logspace(
+                np.log10(omega[max(i - 1, 0)]),
+                np.log10(omega[min(i + 1, omega.size - 1)]),
+                401,
+            )
+            fine_mag = np.abs(transfer(self._loop_response(gains, fine)))
+            j = int(np.argmax(fine_mag))
+            peaks += [float(fine_mag[j]), float(fine[j])]
+        return tuple(peaks)
 
     def tune(self):
         x0 = jnp.array(self.pid_gains_0)
+        grid = np.asarray(self.omega_grid)
+        rounds = _MAX_GRID_REFINEMENTS if self._refine_grid else 0
+        print(f"Tuning with {self.method}")
+        for _ in range(rounds + 1):
+            res = self._solve(x0, jnp.asarray(grid))
+            Ms_r, w_Ms, Mt_r, w_Mt = self._realized_peaks(res.x)
+            missed = [
+                w
+                for asked, got, w in ((self.Ms, Ms_r, w_Ms), (self.Mt, Mt_r, w_Mt))
+                if got > asked and np.isfinite(w)
+            ]
+            if not missed:
+                break
+            # Impose the constraints where the verified peak exceeded them,
+            # densely around it, and solve again from the design found.
+            patches = [w * np.logspace(-0.1, 0.1, 41) for w in missed]
+            grid = np.unique(np.concatenate([grid, *patches]))
+            x0 = jnp.asarray(res.x)
+        self.omega_grid = jnp.asarray(grid)
+
+        res.Ms_realized, res.Mt_realized = Ms_r, Mt_r
+        problems = []
+        if not np.isfinite(Ms_r):
+            problems.append("the closed loop is unstable")
+        else:
+            if Ms_r > self.Ms:
+                problems.append(f"sensitivity peak {Ms_r:.4g} > Ms = {self.Ms:.4g}")
+            if Mt_r > self.Mt:
+                problems.append(
+                    f"complementary sensitivity peak {Mt_r:.4g} > Mt = {self.Mt:.4g}"
+                )
+        if problems:
+            note = "AutoTuner design misses its constraints: " + "; ".join(problems)
+            res.success = False
+            res.message = f"{note} (solver: {res.message})"
+            warnings.warn(note, stacklevel=2)
+        return res.x, res
+
+    def _solve(self, x0, omega_grid):
         bounds = list(zip(self.lb, self.ub))
 
         obj = jax.jit(self.objective)
-        cons = jax.jit(self.constraints)
+
+        def constraints(pid_params):
+            return self._constraints_on_grid(pid_params, omega_grid)
+
+        cons = jax.jit(constraints)
 
         obj_grad = jax.grad(self.objective)
         obj_hess = jax.jit(jax.hessian(self.objective))
 
-        cons_jac = jax.jit(jax.jacfwd(self.constraints))
+        cons_jac = jax.jit(jax.jacfwd(constraints))
 
-        print(f"Tuning with {self.method}")
         if self.method in SCIPY_METHODS:
             constraints_scipy = NonlinearConstraint(cons, 0.0, jnp.inf, jac=cons_jac)
 
@@ -333,7 +524,7 @@ class AutoTuner:
             )
 
         elif self.method == "ipopt":
-            cons_hess = jax.hessian(self.constraints)
+            cons_hess = jax.hessian(constraints)
             cons_hess_vp = jax.jit(
                 lambda x, v: jnp.sum(
                     # pylint: disable-next=not-callable
@@ -437,7 +628,7 @@ class AutoTuner:
 
         else:
             raise ValueError("Invalid method")
-        return res.x, res
+        return res
 
     def plot_freq_response(
         self, pid_params, plant_tf_num, plant_tf_den, Ms=None, Mt=None
@@ -449,7 +640,10 @@ class AutoTuner:
             Mt = self.Mt
 
         kp, ki, kd = pid_params
-        Cs = ct.TransferFunction([kd, kp, ki], [1, 0], name="PID")
+        n = self.n  # the PID block's derivative filter, as in the constraints
+        Cs = ct.TransferFunction(
+            [kp + kd * n, kp * n + ki, ki * n], [1, n, 0], name="PID"
+        )
         Ps = ct.TransferFunction(plant_tf_num, plant_tf_den, name="Plant")
 
         # Plot Gang of Four transfer functions
