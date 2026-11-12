@@ -143,6 +143,7 @@ __all__ = [
     "Notch",
     "EdgeDetection",
     "Decimator",
+    "FirstOrderHold",
     "PIDController2DOF",
     "RateTransition",
     # nonlinearities

@@ -63,6 +63,7 @@ __all__ = [
     "Notch",
     "EdgeDetection",
     "Decimator",
+    "FirstOrderHold",
     "PIDController2DOF",
     "RateTransition",
 ]
@@ -1610,6 +1611,12 @@ class ZeroOrderHold(LeafSystem):
             The time step of the discrete update.
     """
 
+    # The hold samples its input at its own period, so
+    # ``detect_rate_mismatches`` does not report the connection into it
+    # when the hold feeds a block at its own period (it is then the
+    # bridge).  Its output is an ordinary signal at ``dt``.
+    _jaxonomy_resamples_input = True
+
     @parameters(static=["dt"])
     def __init__(self, dt, *args, dtype=None, **kwargs):
         # T-038a-followup-other-blocks: per-block dtype override; stored
@@ -2282,11 +2289,167 @@ class Decimator(LeafSystem):
         )
 
 
+_FirstOrderHoldState = namedtuple(
+    "_FirstOrderHoldState", ["previous", "latest", "latest_time"]
+)
+
+
+class FirstOrderHold(LeafSystem):
+    """Slow-to-fast rate transition that interpolates between slow samples.
+
+    The block samples its input every ``input_dt`` (the slow rate) and,
+    on every ``output_dt`` tick (the fast rate), outputs the straight
+    line through the last two samples, one slow period late::
+
+        y(t) = u[k-1] + (u[k] - u[k-1]) * (t - t_k) / input_dt,
+               t_k <= t < t_k + input_dt,
+
+    where ``u[k]`` is the input sampled at the slow tick ``t_k`` and
+    ``u[-1] = initial_state``.  Equivalently ``y(t) = ũ(t - input_dt)``
+    with ``ũ`` the piecewise-linear interpolant of the slow samples: a
+    ramp comes out exact and one slow period late, and during the first
+    slow period the output ramps from ``initial_state`` to ``u[0]``.
+
+    Why interpolation and not extrapolation from the last two samples
+    (``y = u[k] + (u[k] - u[k-1]) * (t - t_k) / input_dt``, the
+    textbook causal first-order hold, which has no delay on a ramp):
+
+    * The output never leaves the range of the two samples it joins.
+      Extrapolation turns a step of the slow signal into a spike of up
+      to twice the step at the end of the slow period, and amplifies
+      sample noise; the fast block downstream (often a controller with a
+      derivative term) sees neither here.
+    * The output is continuous at slow ticks, so the value at a tick
+      that is both slow and fast is the same whether it is computed
+      before or after the new slow sample is latched.
+
+    The price is a fixed delay of one slow period (a zero-order hold
+    lags by half a slow period on average).  Built by
+    ``RateTransition(input_dt, output_dt, hold="foh")``.
+
+    Input ports:
+        (0) The slow-rate input signal.
+
+    Output ports:
+        (0) The interpolated signal, updated every ``output_dt``.
+
+    Parameters:
+        input_dt: Period at which the input is sampled (the slow rate).
+        output_dt: Period of the output (the fast rate); must be smaller
+            than ``input_dt``.
+        initial_state: The sample assumed one slow period before the
+            first slow tick.  Default 0.0.  Its shape and dtype must
+            match the input's.
+    """
+
+    # Marker read by ``jaxonomy.simulation.rate_groups``: this block
+    # bridges two rates, so neither adjacent connection is a mismatch.
+    _jaxonomy_rate_transition = True
+
+    @parameters(static=["input_dt", "output_dt"], dynamic=["initial_state"])
+    def __init__(
+        self, input_dt, output_dt, initial_state=0.0, *args, dtype=None, **kwargs
+    ):
+        if dtype is None:
+            from ..precision import active_precision_policy
+
+            dtype = active_precision_policy()
+        self._dtype = dtype
+        super().__init__(*args, **kwargs)
+        self.input_dt = input_dt
+        self.output_dt = output_dt
+
+        if not (input_dt > output_dt):
+            warnings.warn(
+                f"FirstOrderHold block '{self.name}' got input_dt={input_dt} "
+                f"<= output_dt={output_dt}; it interpolates a slow signal "
+                f"for a faster consumer, so expected input_dt > output_dt.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+        self.declare_input_port()
+        self._periodic_update_idx = self.declare_periodic_update()
+        self._output_port_idx = self.declare_output_port()
+
+    def _default_state(self, initial_state):
+        initial_state = npa.asarray(initial_state)
+        if self._dtype is not None:
+            initial_state = initial_state.astype(self._dtype)
+        return initial_state, _FirstOrderHoldState(
+            previous=initial_state,
+            latest=initial_state,
+            # Until the first slow sample, ``previous == latest`` and the
+            # fraction below does not matter.
+            latest_time=npa.asarray(-float(self.input_dt)),
+        )
+
+    def initialize(self, initial_state, input_dt=None, output_dt=None):
+        initial_state, state = self._default_state(initial_state)
+        self.declare_discrete_state(default_value=state, as_array=False)
+        self.configure_periodic_update(
+            self._periodic_update_idx,
+            self._update,
+            period=self.input_dt,
+            offset=0.0,
+        )
+        self.configure_output_port(
+            self._output_port_idx,
+            self._output,
+            period=self.output_dt,
+            offset=0.0,
+            requires_inputs=False,
+            prerequisites_of_calc=[DependencyTicket.xd],
+            default_value=initial_state,
+        )
+
+    def reset_default_values(self, initial_state, input_dt=None, output_dt=None):
+        initial_state, state = self._default_state(initial_state)
+        self.declare_discrete_state(default_value=state, as_array=False)
+        self.configure_output_port_default_value(self._output_port_idx, initial_state)
+
+    def _update(self, time, state, u, **_params):
+        if self._dtype is not None:
+            u = npa.asarray(u).astype(self._dtype)
+        xd = state.discrete_state
+        return _FirstOrderHoldState(
+            previous=xd.latest,
+            latest=u,
+            latest_time=npa.asarray(time, dtype=xd.latest_time.dtype),
+        )
+
+    def _output(self, time, state, **_params):
+        xd = state.discrete_state
+        # Clipped so that the block holds ``latest`` rather than
+        # extrapolating if a slow sample were ever missed.
+        fraction = npa.clip((time - xd.latest_time) / self.input_dt, 0.0, 1.0)
+        y = xd.previous + (xd.latest - xd.previous) * fraction
+        if self._dtype is not None:
+            y = y.astype(self._dtype)
+        return y
+
+    def check_types(
+        self,
+        context,
+        error_collector: ErrorCollector = None,
+    ):
+        check_state_type(
+            self,
+            inp_data=self.eval_input(context),
+            state_data=context[self.system_id].discrete_state.latest,
+            error_collector=error_collector,
+        )
+
+
+_RATE_TRANSITION_HOLDS = ("zoh", "foh")
+
+
 def RateTransition(
     input_dt,
     output_dt,
     initial_state=0.0,
     *,
+    hold="zoh",
     name=None,
     dtype=None,
     **kwargs,
@@ -2296,7 +2459,9 @@ def RateTransition(
     * ``input_dt > output_dt`` (slow source → fast destination):
       :class:`ZeroOrderHold` at ``output_dt`` (the fast rate).  The held
       value is whatever the upstream slow block last produced; the ZOH
-      re-samples on every fast tick.
+      re-samples on every fast tick.  With ``hold="foh"``:
+      :class:`FirstOrderHold`, which interpolates linearly between the
+      last two slow samples, one slow period late (see its docstring).
     * ``input_dt < output_dt`` (fast source → slow destination):
       :class:`Decimator` at ``output_dt`` (the slow rate).
     * ``input_dt == output_dt`` (same rate): :class:`UnitDelay` at
@@ -2314,8 +2479,11 @@ def RateTransition(
         input_dt: Sample period of the upstream block.
         output_dt: Sample period of the downstream block.
         initial_state: Initial output value (only meaningful for the
-            same-rate ``UnitDelay`` and the fast→slow ``Decimator``
-            branches; ``ZeroOrderHold`` ignores it in Phase 1).
+            same-rate ``UnitDelay``, the fast→slow ``Decimator`` and the
+            ``FirstOrderHold`` branches; ``ZeroOrderHold`` ignores it).
+        hold: ``"zoh"`` (default) or ``"foh"``: how a slow signal is
+            held for a faster destination.  ``"foh"`` applies only to
+            slow → fast (``input_dt > output_dt``) and raises otherwise.
         name: Optional block name.
         dtype: Optional per-block dtype (forwarded to the underlying
             block).  See ``T-038a-followup-other-blocks``.
@@ -2323,8 +2491,29 @@ def RateTransition(
 
     Returns:
         A :class:`LeafSystem` instance: ``ZeroOrderHold``,
-        :class:`Decimator`, or :class:`UnitDelay``.
+        :class:`FirstOrderHold`, :class:`Decimator`, or :class:`UnitDelay`.
     """
+    if hold not in _RATE_TRANSITION_HOLDS:
+        raise ValueError(
+            f"RateTransition: hold={hold!r} is not one of "
+            f"{_RATE_TRANSITION_HOLDS!r}."
+        )
+    if hold == "foh":
+        if not input_dt > output_dt:
+            raise ValueError(
+                f"RateTransition: hold='foh' interpolates a slow signal for "
+                f"a faster destination, so it needs input_dt > output_dt; "
+                f"got input_dt={input_dt}, output_dt={output_dt}. Use the "
+                f"default hold='zoh' here."
+            )
+        return FirstOrderHold(
+            input_dt=input_dt,
+            output_dt=output_dt,
+            initial_state=initial_state,
+            name=name,
+            dtype=dtype,
+            **kwargs,
+        )
     if input_dt > output_dt:
         # Slow → fast: ZOH at the fast rate.  Tag the instance with the
         # rate-transition marker so ``detect_rate_mismatches`` recognises

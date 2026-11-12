@@ -18,9 +18,11 @@ simulator already owns:
   feeds into a downstream block of a different discrete rate without an
   explicit rate-transition block in between.
 
-Phase 1 is *strictly read-only*: it never mutates the diagram, never
-inserts ``RateTransition`` blocks (T-123 / Phase 2), and never alters
-the simulator's existing ``_next_update_time`` priority-queue sweep.
+Phase 1 never inserts ``RateTransition`` blocks (``DiagramBuilder``
+does, on request) and never alters the simulator's existing
+``_next_update_time`` priority-queue sweep.  The only change it makes
+is to run ``initialize()`` on leaves no context has been created for
+yet, as ``create_context()`` would, so their periods are known.
 The goal is purely to give users a diagnostic that surfaces multirate
 modelling errors *before* the simulator runs.
 
@@ -44,7 +46,7 @@ import dataclasses
 import math
 import warnings
 from collections import defaultdict
-from typing import TYPE_CHECKING, Iterable, Literal, Mapping
+from typing import TYPE_CHECKING, Callable, Iterable, Literal, Mapping, Optional
 
 from ..framework.event import (
     PeriodicEventData,
@@ -431,6 +433,133 @@ def infer_block_sample_time(system: "SystemBase") -> SampleTime:
     return SampleTime.constant()
 
 
+def _needs_initialize(system: "SystemBase") -> bool:
+    """``True`` for a leaf whose ``initialize()`` has not run and may set a period.
+
+    Library blocks such as ``PIDDiscrete`` or ``UnitDelay`` declare their
+    periodic update in ``__init__`` but give it a period in
+    ``initialize()``, which first runs in ``create_context()``.  Until
+    then they infer as ``constant``.  A leaf that already has a
+    dependency graph has been through ``create_context()``; it is never
+    initialized again here, so a check run between ``create_context()``
+    and ``simulate()`` cannot undo what static analysis configured.
+    """
+    from ..framework.leaf_system import LeafSystem
+
+    if not isinstance(system, LeafSystem) or system.dependency_graph is not None:
+        return False
+    if any(event is None for event in system._state_update_events):
+        return True
+    return infer_block_sample_time(system).kind == "constant"
+
+
+def _settle_sample_times(systems: Iterable["SystemBase"]) -> None:
+    """Run ``initialize()`` on the leaves whose period it would set.
+
+    This is the step of ``create_context()`` that configures periodic
+    events, so sample times can be inferred on a freshly built diagram.
+    ``initialize()`` runs again, unchanged, when the context is created.
+
+    Raises:
+        StaticError: naming the block whose ``initialize()`` failed.
+    """
+    from ..framework.error import StaticError
+
+    for system in systems:
+        if not _needs_initialize(system):
+            continue
+        try:
+            system.initialize(**system.parameters)
+        except StaticError:
+            raise
+        except Exception as exc:
+            raise StaticError(
+                f"Cannot infer the sample time of block '{system.name}': "
+                f"its initialize() raised {type(exc).__name__}: {exc}",
+                system=system,
+            ) from exc
+
+
+def _inherits_rate(system: "SystemBase", own: SampleTime) -> bool:
+    """A memoryless leaf with inputs passes its inputs' rate through."""
+    from ..framework.leaf_system import LeafSystem
+
+    return (
+        isinstance(system, LeafSystem)
+        and own.kind == "constant"
+        and system.num_input_ports > 0
+    )
+
+
+def _effective_sample_times(
+    connection_map: Mapping,
+) -> Callable[["SystemBase"], SampleTime]:
+    """Return ``system -> SampleTime`` with rates carried through memoryless blocks.
+
+    A memoryless block (``Adder``, ``Gain``, ``Saturate``, ...) infers as
+    ``constant``, which matches every rate, so ``slow -> Adder -> fast``
+    used to hide its slow-to-fast crossing.  Here such a block takes the
+    fastest discrete period among its inputs, reported as
+    ``SampleTime(kind="inherited", period=...)``.  An inherited rate is
+    only compared with other discrete or inherited rates; if any input
+    is continuous or event-driven the block stays ``constant`` (its
+    output changes between discrete ticks anyway), which keeps
+    ``PID -> Saturate -> plant`` silent.
+    """
+    upstream: dict[object, list] = defaultdict(list)
+    for (dst_sys, _), (src_sys, _) in connection_map.items():
+        upstream[dst_sys.system_id].append(src_sys)
+
+    own_cache: dict[object, SampleTime] = {}
+    resolved: dict[object, SampleTime] = {}
+
+    def _own(system) -> SampleTime:
+        sid = system.system_id
+        if sid not in own_cache:
+            own_cache[sid] = infer_block_sample_time(system)
+        return own_cache[sid]
+
+    def _resolve(system, visiting: set) -> SampleTime:
+        sid = system.system_id
+        if sid in resolved:
+            return resolved[sid]
+        own = _own(system)
+        if not _inherits_rate(system, own) or sid in visiting:
+            # ``sid in visiting``: a loop of memoryless blocks, i.e. an
+            # algebraic loop, which diagram validation reports.
+            return own
+        visiting.add(sid)
+        periods = []
+        has_unsampled_input = False
+        for src in upstream[sid]:
+            st = _resolve(src, visiting)
+            if st.period is not None and st.kind in ("discrete", "inherited"):
+                periods.append(st.period)
+            elif st.kind in ("continuous", "event_driven"):
+                has_unsampled_input = True
+        visiting.discard(sid)
+        if periods and not has_unsampled_input:
+            result = SampleTime(kind="inherited", period=min(periods), offset=0.0)
+        else:
+            result = own
+        resolved[sid] = result
+        return result
+
+    return lambda system: _resolve(system, set())
+
+
+def _sample_times_cross(
+    src: SampleTime, dst: SampleTime, *, period_tolerance: float
+) -> bool:
+    """``True`` when a connection from ``src`` to ``dst`` crosses rates."""
+    if not src.matches(dst, period_tolerance=period_tolerance):
+        return True
+    rated = ("discrete", "inherited")
+    if src.kind in rated and dst.kind in rated and None not in (src.period, dst.period):
+        return not _periods_equal(src.period, dst.period, tolerance=period_tolerance)
+    return False
+
+
 def group_blocks_by_rate(
     diagram: "Diagram",
 ) -> Mapping[SampleTime, list["LeafSystem"]]:
@@ -524,7 +653,94 @@ class RateMismatch:
 def _describe(st: SampleTime) -> str:
     if st.is_discrete():
         return f"discrete @ {st.period}s (offset={st.offset})"
+    if st.kind == "inherited" and st.period is not None:
+        return f"discrete @ {st.period}s (inherited through a memoryless block)"
     return st.kind
+
+
+def _find_rate_crossings(
+    connection_map: Mapping,
+    *,
+    period_tolerance: float = 0.0,
+    bridged: Optional[list] = None,
+) -> list[tuple[tuple, tuple, RateMismatch]]:
+    """List ``(input_locator, output_locator, mismatch)`` for each crossing.
+
+    Shared by :func:`detect_rate_mismatches` and the build-time pass of
+    ``DiagramBuilder(auto_insert_rate_transitions=True)``, so a diagram
+    whose bridges were inserted passes the check.  Call
+    :func:`_settle_sample_times` on the connected leaves first.  When
+    ``bridged`` is a list, the ``(input_locator, output_locator)`` of each
+    crossing an explicit ``ZeroOrderHold`` bridges is appended to it.
+    """
+    sample_time = _effective_sample_times(connection_map)
+    downstream: dict[object, list] = defaultdict(list)
+    for (dst_sys, _), (src_sys, _) in connection_map.items():
+        downstream[src_sys.system_id].append(dst_sys)
+
+    def _hold_bridges(hold) -> bool:
+        # A ``ZeroOrderHold`` samples its input at its own period.  When
+        # its output reaches, directly or through memoryless blocks, a
+        # block whose own period is the hold's, the hold is the bridge
+        # between two rates and the connection into it is not a mismatch.
+        period = infer_block_sample_time(hold).period
+        if period is None:
+            return False
+        stack, seen = list(downstream[hold.system_id]), set()
+        while stack:
+            consumer = stack.pop()
+            if consumer.system_id in seen:
+                continue
+            seen.add(consumer.system_id)
+            own = infer_block_sample_time(consumer)
+            if own.is_discrete() and _periods_equal(
+                own.period, period, tolerance=period_tolerance
+            ):
+                return True
+            if _inherits_rate(consumer, own):
+                stack.extend(downstream[consumer.system_id])
+        return False
+
+    crossings = []
+    for input_locator, output_locator in connection_map.items():
+        dst_sys, dst_idx = input_locator
+        src_sys, src_idx = output_locator
+
+        # T-123: explicit ``RateTransition`` / ``Decimator`` blocks
+        # bridge any two adjacent rates by construction.  Skip the
+        # mismatch check on either end of such a connection so the
+        # canonical ``Slow → RateTransition → Fast`` pattern stays
+        # silent under ``detect_rate_mismatches``.
+        if getattr(src_sys, "_jaxonomy_rate_transition", False):
+            continue
+        if getattr(dst_sys, "_jaxonomy_rate_transition", False):
+            continue
+        src_st = sample_time(src_sys)
+        dst_st = sample_time(dst_sys)
+        if not _sample_times_cross(src_st, dst_st, period_tolerance=period_tolerance):
+            continue
+        if getattr(dst_sys, "_jaxonomy_resamples_input", False) and _hold_bridges(
+            dst_sys
+        ):
+            if bridged is not None:
+                bridged.append((input_locator, output_locator))
+            continue
+
+        crossings.append(
+            (
+                input_locator,
+                output_locator,
+                RateMismatch(
+                    src_system_name=src_sys.name,
+                    src_port_index=src_idx,
+                    src_sample_time=src_st,
+                    dst_system_name=dst_sys.name,
+                    dst_port_index=dst_idx,
+                    dst_sample_time=dst_st,
+                ),
+            )
+        )
+    return crossings
 
 
 def detect_rate_mismatches(
@@ -535,11 +751,28 @@ def detect_rate_mismatches(
 ) -> list[RateMismatch]:
     """Find connections between blocks of incompatible sample times.
 
-    Walks ``diagram.connection_map`` (the leaf-level wiring); for each
-    ``(input_locator, output_locator)`` pair it infers the source and
-    destination ``SampleTime`` (via :func:`infer_block_sample_time` on
-    the owning leaf) and records a :class:`RateMismatch` whenever
-    :meth:`SampleTime.matches` is ``False``.
+    Walks ``diagram.connection_map`` (the wiring between the diagram's
+    direct children); for each ``(input_locator, output_locator)`` pair
+    it infers the source and destination ``SampleTime`` (via
+    :func:`infer_block_sample_time` on the owning block) and records a
+    :class:`RateMismatch` whenever :meth:`SampleTime.matches` is
+    ``False``.  Two refinements:
+
+    * A memoryless block (``Adder``, ``Gain``, ...) carries the fastest
+      discrete rate among its inputs, so ``slow -> Adder -> fast`` is
+      reported at ``Adder -> fast``, and a slower discrete input into a
+      junction that also reads a faster one is reported at that input.
+      The carried rate is compared only with discrete rates.
+    * The connection into a ``ZeroOrderHold`` that bridges two rates
+      (its output reaches, directly or through memoryless blocks, a
+      block whose own period is the hold's) is not a mismatch: the hold
+      samples its input at its own period.
+
+    Blocks that set their period in ``initialize()`` (``PIDDiscrete``,
+    ``UnitDelay``, ``FilterDiscrete``, ...) are initialized first when no
+    context has been created for them yet, exactly as
+    ``create_context()`` would, so the check gives the same answer
+    before and after ``create_context()``.
 
     Args:
         diagram: A built top-level :class:`Diagram`.
@@ -560,6 +793,11 @@ def detect_rate_mismatches(
     Returns:
         The list of detected :class:`RateMismatch` entries.  Empty when
         the diagram is single-rate or only mixes universal sources.
+
+    Raises:
+        StaticError: if a block's ``initialize()`` fails while its period
+            is being determined (the same error ``create_context()``
+            would raise).
     """
     if period_tolerance < 0.0 or not math.isfinite(period_tolerance):
         raise ValueError(
@@ -567,48 +805,17 @@ def detect_rate_mismatches(
             f"got {period_tolerance!r}"
         )
 
+    connected = {}
+    for (dst_sys, _), (src_sys, _) in diagram.connection_map.items():
+        connected[dst_sys.system_id] = dst_sys
+        connected[src_sys.system_id] = src_sys
+    _settle_sample_times(connected.values())
+
     mismatches: list[RateMismatch] = []
-
-    # Cache inferred sample times by system_id to avoid recomputing on
-    # densely-connected fan-out hubs.
-    cache: dict[object, SampleTime] = {}
-
-    def _st_for(system: "SystemBase") -> SampleTime:
-        sid = system.system_id
-        if sid not in cache:
-            cache[sid] = infer_block_sample_time(system)
-        return cache[sid]
-
-    for input_locator, output_locator in diagram.connection_map.items():
-        dst_sys, dst_idx = input_locator
-        src_sys, src_idx = output_locator
-
-        # T-123: explicit ``RateTransition`` / ``Decimator`` blocks
-        # bridge any two adjacent rates by construction.  Skip the
-        # mismatch check on either end of such a connection so the
-        # canonical ``Slow → RateTransition → Fast`` pattern stays
-        # silent under ``detect_rate_mismatches``.
-        if getattr(src_sys, "_jaxonomy_rate_transition", False):
-            continue
-        if getattr(dst_sys, "_jaxonomy_rate_transition", False):
-            continue
-
-        src_st = _st_for(src_sys)
-        dst_st = _st_for(dst_sys)
-
-        if src_st.matches(dst_st, period_tolerance=period_tolerance):
-            continue
-
-        mismatch = RateMismatch(
-            src_system_name=src_sys.name,
-            src_port_index=src_idx,
-            src_sample_time=src_st,
-            dst_system_name=dst_sys.name,
-            dst_port_index=dst_idx,
-            dst_sample_time=dst_st,
-        )
+    for _, _, mismatch in _find_rate_crossings(
+        diagram.connection_map, period_tolerance=period_tolerance
+    ):
         mismatches.append(mismatch)
-
         if on_mismatch == "error":
             raise RateMismatchError(
                 "Rate mismatch (no RateTransition block inserted): "
@@ -642,9 +849,10 @@ def _format_mismatch_message(mm: "RateMismatch") -> str:
             + mm.describe()
         )
     return (
-        "T-105 rate mismatch (Phase 2 will auto-insert a "
-        "RateTransition; for now connect blocks of equal sample "
-        "time or insert a transition manually): " + mm.describe()
+        "T-105 rate mismatch (insert a RateTransition between these "
+        "ports, or build with "
+        "DiagramBuilder(auto_insert_rate_transitions=True)): "
+        + mm.describe()
     )
 
 
@@ -1393,6 +1601,14 @@ def rate_summary_dot(diagram: "Diagram") -> str:
         )
         for mm in mismatches
     }
+    # Crossings an explicit ``ZeroOrderHold`` bridges are drawn as bridges
+    # too (``detect_rate_mismatches`` above has settled the sample times).
+    hold_bridged: list = []
+    _find_rate_crossings(diagram.connection_map, bridged=hold_bridged)
+    hold_bridge_pairs = {
+        (src[0].system_id, src[1], dst[0].system_id, dst[1])
+        for dst, src in hold_bridged
+    }
 
     # --- Emit the DOT body. -------------------------------------------
     lines: list[str] = []
@@ -1473,6 +1689,7 @@ def rate_summary_dot(diagram: "Diagram") -> str:
         is_bridge_edge = (
             getattr(src_leaf, "_jaxonomy_rate_transition", False)
             or getattr(dst_leaf, "_jaxonomy_rate_transition", False)
+            or (src_sid, src_idx, dst_sid, dst_idx) in hold_bridge_pairs
         )
         if is_mismatch:
             color = _MISMATCH_EDGE_COLOR

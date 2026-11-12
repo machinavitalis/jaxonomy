@@ -452,6 +452,20 @@ def connect_ports(builder: "DiagramBuilder", src: "OutputPort", dst: "InputPort"
 
 
 @_action
+def disconnect_ports(builder: "DiagramBuilder", src: "OutputPort", dst: "InputPort"):
+    """Forget a recorded connection the builder has since rewired."""
+    for i, cmd in enumerate(__BUILD_CMDS__):
+        if (
+            isinstance(cmd, ConnectPortsCommand)
+            and cmd.builder is builder
+            and cmd.outport.locator == src.locator
+            and cmd.inport.locator == dst.locator
+        ):
+            del __BUILD_CMDS__[i]
+            return
+
+
+@_action
 def export_port(
     builder: "DiagramBuilder", block_name: str, side: str, port: int, port_name: str
 ):

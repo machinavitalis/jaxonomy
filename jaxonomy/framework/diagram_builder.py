@@ -144,9 +144,22 @@ class DiagramBuilder:
                 inferred discrete sample times differ.  The rewritten
                 wiring is ``src → rate_transition → dst`` and an
                 informational log line documents the insertion.
+                Blocks whose period is declared in ``__init__`` are
+                bridged at :meth:`connect`; the rest are bridged by
+                :meth:`build`, which initializes every leaf as
+                ``create_context()`` would (so the period a block such as
+                ``PIDDiscrete`` sets in ``initialize()`` is seen) and
+                bridges each discrete-rate crossing that
+                :func:`~jaxonomy.simulation.rate_groups.detect_rate_mismatches`
+                reports, including ``slow → Adder → fast`` through a
+                memoryless block.  The built diagram therefore passes
+                that check, except for connections between a discrete
+                and a continuous or event-driven block, which no
+                ``RateTransition`` bridges.
                 Composes with ``validate_rates_at_connect``: when both
                 are enabled, the warning still fires and the transition
-                still gets inserted.  Default ``False`` keeps the legacy
+                still gets inserted (the warning only for crossings
+                visible at ``connect()``).  Default ``False`` keeps the legacy
                 code path byte-equivalent (the strict mode that surfaces
                 rate mismatches rather than silently inserting transitions).
         """
@@ -439,6 +452,46 @@ class DiagramBuilder:
         if src_st.matches(dst_st):
             return None
 
+        return self._insert_rate_transition(src, dest, src_st.period, dst_st.period)
+
+    def _insert_rate_transitions_at_build(self):
+        """Bridge the rate crossings that ``connect()`` could not see.
+
+        ``connect()`` only bridges two blocks whose periods are declared
+        in ``__init__``.  Blocks such as ``PIDDiscrete`` or ``UnitDelay``
+        set their period in ``initialize()``, and a memoryless block
+        (``Adder``, ``Gain``) takes the rate of what feeds it, which is
+        only known once the wiring is complete.  Here every leaf is
+        initialized as ``create_context()`` would, and each connection
+        that ``detect_rate_mismatches`` would report between two
+        discrete rates gets a bridge, so the built diagram passes that
+        check.
+        """
+        from ..simulation.rate_groups import (
+            _find_rate_crossings,
+            _settle_sample_times,
+        )
+
+        _settle_sample_times(list(self._registered_systems))
+        for dst_locator, src_locator, mismatch in _find_rate_crossings(
+            self._connection_map
+        ):
+            input_dt = mismatch.src_sample_time.period
+            output_dt = mismatch.dst_sample_time.period
+            if input_dt is None or output_dt is None:
+                # Continuous or event-driven on one side: no
+                # RateTransition applies; the check still reports it.
+                continue
+            src_sys, src_idx = src_locator
+            dst_sys, dst_idx = dst_locator
+            src = src_sys.output_ports[src_idx]
+            dest = dst_sys.input_ports[dst_idx]
+            # ``connect()`` already recorded ``src -> dest``.
+            build_recorder.disconnect_ports(self, src, dest)
+            self._insert_rate_transition(src, dest, input_dt, output_dt)
+
+    def _insert_rate_transition(self, src, dest, input_dt, output_dt):
+        """Add a ``RateTransition`` and rewire ``src -> bridge -> dest``."""
         from ..library import RateTransition
 
         self._auto_rate_transition_counter += 1
@@ -447,8 +500,8 @@ class DiagramBuilder:
             f"{src.system.name}_to_{dest.system.name}"
         )
         bridge = RateTransition(
-            input_dt=src_st.period,
-            output_dt=dst_st.period,
+            input_dt=input_dt,
+            output_dt=output_dt,
             name=bridge_name,
         )
         # Belt-and-suspenders: ``RateTransition`` already tags the
@@ -466,10 +519,10 @@ class DiagramBuilder:
             bridge_name,
             src.system.name,
             src.index,
-            src_st.period,
+            input_dt,
             dest.system.name,
             dest.index,
-            dst_st.period,
+            output_dt,
         )
 
         # Wire ``src → bridge.in[0]`` and ``bridge.out[0] → dest``.
@@ -713,6 +766,9 @@ class DiagramBuilder:
 
         if len(self._registered_systems) == 0:
             raise EmptyDiagramError(name)
+
+        if self._auto_insert_rate_transitions:
+            self._insert_rate_transitions_at_build()
 
         diagram = Diagram(
             nodes=self._registered_systems,
