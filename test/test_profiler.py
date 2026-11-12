@@ -41,3 +41,48 @@ def test_scoped_profiler_records_count_on_clean_exit():
         pass
     assert Profiler._counts.get("scope_b") == 1
     assert "scope_b" not in Profiler._profiles  # popped after stop
+
+
+_JAXJIT_SCRIPT = """
+import jaxonomy
+import jaxonomy.logging as jl
+from jaxonomy import library as lib
+jl.set_log_level(jl.DEBUG)
+b = jaxonomy.DiagramBuilder()
+c = b.add(lib.Constant(1.0)); i = b.add(lib.Integrator(0.0))
+b.connect(c.output_ports[0], i.input_ports[0])
+d = b.build()
+r = jaxonomy.simulate(d, d.create_context(), (0.0, 1.0),
+                      recorded_signals={"x": i.output_ports[0]})
+print("final", float(r.outputs["x"][-1]))
+"""
+
+
+def test_jaxjit_profiling_switch_runs_simulate_on_installed_jaxlib():
+    """``JAXONOMY_JAXJIT_PROFILING=1`` is read at import, hence a fresh
+    interpreter; the jitted kernel is timed in its lower/compile/execute
+    phases and the run completes."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, JAXONOMY_JAXJIT_PROFILING="1", LOG_COLOR="0")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(repo_root), env.get("PYTHONPATH")) if p
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _JAXJIT_SCRIPT],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=170,
+    )
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out[-3000:]
+    final = [ln for ln in proc.stdout.splitlines() if ln.startswith("final ")]
+    assert final and float(final[-1].split()[1]) == pytest.approx(1.0), out[-3000:]
+    for phase in ("lower", "compile", "execute"):
+        assert f"jit:_wrapped_simulate:{phase}:" in out, out[-3000:]

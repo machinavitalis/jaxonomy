@@ -8,6 +8,7 @@ from .batch import (
 from .fast_restart import FastRestartSimulator, fast_restart
 from .simulate_distributed import simulate_distributed
 from .simulator import (
+    clear_simulate_cache,
     estimate_max_major_steps,
     Simulator,
     simulate,
@@ -38,6 +39,7 @@ from .event_gradient import (
     vmap_event_times_gradient,
 )
 from .lazy_results import LazyResults
+from .timing import SimulateTimings
 from .provenance import (
     bundle_results,
     compare_manifests,
@@ -66,6 +68,7 @@ __all__ = [
     "attach_provenance_to_batch",
     "BatchSimulationResults",
     "bundle_results",
+    "clear_simulate_cache",
     "compare_manifests",
     "compute_constraint_residual",
     "compute_provenance",
@@ -93,6 +96,7 @@ __all__ = [
     "ResultsWithProvenance",
     "seed_context",
     "SimulationError",
+    "SimulateTimings",
     "SimulationResults",
     "simulate",
     "simulate_batch",

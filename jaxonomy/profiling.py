@@ -7,9 +7,6 @@ import os
 
 from .backend import IS_JAXLITE
 
-if not IS_JAXLITE:
-    import jaxlib
-
 
 class Profiler:
     _profiles = {}
@@ -128,8 +125,10 @@ class Profiler:
 
         name = name if name else fn.__name__
 
-        if not cls._enable_jaxjit_profiling or not isinstance(
-            fn, jaxlib.xla_extension.PjitFunction
+        # A jitted function is recognised by its AOT ``lower`` method: the
+        # class that carries it has moved between jaxlib modules over time.
+        if not cls._enable_jaxjit_profiling or not callable(
+            getattr(fn, "lower", None)
         ):
             if cls._enable_jaxjit_profiling:
                 if cls._jaxjit_or_abort:

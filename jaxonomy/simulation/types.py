@@ -831,6 +831,12 @@ class SimulationResults(NamedTuple):
     # ``None`` for a healthy run.
     early_stop: Optional[Any] = None
 
+    # Wall time of the ``simulate`` call split into compile, run and record
+    # seconds (a :class:`~jaxonomy.simulation.SimulateTimings`). ``None`` when
+    # ``simulate`` itself runs under ``jit``/``vmap``/``grad``, or for results
+    # not made by ``simulate``.
+    timings: Optional[Any] = None
+
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.
 

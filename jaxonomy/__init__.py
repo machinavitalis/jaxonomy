@@ -20,6 +20,7 @@ from .library.linearization_workflow import discretize, with_observer
 from .simulation import (
     BatchSimulationResults,
     Simulator,
+    clear_simulate_cache,
     event_time_gradient,
     event_time_jacobian,
     event_times_gradient,
@@ -75,6 +76,7 @@ __all__ = [
     "event_times_gradient",
     "multi_event_time_gradient",
     "simulate",
+    "clear_simulate_cache",
     "simulate_batch",
     "simulate_distributed",
     "simulate_cloud",

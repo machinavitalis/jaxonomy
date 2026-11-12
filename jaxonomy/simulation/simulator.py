@@ -53,6 +53,7 @@ from ..framework.diagram import Diagram
 from .. import backend
 from .errors import remap_simulation_errors
 from .seeding import apply_seed, check_job_seed, find_random_blocks, require_seeded
+from .timing import CallClock
 from .zero_crossing_handler import (
     ZeroCrossingHandler,
     guard_interval_start,
@@ -1052,6 +1053,7 @@ def simulate(
         Run simulations that need different precisions one after another, or
         in separate processes.
     """
+    clock = CallClock()  # -> SimulationResults.timings
 
     # Backward-compatibility shim: accept legacy `tspan` keyword argument.
     if tspan is not None:
@@ -1352,9 +1354,11 @@ def simulate(
         # kernel. Its port cache has to be on too, should the call trace again.
         sim.system.cache_enabled = True
         try:
+            clock.kernel_started()
             final_context, results_data, stop = run(
                 t_span[0], t_span[1], kernel_context
             )
+            clock.kernel_done(results_data, final_context)
         finally:
             _event._SEVER_DISCRETE_COTANGENTS[0] = sever_prev
         if kernel_context is not context and final_context is not None:
@@ -1692,6 +1696,7 @@ def simulate(
         dae_drift_trace=dae_drift_trace,
         event_times=event_times,
         early_stop=early_stop,
+        timings=clock.finish(),
     )
 
 

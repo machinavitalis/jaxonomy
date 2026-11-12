@@ -306,10 +306,19 @@ def _get_jaxonomy_error(e: Exception) -> JaxonomyError:
     return _get_jaxonomy_error(e.__cause__)
 
 
+def _xla_runtime_error_type() -> type:
+    # jax.errors.JaxRuntimeError on current jaxlib; older jaxlib named the
+    # same class jaxlib.xla_extension.XlaRuntimeError.
+    found = getattr(jax.errors, "JaxRuntimeError", None)
+    if found is None:
+        found = jaxlib.xla_extension.XlaRuntimeError
+    return found
+
+
 def _remove_xla_runtime_error(e: Exception):
     if not e:
         return
-    if isinstance(e.__cause__, jaxlib.xla_extension.XlaRuntimeError):
+    if isinstance(e.__cause__, _xla_runtime_error_type()):
         e.__cause__ = None
         return
     _remove_xla_runtime_error(e.__cause__)
