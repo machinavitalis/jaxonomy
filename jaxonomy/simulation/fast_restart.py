@@ -814,6 +814,8 @@ class FastRestartSimulator:
             (
                 tuple(getattr(x, "shape", ())),
                 str(getattr(x, "dtype", type(x).__name__)),
+                # weak vs strong typing is part of a compiled signature too
+                bool(getattr(x, "weak_type", False)),
             )
             for x in leaves
         )

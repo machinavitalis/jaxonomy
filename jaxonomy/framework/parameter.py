@@ -49,6 +49,8 @@ c.get() # 2.0
 """
 
 import ast
+import contextlib
+import contextvars
 import copy
 from collections import defaultdict
 import dataclasses
@@ -238,14 +240,16 @@ def _resolve_array_like(value: ArrayLike) -> ArrayLike:
     return np.array(vals)
 
 
-def _resolve_array_param_value(param: "Parameter") -> ArrayLike:
-    if not isinstance(param.value, (Array, np.ndarray)):
+def _resolve_array_param_value(param: "Parameter", value=None) -> ArrayLike:
+    if value is None:
+        value = param.value
+    if not isinstance(value, (Array, np.ndarray)):
         raise ValueError("param.value must be an Array or ndarray")
 
     if not ParameterCache.get_dependents(param):
-        return param.value
+        return value
 
-    return _resolve_array_like(param.value)
+    return _resolve_array_like(value)
 
 
 def _list_to_str(lst: list):
@@ -406,6 +410,32 @@ def _value_as_str(value) -> str:
     return str(value)
 
 
+class _OverrideScope:
+    """Values of some parameters replaced, for a read that changes nothing.
+
+    ``affected`` holds the replaced parameters and every parameter computed
+    from them; those are computed afresh inside the scope (memoized for its
+    lifetime) and never written to the cache.
+    """
+
+    def __init__(self, overrides: dict, affected: set):
+        self.overrides = overrides
+        self.affected = affected
+        self._memo = {}
+
+    def value_of(self, param: "Parameter"):
+        if param not in self._memo:
+            value = self.overrides[param] if param in self.overrides else param.value
+            self._memo[param] = ParameterCache._compute(param, value)
+        return self._memo[param]
+
+
+# The active override scope of this thread or task (see ``ParameterCache.overrides``).
+_OVERRIDES: contextvars.ContextVar = contextvars.ContextVar(
+    "parameter_overrides", default=None
+)
+
+
 class ParameterCache:
     """Global parameter value cache used by all :class:`Parameter` instances.
 
@@ -453,11 +483,45 @@ class ParameterCache:
 
     @classmethod
     def get(cls, param: "Parameter") -> ArrayLike:
+        scope = _OVERRIDES.get()
+        if scope is not None and param in scope.affected:
+            return scope.value_of(param)
         with cls._lock:
             if cls.__is_dirty__[param]:
                 cls.__cache__[param] = cls.__compute__(param)
                 cls.__is_dirty__[param] = False
             return cls.__cache__[param]
+
+    @classmethod
+    @contextlib.contextmanager
+    def overrides(cls, values: dict["Parameter", ArrayLike]):
+        """Read parameters as if ``values`` had been set, without setting them.
+
+        Inside the block, ``Parameter.get`` returns each overridden parameter's
+        value computed from its replacement, and every parameter computed from
+        those (an expression, an alias) is recomputed from them.  Nothing is
+        written to the parameters or the cache, so a value traced under a JAX
+        transformation never outlives the block.  Yields the set of affected
+        parameters.
+        """
+        with cls._lock:
+            affected = set()
+            stack = list(values)
+            while stack:
+                p = stack.pop()
+                if p in affected:
+                    continue
+                affected.add(p)
+                stack.extend(cls.__dependents__.get(p, ()))
+        outer = _OVERRIDES.get()
+        if outer is not None:
+            values = {**outer.overrides, **values}
+            affected = affected | outer.affected
+        token = _OVERRIDES.set(_OverrideScope(dict(values), affected))
+        try:
+            yield affected
+        finally:
+            _OVERRIDES.reset(token)
 
     @classmethod
     def replace(cls, param: "Parameter", value: ArrayLike):
@@ -539,14 +603,22 @@ class ParameterCache:
 
     @classmethod
     def __compute__(cls, param: "Parameter"):
-        if isinstance(param.value, ParameterExpr):
+        scope = _OVERRIDES.get()
+        if scope is not None and param in scope.affected:
+            return scope.value_of(param)
+        return cls._compute(param, param.value)
+
+    @classmethod
+    def _compute(cls, param: "Parameter", value):
+        """What ``param`` evaluates to if its own value were ``value``."""
+        if isinstance(value, ParameterExpr):
             acc = None
             right_value = None
             op = None
             i = 0
 
-            while i < len(param.value):
-                val = param.value[i]
+            while i < len(value):
+                val = value[i]
 
                 if isinstance(val, Parameter):
                     right_value = val.get()
@@ -554,18 +626,18 @@ class ParameterCache:
                     right_value = val
                 elif isinstance(val, Ops):
                     if val in (Ops.NEG, Ops.POS, Ops.ABS):
-                        if i + 1 >= len(param.value):
+                        if i + 1 >= len(value):
                             raise ParameterError(
                                 param, message="Invalid parameter value"
                             )
-                        if isinstance(param.value[i + 1], Parameter):
-                            right_value = __OPS_FN__[val](param.value[i + 1].get())
-                        elif isinstance(param.value[i + 1], ArrayLikeTypes):
-                            right_value = __OPS_FN__[val](param.value[i + 1])
+                        if isinstance(value[i + 1], Parameter):
+                            right_value = __OPS_FN__[val](value[i + 1].get())
+                        elif isinstance(value[i + 1], ArrayLikeTypes):
+                            right_value = __OPS_FN__[val](value[i + 1])
                         else:
                             raise ParameterError(
                                 param,
-                                message=f"Invalid value in parameter list: {param.value[i + 1]} of type {type(param.value[i + 1])}",
+                                message=f"Invalid value in parameter list: {value[i + 1]} of type {type(value[i + 1])}",
                             )
                         i += 1
                     else:
@@ -591,61 +663,61 @@ class ParameterCache:
                 return right_value
             raise ParameterError(param, message="Invalid parameter value")
 
-        if isinstance(param.value, Parameter):
-            return cls.__compute__(param.value)
+        if isinstance(value, Parameter):
+            return cls.__compute__(value)
 
-        if isinstance(param.value, tuple):
-            t = _compute_list(param.value, is_tuple=True)
+        if isinstance(value, tuple):
+            t = _compute_list(value, is_tuple=True)
             return t
 
-        if isinstance(param.value, list):
-            t = _compute_list(param.value, is_tuple=False)
+        if isinstance(value, list):
+            t = _compute_list(value, is_tuple=False)
             return t
 
-        if isinstance(param.value, dict):
-            return {key: Parameter.unwrap(val) for key, val in param.value.items()}
+        if isinstance(value, dict):
+            return {key: Parameter.unwrap(val) for key, val in value.items()}
 
-        if isinstance(param.value, np.ndarray):
-            vals = _resolve_array_param_value(param)
-            return np.array(vals, dtype=param.value.dtype)
+        if isinstance(value, np.ndarray):
+            vals = _resolve_array_param_value(param, value)
+            return np.array(vals, dtype=value.dtype)
 
-        if isinstance(param.value, Array):
-            vals = _resolve_array_param_value(param)
-            if vals is param.value and (
+        if isinstance(value, Array):
+            vals = _resolve_array_param_value(param, value)
+            if vals is value and (
                 vals.weak_type
                 or jax.dtypes.canonicalize_dtype(vals.dtype) == vals.dtype
             ):
                 # jnp.array would return an equal copy: an eager op per call
                 return vals
-            if param.value.weak_type:
+            if value.weak_type:
                 return jnp.array(vals)
-            return jnp.array(vals, dtype=param.value.dtype)
+            return jnp.array(vals, dtype=value.dtype)
 
-        if isinstance(param.value, np.number):
-            if isinstance(param.value.item(), Parameter):
-                return type(param.value)(cls.__compute__(param.value.item()))
-            return param.value
+        if isinstance(value, np.number):
+            if isinstance(value.item(), Parameter):
+                return type(value)(cls.__compute__(value.item()))
+            return value
 
-        if isinstance(param.value, str) and param.is_python_expr:
+        if isinstance(value, str) and param.is_python_expr:
             # T-002: produce a useful diagnosis when the expression references
             # an undefined symbol or when py_namespace was never populated.
             scope = param.py_namespace
             try:
-                _, resolved_parameters = resolve_parameters(param.value, scope)
+                _, resolved_parameters = resolve_parameters(value, scope)
                 return eval(
-                    param.value,
+                    value,
                     scope,
                     {**scope, **resolved_parameters},
                 )
             except (TypeError, NameError, KeyError) as err:
                 available = sorted(scope.keys()) if scope else "none"
                 raise ValueError(
-                    f"Parameter {param.name!r} expression {param.value!r} "
+                    f"Parameter {param.name!r} expression {value!r} "
                     f"references undefined symbol(s). Available symbols: "
                     f"{available}"
                 ) from err
 
-        return param.value
+        return value
 
 
 def _op(op: Ops, left, right):

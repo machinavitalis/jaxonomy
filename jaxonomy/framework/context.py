@@ -53,6 +53,7 @@ from jax import tree_util
 
 from ..backend import numpy_api as npa
 from .error import StaticParameterError
+from .parameter import ParameterCache
 
 
 def _coerce_param_for_jit_cache(orig_val, new_val):
@@ -412,6 +413,15 @@ class LeafContext(ContextBase):
             parameters[name] = param.get()
         return dataclasses.replace(self, parameters=parameters)
 
+    def _with_affected_parameters(self, affected) -> ContextBase:
+        """Re-read the parameters in ``affected`` (inside an override scope)."""
+        declared = self.owning_system.dynamic_parameters
+        parameters = {
+            name: (declared[name].get() if declared.get(name) in affected else v)
+            for name, v in self.parameters.items()
+        }
+        return dataclasses.replace(self, parameters=parameters)
+
 
 @dataclasses.dataclass(frozen=True)
 class DiagramContext(ContextBase):
@@ -585,6 +595,21 @@ class DiagramContext(ContextBase):
 
         context = dataclasses.replace(self, parameters=parameters)
         return context.with_updated_parameters()
+
+    def _with_affected_parameters(self, affected) -> ContextBase:
+        """Re-read the parameters in ``affected`` (inside an override scope)."""
+        declared = self.owning_system.dynamic_parameters
+        parameters = {
+            name: (declared[name].get() if declared.get(name) in affected else v)
+            for name, v in self.parameters.items()
+        }
+        subcontexts = OrderedDict(
+            (k, v._with_affected_parameters(affected))
+            for k, v in self.subcontexts.items()
+        )
+        return dataclasses.replace(
+            self, subcontexts=subcontexts, parameters=parameters
+        )
 
 
 #

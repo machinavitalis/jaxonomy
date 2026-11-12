@@ -30,6 +30,7 @@ unless overridden with the ``_force_loop`` keyword argument.
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import warnings
 from typing import Any
 
@@ -38,6 +39,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ..framework.diagram import Diagram
+from ..framework.error import StaticParameterError, UnknownParameterError
 from ..framework.port import OutputPort
 from .errors import remap_simulation_errors
 from .provenance import ProvenanceManifest, compute_provenance
@@ -336,6 +338,90 @@ def _is_vmap_safe(diagram: Diagram) -> bool:
 # Pure-functional context parameter injection (no ParameterCache side effects)
 # ---------------------------------------------------------------------------
 
+def resolve_parameter_path(system, path: str):
+    """The ``(owner, name)`` of the parameter that ``path`` names below ``system``.
+
+    ``path`` is the parameter's dot path from ``system``, as
+    :meth:`Diagram.with_parameters` and :meth:`Diagram.list_parameters` spell
+    it: ``"inner.g.gain"`` for parameter ``gain`` of block ``g`` inside the
+    sub-diagram ``inner``.  For compatibility, ``"g.gain"`` is also accepted
+    for a leaf block ``g`` at any depth when exactly one leaf has that name.
+
+    Raises:
+        UnknownParameterError: (a ``KeyError``) no parameter has that name (the
+            message lists the closest names), or the leaf-only spelling matches
+            more than one block.
+    """
+    parts = path.split(".")
+    owner = system
+    for part in parts[:-1]:
+        if not isinstance(owner, Diagram):
+            owner = None
+            break
+        owner = next((n for n in owner.nodes if n.name == part), None)
+        if owner is None:
+            break
+    name = parts[-1]
+    if owner is not None and _declares(owner, name):
+        return owner, name
+
+    if len(parts) == 2 and isinstance(system, Diagram):
+        matches = [
+            leaf for leaf in _leaves(system)
+            if leaf.name == parts[0] and _declares(leaf, name)
+        ]
+        if len(matches) == 1:
+            return matches[0], name
+        if len(matches) > 1:
+            spelled = sorted(_path_below(system, leaf) + "." + name for leaf in matches)
+            raise UnknownParameterError(
+                f"Parameter {path!r} is ambiguous in {system.name!r}: it names "
+                f"{', '.join(map(repr, spelled))}. Use the full path."
+            )
+
+    known = list(system.list_parameters()) if isinstance(system, Diagram) else sorted(
+        {*system.dynamic_parameters, *system.static_parameters}
+    )
+    close = difflib.get_close_matches(path, known, n=3, cutoff=0.5)
+    hint = f" Closest: {', '.join(map(repr, close))}." if close else ""
+    raise UnknownParameterError(f"No parameter {path!r} in {system.name!r}.{hint}")
+
+
+def _leaves(system):
+    for node in system.nodes:
+        if isinstance(node, Diagram):
+            yield from _leaves(node)
+        else:
+            yield node
+
+
+def _declares(system, name) -> bool:
+    return name in system.dynamic_parameters or name in system.static_parameters
+
+
+def _path_below(root, system) -> str:
+    names = []
+    while system is not None and system is not root:
+        names.append(system.name)
+        system = system.parent
+    return ".".join(reversed(names))
+
+
+def _canonical_parameter_names(diagram, param_batches: dict[str, Any]) -> dict[str, Any]:
+    """``param_batches`` keyed by each parameter's full dot path from ``diagram``."""
+    canonical = {}
+    for path, value in param_batches.items():
+        owner, name = resolve_parameter_path(diagram, path)
+        if name not in owner.dynamic_parameters:
+            raise StaticParameterError(
+                f"Parameter {path!r} is static; static parameters cannot be "
+                "replaced at runtime without recompilation."
+            )
+        below = _path_below(diagram, owner)
+        canonical[f"{below}.{name}" if below else name] = value
+    return canonical
+
+
 def _pure_patch_context(ctx, updates: dict[str, Any]):
     """Inject parameter values into a context tree without ``ParameterCache`` mutations.
 
@@ -345,70 +431,48 @@ def _pure_patch_context(ctx, updates: dict[str, Any]):
     will accept the patched context without recompilation, because the
     abstract pytree structure (shapes, dtypes, tree def) is identical.
 
+    Each key is resolved by :func:`resolve_parameter_path` against the
+    context's system.  A parameter computed from a replaced one (a block gain
+    given as an expression of a diagram parameter) is recomputed with it.
+
     Args:
         ctx: Root :class:`DiagramContext` or :class:`LeafContext`.
         updates: Dot-path → value mapping, e.g. ``{"gain.gain": 2.0}``.
-            Nested paths like ``"sub.child.param"`` are routed recursively.
 
     Returns:
         New context with updated parameter values.
+
+    Raises:
+        UnknownParameterError: an unknown or ambiguous name (a ``KeyError``).
+        StaticParameterError: a static parameter, which the compiled program
+            bakes in.
     """
-    from ..framework.context import DiagramContext, LeafContext
+    from ..framework.context import _coerce_param_for_jit_cache
+    from ..framework.parameter import ParameterCache
 
     if not updates:
         return ctx
 
-    if isinstance(ctx, LeafContext):
-        # All remaining updates apply to this leaf's own parameters.
-        # Coerce Python scalars / 0-d numpy arrays to ``jnp.asarray`` so the
-        # patched context's pytree leaves keep the same abstract dtype/shape
-        # as the original — otherwise ``jax.jit`` retraces on each new scalar
-        # value (T-008-followup-with-parameter-trace-cache).
-        from ..framework.context import _coerce_param_for_jit_cache
-        coerced = {
-            name: _coerce_param_for_jit_cache(ctx.parameters.get(name), val)
-            for name, val in updates.items()
-        }
-        new_params = {**ctx.parameters, **coerced}
-        return dataclasses.replace(ctx, parameters=new_params)
-
-    # --- DiagramContext: split updates into "own" vs. "child" ---
-    own_updates: dict[str, Any] = {}
-    child_updates: dict[str, dict[str, Any]] = {}
-
+    system = ctx.owning_system
+    overrides = {}
     for path, val in updates.items():
-        parts = path.split(".", 1)
-        if len(parts) == 1:
-            own_updates[parts[0]] = val
-        else:
-            block_name, remainder = parts
-            child_updates.setdefault(block_name, {})[remainder] = val
-
-    new_subcontexts = dict(ctx.subcontexts)
-
-    for block_name, block_upd in child_updates.items():
-        matched_id = None
-        for sys_id, subctx in ctx.subcontexts.items():
-            if subctx.owning_system.name == block_name:
-                matched_id = sys_id
-                break
-        if matched_id is None:
-            avail = [sc.owning_system.name for sc in ctx.subcontexts.values()]
-            raise KeyError(
-                f"_pure_patch_context: no subsystem named {block_name!r} in "
-                f"{ctx.owning_system.name!r}. Available: {avail}"
+        owner, name = resolve_parameter_path(system, path)
+        if name not in owner.dynamic_parameters:
+            raise StaticParameterError(
+                f"Parameter {path!r} is static; static parameters cannot be "
+                "replaced at runtime without recompilation."
             )
-        new_subcontexts[matched_id] = _pure_patch_context(
-            ctx.subcontexts[matched_id], block_upd
-        )
+        param = owner.dynamic_parameters[name]
+        if owner is system:
+            current = ctx.parameters.get(name)
+        elif owner.system_id in getattr(ctx, "subcontexts", {}):
+            current = ctx[owner.system_id].parameters.get(name)
+        else:
+            current = param.get()
+        overrides[param] = _coerce_param_for_jit_cache(current, val)
 
-    from ..framework.context import _coerce_param_for_jit_cache
-    coerced_own = {
-        name: _coerce_param_for_jit_cache(ctx.parameters.get(name), val)
-        for name, val in own_updates.items()
-    }
-    new_own_params = {**ctx.parameters, **coerced_own}
-    return dataclasses.replace(ctx, subcontexts=new_subcontexts, parameters=new_own_params)
+    with ParameterCache.overrides(overrides) as affected:
+        return ctx._with_affected_parameters(affected)
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +633,7 @@ def simulate_batch(
     # (0.41 s vs 0.33 s on the reference damped-oscillator sweep).
 
     use_kernel = vmap_safe and not _force_loop
+    param_batches = _canonical_parameter_names(diagram, param_batches)
 
     # T-110-followup-attach-on-batch: capture provenance ONCE at the start
     # of the batch (shared across all replicas — the only thing that
@@ -753,26 +818,19 @@ def _vmap_path(
     t0 = float(t_span[0])
     tf = float(t_span[1])
 
-    def _kernel_single(context):
+    def _kernel_single(context, updates):
         """Unbatched kernel used as vmap target."""
+        # Patched per member, so a parameter computed from a varied one is
+        # recomputed from that member's value.
+        context = _pure_patch_context(context, updates)
         return sim.advance_to(tf, context.with_time(t0))
 
-    # Build a batched context by broadcasting all arrays to shape (N, ...) and
-    # then overwriting the batch-varied parameters with their true batch values.
+    # Build a batched context by broadcasting all arrays to shape (N, ...); the
+    # batch-varied parameters are patched in per member inside the vmap.
     batched_ctx = jax.tree_util.tree_map(
         lambda x: jnp.broadcast_to(jnp.asarray(x)[None], (n,) + jnp.asarray(x).shape),
         base_ctx,
     )
-
-    # Inject the batch parameter arrays (they already have shape (N, ...))
-    # We cannot use _pure_patch_context directly on the batched ctx because
-    # the structure must stay consistent.  Instead we manually place each
-    # batched array into the correct slot.
-    batched_updates: dict[str, Any] = {}
-    for path, arr in stacked.items():
-        batched_updates[path] = arr  # shape (N, ...) — already has batch dim
-
-    batched_ctx = _pure_patch_context(batched_ctx, batched_updates)
 
     # vmap over axis-0 of all arrays in batched_ctx.
     # ``axis_name="batch"`` is required so that stochastic-source blocks
@@ -780,7 +838,7 @@ def _vmap_path(
     # can call ``jax.lax.axis_index("batch")`` inside their per-step update
     # to derive a per-replica independent PRNG stream.  The name is a no-op
     # for blocks that don't use it.
-    batch_sim_states = jax.vmap(_kernel_single, axis_name="batch")(batched_ctx)
+    batch_sim_states = jax.vmap(_kernel_single, axis_name="batch")(batched_ctx, stacked)
 
     # Finalize: the results_data has shape (N, T, ...) due to vmap
     results_data_batch = batch_sim_states.results_data

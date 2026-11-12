@@ -296,6 +296,14 @@ class StaticParameterError(JaxonomyError):
     pass
 
 
+class UnknownParameterError(JaxonomyError, KeyError):
+    """A parameter name that names no parameter, or more than one."""
+
+    def __str__(self):
+        # ``KeyError`` would quote the whole message.
+        return JaxonomyError.__str__(self)
+
+
 class CallbackIsNotDifferentiableError(StaticError):
     """Error raised when trying to differentiate a callback not differentiable."""
 
