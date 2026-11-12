@@ -114,3 +114,38 @@ def test_duplicate_node_names_are_refused():
     diagram = b.build(name="root")
     with pytest.raises(ValueError, match="more than one node named"):
         convert(diagram)
+
+
+_EXPORT_IN_A_FRESH_INTERPRETER = """
+import hashlib, json
+from jaxonomy import DiagramBuilder, library
+from jaxonomy.dashboard.serialization.to_model_json import convert
+b = DiagramBuilder()
+src = b.add(library.Constant(value=1.0, name="src"))
+pid = b.add(library.PIDController2DOF(dt=0.01, kp=1.0, ki=0.5, kd=0.1, b=0.8, c=0.2, name="pid"))
+sat = b.add(library.Saturate(upper_limit=1.0, lower_limit=-1.0, name="sat"))
+b.connect(src.output_ports[0], pid.input_ports[0])
+b.connect(src.output_ports[0], pid.input_ports[1])
+b.connect(pid.output_ports[0], sat.input_ports[0])
+model, _ = convert(b.build(name="root"))
+print(hashlib.sha256(json.dumps(model.to_dict()).encode()).hexdigest())
+"""
+
+
+def test_export_bytes_do_not_depend_on_the_interpreters_hash_seed():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = str(Path(__file__).resolve().parents[2])
+    digests = set()
+    for seed in ("1", "2", "3"):
+        env = dict(os.environ, PYTHONHASHSEED=seed)
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, [root, env.get("PYTHONPATH")]))
+        out = subprocess.run(
+            [sys.executable, "-c", _EXPORT_IN_A_FRESH_INTERPRETER],
+            env=env, cwd=root, capture_output=True, text=True, check=True,
+        )
+        digests.add(out.stdout.strip().splitlines()[-1])
+    assert len(digests) == 1, digests

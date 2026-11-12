@@ -75,8 +75,10 @@ def parameters(static: list[str] = None, dynamic: list[str] = None):
     if dynamic is None:
         dynamic = []
 
-    static_param_names = set(static)
-    dynamic_param_names = set(dynamic)
+    # Declared order, not a set: a set's order follows the interpreter's hash
+    # seed, and it reaches the exported document's bytes.
+    static_param_names = list(dict.fromkeys(static))
+    dynamic_param_names = list(dict.fromkeys(dynamic))
 
     def decorator(entity: Union[Callable[P, T], type]) -> Callable[P, T]:
         if isinstance(entity, type):
