@@ -29,7 +29,7 @@ import sys
 import numpy as np
 import pytest
 
-from jaxonomy import Parameter
+from jaxonomy import DiagramBuilder, Parameter, library, simulate
 from jaxonomy.dashboard import serialization
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.dashboard.serialization.from_model_json import (
@@ -413,6 +413,56 @@ def test_exported_document_loads_strictly(kind, tmp_path):
     strict = loads_model_strict(text).diagram
     permissive = load_model(json.loads(text)).diagram
     _assert_same_parameters(strict, permissive)
+
+
+def test_kalman_filter_round_trips_through_the_strict_loader():
+    """A KalmanFilter is all literal matrices: the strict loader reads it back
+    to the same bytes and the same estimate."""
+    dt = 0.1
+    A = np.array([[0.0, 1.0], [-2.0, -0.5]])
+    B = np.array([[0.0], [1.0]])
+    C = np.array([[1.0, 0.0]])
+    D = np.zeros((1, 1))
+    b = DiagramBuilder()
+    u = b.add(library.Sine(amplitude=1.0, frequency=2.0, name="u"))
+    plant = b.add(
+        library.LTISystem(A, B, C, D, initialize_states=np.array([1.0, 0.0]), name="plant")
+    )
+    kf = b.add(
+        library.KalmanFilter(
+            dt=dt,
+            A=np.eye(2) + dt * A,
+            B=dt * B,
+            C=C,
+            D=D,
+            G=np.eye(2),
+            Q=0.01 * np.eye(2),
+            R=np.array([[0.1]]),
+            x_hat_0=np.zeros(2),
+            P_hat_0=np.eye(2),
+            name="kf",
+        )
+    )
+    b.connect(u.output_ports[0], plant.input_ports[0])
+    b.connect(u.output_ports[0], kf.input_ports[0])
+    b.connect(plant.output_ports[0], kf.input_ports[1])
+    diagram = b.build(name="root")
+
+    def estimate(d):
+        results = simulate(
+            d, d.create_context(), (0.0, 2.0),
+            recorded_signals={"x_hat": d["kf"].output_ports[0]},
+        )
+        return np.asarray(results.time), np.asarray(results.outputs["x_hat"])
+
+    text = json.dumps(convert(diagram)[0].to_dict())
+    strict = loads_model_strict(text).diagram
+    assert type(strict["kf"]) is library.KalmanFilter
+    assert json.dumps(convert(strict)[0].to_dict()) == text
+    t0, x0 = estimate(diagram)
+    t1, x1 = estimate(strict)
+    np.testing.assert_array_equal(t1, t0)
+    np.testing.assert_array_equal(x1, x0)
 
 
 # ---------------------------------------------------------------------------
