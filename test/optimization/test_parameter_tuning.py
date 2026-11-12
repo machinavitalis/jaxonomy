@@ -175,6 +175,45 @@ def test_tune_parameters_multiple_params():
     assert all(np.isfinite(v) for v in result.params.values())
 
 
+def test_bounds_follow_their_names_in_any_key_order():
+    """Each bound holds the parameter it names, with keys out of sorted order."""
+    from jaxonomy.library import Constant
+
+    b = DiagramBuilder()
+    za = b.add(Constant(0.5, name="za"))
+    aa = b.add(Constant(0.5, name="aa"))
+    s = b.add(Adder(2, name="s"))
+    b.connect(za.output_ports[0], s.input_ports[0])
+    b.connect(aa.output_ports[0], s.input_ports[1])
+    d = b.build(name="d")
+
+    def set_params(c, p):
+        for blk, key in ((za, "za"), (aa, "aa")):
+            c = c.with_subcontext(
+                blk.system_id, c[blk.system_id].with_parameters({"value": p[key]})
+            )
+        return c
+
+    def objective(c):  # both constants want 5
+        return sum(
+            (c[blk.system_id].parameters["value"] - 5.0) ** 2 for blk in (za, aa)
+        )
+
+    res = tune_parameters(
+        d,
+        d.create_context(),
+        (0.0, 0.1),
+        {"za": 0.5, "aa": 0.5},
+        set_params,
+        objective,
+        bounds={"za": (0.0, 1.0), "aa": (0.0, 10.0)},
+        optimizer="scipy-lbfgs",
+        verbose=False,
+    )
+    assert float(res.params["za"]) <= 1.0 + 1e-9, res.params
+    assert np.isclose(float(res.params["aa"]), 5.0, atol=1e-4), res.params
+
+
 def test_tune_parameters_unknown_optimizer_raises():
     """Unknown optimizer names should fail loudly, not silently."""
     diagram = _build_spring_mass_damper()

@@ -71,23 +71,16 @@ class DistributionConfig:
 
 
 def _flatten_bounds(bounds, params):
-    flat_bounds_dict = {}
-    for key, value in params.items():
-        if isinstance(value, jnp.ndarray):
-            flat_bounds_dict[key] = (
-                jnp.full(value.size, bounds[key][0]),
-                jnp.full(value.size, bounds[key][1]),
-            )
-        else:
-            flat_bounds_dict[key] = bounds[key]
-
-    # Flatten the bounds dictionary
+    # `ravel_pytree(params)` orders the flat vector by leaf order, which for a
+    # dict is sorted by key, not insertion order. Walk the leaves in that same
+    # order so each flat entry carries the bounds of the parameter it belongs to.
     bounds_flat = []
-    for key, (lower, upper) in flat_bounds_dict.items():
-        if isinstance(lower, jnp.ndarray):
-            bounds_flat.extend(zip(lower.tolist(), upper.tolist()))
-        else:
-            bounds_flat.append((lower, upper))
+    for path, value in jax.tree_util.tree_flatten_with_path(params)[0]:
+        lower, upper = bounds[path[0].key]
+        size = np.size(value)
+        bounds_flat.extend(
+            zip(jnp.full(size, lower).tolist(), jnp.full(size, upper).tolist())
+        )
     return bounds_flat
 
 

@@ -517,6 +517,131 @@ def test_optimization_transforms_stochastic():
     assert opt_param["c"] <= params_max["c"]
 
 
+# ---------------------------------------------------------------------------
+# Bounds belong to the parameter they name, whatever the key order.
+# The flat parameter vector is ordered by `ravel_pytree` (sorted keys), so
+# keys given out of alphabetical order exercise the pairing.
+# ---------------------------------------------------------------------------
+
+HAS_NLOPT = importlib.util.find_spec("nlopt") is not None
+
+
+class _EachConstantWantsFive(Optimizable):
+    """Two constants, ``za`` and ``aa``, both pulled towards 5."""
+
+    def __init__(self, **kwargs):
+        builder = DiagramBuilder()
+        self.blocks = {
+            "za": builder.add(Constant(0.5, name="za")),
+            "aa": builder.add(Constant(0.5, name="aa")),
+        }
+        total = builder.add(Adder(2, name="s"))
+        builder.connect(self.blocks["za"].output_ports[0], total.input_ports[0])
+        builder.connect(self.blocks["aa"].output_ports[0], total.input_ports[1])
+        diagram = builder.build(name="d")
+        kwargs.setdefault("params_0", {"za": 0.5, "aa": 0.5})
+        super().__init__(
+            diagram, diagram.create_context(), sim_t_span=(0.0, 0.1), **kwargs
+        )
+
+    def optimizable_params(self, context):
+        return {k: context[b.system_id].parameters["value"] for k, b in self.blocks.items()}
+
+    def prepare_context(self, context, params):
+        for key, block in self.blocks.items():
+            context = context.with_subcontext(
+                block.system_id,
+                context[block.system_id].with_parameters({"value": params[key]}),
+            )
+        return context
+
+    def objective_from_context(self, context):
+        return sum(
+            (context[b.system_id].parameters["value"] - 5.0) ** 2
+            for b in self.blocks.values()
+        )
+
+
+_ZA_LOW_AA_HIGH = {"za": (0.0, 1.0), "aa": (0.0, 10.0)}
+
+
+def test_flat_bounds_follow_their_names_in_any_key_order():
+    """`bounds_flat` and `init_min_max_flat` line up with `params_0_flat`."""
+    model = _EachConstantWantsFive(
+        params_0={"zz": jnp.array([0.5, 0.5]), "aa": 0.5},
+        bounds={"zz": (0.0, 1.0), "aa": (0.0, 10.0)},
+        init_min_max={"zz": (0.1, 0.9), "aa": (2.0, 8.0)},
+    )
+    flat_names = ["aa", "zz", "zz"]  # ravel_pytree order: sorted keys
+    assert model.unflatten_params(jnp.array([7.0, 1.0, 2.0]))["aa"] == 7.0
+    expected_bounds = {"aa": (0.0, 10.0), "zz": (0.0, 1.0)}
+    expected_init = {"aa": (2.0, 8.0), "zz": (0.1, 0.9)}
+    assert model.bounds_flat == [expected_bounds[n] for n in flat_names]
+    assert model.init_min_max_flat == [expected_init[n] for n in flat_names]
+
+
+def test_scipy_bounds_follow_their_names_in_any_key_order():
+    model = _EachConstantWantsFive(bounds=_ZA_LOW_AA_HIGH)
+    result = Scipy(model, "L-BFGS-B", use_autodiff_grad=True).optimize()
+    assert np.isclose(float(result["za"]), 1.0, atol=1e-6), result.params
+    assert np.isclose(float(result["aa"]), 5.0, atol=1e-4), result.params
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "make_optimizer",
+    [
+        pytest.param(lambda m, method=method: Scipy(m, method), id=f"scipy-{method}")
+        for method in ("SLSQP", "TNC", "trust-constr", "Powell", "Nelder-Mead")
+    ]
+    + [
+        pytest.param(
+            lambda m: IPOPT(m, options={"disp": 0}),
+            id="ipopt",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("cyipopt") is None,
+                reason="cyipopt not installed",
+            ),
+        ),
+        pytest.param(
+            lambda m: NLopt(m, "slsqp"),
+            id="nlopt",
+            marks=pytest.mark.skipif(not HAS_NLOPT, reason="nlopt not installed"),
+        ),
+    ],
+)
+def test_every_bounded_optimizer_pairs_bounds_by_name(make_optimizer):
+    model = _EachConstantWantsFive(bounds=_ZA_LOW_AA_HIGH)
+    result = make_optimizer(model).optimize()
+    assert np.isclose(float(result["za"]), 1.0, atol=1e-3), result.params
+    assert np.isclose(float(result["aa"]), 5.0, atol=1e-2), result.params
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not HAS_EVOSAX, reason="evosax not installed")
+def test_evosax_bounds_follow_their_names_in_any_key_order():
+    model = _EachConstantWantsFive(bounds=_ZA_LOW_AA_HIGH)
+    result = Evosax(
+        model, "PSO", pop_size=30, num_generations=40, print_every=None, seed=0
+    ).optimize()
+    assert 0.0 <= float(result["za"]) <= 1.0 + 1e-9, result.params
+    assert float(result["aa"]) > 2.0, result.params  # not held to za's [0, 1]
+
+
+def test_multistart_samples_each_parameter_within_its_own_bounds():
+    from jaxonomy.optimization import MultiStart
+
+    model = _EachConstantWantsFive(
+        params_0={"za": 0.5, "aa": 9.0}, bounds=_ZA_LOW_AA_HIGH
+    )
+    starts = MultiStart(
+        model, lambda m: None, n_starts=50, sample_scale=20.0, seed=0
+    )._generate_starts()
+    named =[model.unflatten_params(jnp.array(row)) for row in starts]
+    assert all(0.0 <= float(p["za"]) <= 1.0 for p in named)
+    assert any(float(p["aa"]) > 1.0 for p in named)
+
+
 if __name__ == "__main__":
     # test_optimization_unbounded()
     # test_optimization_bounded()
