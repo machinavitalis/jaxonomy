@@ -332,11 +332,12 @@ class Dopri5Solver(ODESolverImpl):
         dt_underflow = next_dt <= dt_floor
         force_accept = at_step_floor | nan_error | dt_underflow
         forced_accept_ratio = jnp.where(force_accept, 0.0, error_ratio)
-        # A non-finite step jumps to the boundary, as BDF's bailout does, so
-        # time stays finite: a NaN ``t`` would also poison every periodic
-        # update and time-dependent signal after it.
+        # The first non-finite step is accepted where it was taken, so the
+        # recording shows when the run failed; the next one, whose step size
+        # is NaN, jumps to the boundary as BDF's bailout does, so time stays
+        # finite: a NaN ``t`` would poison every later periodic update.
         next_t = jnp.where(
-            nan_error | ~jnp.isfinite(next_t),
+            ~jnp.isfinite(next_t),
             jnp.asarray(boundary_time, dtype=next_t.dtype),
             next_t,
         )
