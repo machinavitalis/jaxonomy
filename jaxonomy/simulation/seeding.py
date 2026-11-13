@@ -45,6 +45,10 @@ Batches (:func:`~jaxonomy.simulation.simulate_batch`):
   block built with ``seed=member_seed(a, i)`` replays member ``i``. Such a
   block without a seed draws a fresh seed from ``numpy.random`` for each
   member after the first, as it does for itself.
+* A manifest (``record_provenance=True``), a batch member's and its replay's
+  alike, names in ``random_seeds`` the seed of each random block and where
+  it came from: the job seed, the author, the author's seed folded with the
+  member index, or entropy (:func:`describe_seeds`).
 """
 
 from __future__ import annotations
@@ -66,6 +70,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "MAX_JOB_SEED",
+    "describe_seeds",
     "initial_random_states",
     "UnseededRandomBlockError",
     "derive_block_seed",
@@ -244,6 +249,41 @@ def apply_seed(
     return context
 
 
+def _own_seed(block: RandomBlock) -> int | None:
+    """The seed ``block`` was built with, or ``None``."""
+    param = block.system.static_parameters.get("seed")
+    own = None if param is None else param.get()
+    return None if own is None else int(own)
+
+
+def describe_seeds(
+    blocks: list[RandomBlock], seed: int | None = None, member: int | None = None
+) -> dict:
+    """``{name path: {"seed": s, "source": src}}`` for each of ``blocks``: the
+    seed its initial state comes from in a run with job seed ``seed`` (as
+    member ``member`` of a batch, if one), and where that seed came from.
+
+    ``source`` is ``"job"`` (:func:`derive_block_seed` of the job seed and
+    the block's id), ``"author"`` (the block's own seed), ``"fold_in"`` (a
+    block with a stream per member, in a batch without a job seed:
+    :func:`member_seed` of its own seed and the member index) or
+    ``"entropy"`` (drawn from ``numpy.random``; ``s`` is ``None``).
+    """
+    described = {}
+    for block in blocks:
+        own = _own_seed(block)
+        if seed is not None and block.takes_job_seed:
+            source, value = "job", derive_block_seed(seed, block.block_id)
+        elif block.per_member and member is not None and own is not None:
+            source, value = "fold_in", member_seed(own, member)
+        elif block.unseeded or (block.per_member and member is not None):
+            source, value = "entropy", None
+        else:
+            source, value = "author", own
+        described[block.name_path] = {"seed": value, "source": source}
+    return described
+
+
 def seed_member(
     blocks: list[RandomBlock], context: "ContextBase", index: int, seed: int | None
 ) -> "ContextBase":
@@ -262,8 +302,7 @@ def seed_member(
     for block in blocks:
         if not block.per_member:
             continue
-        param = block.system.static_parameters.get("seed")
-        own = None if param is None else param.get()
+        own = _own_seed(block)
         if own is None:
             block_seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
         else:

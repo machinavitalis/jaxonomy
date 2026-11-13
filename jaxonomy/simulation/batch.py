@@ -50,6 +50,7 @@ from .provenance import ProvenanceManifest, compute_provenance
 from .results_recorder import maybe_warn_recording_truncation
 from .seeding import (
     check_job_seed,
+    describe_seeds,
     find_random_blocks,
     initial_random_states,
     member_seed,
@@ -192,8 +193,9 @@ class BatchSimulationResults:
         ctx = member.create_context()
         seed = None if self.seeds is None else self.seeds[idx]
         if seed is None:
-            ctx = seed_member(find_random_blocks(member), ctx, idx, None)
-        return simulate(
+            blocks = find_random_blocks(member)
+            ctx = seed_member(blocks, ctx, idx, None)
+        results = simulate(
             member,
             ctx,
             run["t_span"],
@@ -204,6 +206,15 @@ class BatchSimulationResults:
             results_options=run["results_options"],
             seed=seed,
         )
+        if seed is None and results.provenance is not None:
+            # ``simulate`` cannot tell this member's index; its blocks with a
+            # stream per member started from it.
+            results = results._replace(
+                provenance=dataclasses.replace(
+                    results.provenance, random_seeds=describe_seeds(blocks, None, idx)
+                ),
+            )
+        return results
 
     def mean(self, signal: str) -> Any:
         """Mean trajectory across the batch (axis 0)."""
@@ -771,6 +782,9 @@ class _Members:
                     config_hash=config_hash,
                     seed=seeds[i],
                     random_states=dict(random_states),
+                    random_seeds=describe_seeds(
+                        self.blocks, seeds[i], None if self.seed is not None else i
+                    ),
                 )
             )
         return rows

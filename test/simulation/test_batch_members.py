@@ -422,3 +422,33 @@ def test_a_replayed_row_verifies_against_the_rows_manifest():
     # Asked to compare everything, the id is reported, as a dotted path.
     paths = [p for p, _, _ in compare_manifests(alone.provenance, res.manifests[1], ignore_fields=set())]
     assert "system.system_id" in paths
+
+
+@pytest.mark.parametrize("seed", [42, None], ids=["job_seed", "no_job_seed"])
+def test_member_manifests_name_each_random_blocks_seed_and_source(seed):
+    from jaxonomy.simulation.seeding import derive_block_seed, find_random_blocks
+
+    d = _noisy_integrator()
+    opts = SimulatorOptions(
+        math_backend="jax", max_major_steps=100, buffer_length=500, record_provenance=True
+    )
+    res = simulate_batch(
+        d, (0.0, 1.0), {"gain.gain": jnp.asarray([1.0, 2.0])}, opts,
+        {"y": d["y"].output_ports[0]}, results_options=GRID, seed=seed,
+    )
+    ids = {b.name_path: b.block_id for b in find_random_blocks(d)}
+    free, folded, pinned = (d[n].name_path_str for n in ("free", "folded", "pinned"))
+    for i in range(2):
+        seeds = res.manifests[i].random_seeds
+        assert set(seeds) == set(ids)
+        assert seeds[pinned] == {"seed": 3, "source": "author"}
+        if seed is None:
+            assert seeds[free] == {"seed": None, "source": "entropy"}
+            assert seeds[folded] == {"seed": member_seed(7, i), "source": "fold_in"}
+        else:
+            # The job seed reseeds the author-seeded block with a stream per
+            # member too.
+            for path in (free, folded):
+                job = derive_block_seed(res.seeds[i], ids[path])
+                assert seeds[path] == {"seed": job, "source": "job"}
+        assert res.replay(i).provenance.random_seeds == seeds

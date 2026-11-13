@@ -893,6 +893,11 @@ class ProvenanceManifest:
     # Both are folded into ``config_hash``.
     seed: Optional[int] = None
     random_states: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Each random block's seed and where it came from, by name path:
+    # ``{"seed": int | None, "source": "job" | "author" | "fold_in" |
+    # "entropy"}`` (:func:`jaxonomy.simulation.seeding.describe_seeds`).
+    # Read from what ``random_states`` hashes, so not hashed again.
+    random_seeds: dict[str, Any] = dataclasses.field(default_factory=dict)
     # How ``ode_solver_method="auto"`` was resolved (the method is also in
     # ``options``): the rule that decided and, for a stiffness estimate, the
     # ratio and the states carrying the fast and slow scales. ``None`` when
@@ -918,6 +923,7 @@ class ProvenanceManifest:
             "fingerprint_algorithm": self.fingerprint_algorithm,
             "seed": self.seed,
             "random_states": dict(self.random_states),
+            "random_seeds": {k: dict(v) for k, v in self.random_seeds.items()},
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
         }
 
@@ -952,6 +958,7 @@ class ProvenanceManifest:
             ),
             seed=data.get("seed"),
             random_states=dict(data.get("random_states", {}) or {}),
+            random_seeds=dict(data.get("random_seeds", {}) or {}),
             solver_choice=data.get("solver_choice"),
         )
 
@@ -966,6 +973,7 @@ def compute_provenance(
     solver_choice: Optional[dict[str, Any]] = None,
     seed: Optional[int] = None,
     random_states: Optional[dict[str, Any]] = None,
+    random_seeds: Optional[dict[str, Any]] = None,
 ) -> ProvenanceManifest:
     """Build a :class:`ProvenanceManifest` for ``system`` + ``options``.
 
@@ -992,6 +1000,8 @@ def compute_provenance(
         seed: the job seed passed to ``simulate``, if any.
         random_states: a handle over each random block's initial state, by
             name path (:func:`jaxonomy.simulation.seeding.initial_random_states`).
+        random_seeds: each random block's seed and its source, by name path
+            (:func:`jaxonomy.simulation.seeding.describe_seeds`).
 
     Returns:
         A populated :class:`ProvenanceManifest`.
@@ -1038,6 +1048,7 @@ def compute_provenance(
         solver_choice=None if solver_choice is None else _json_safe(solver_choice),
         seed=None if seed is None else int(seed),
         random_states=dict(random_states or {}),
+        random_seeds=dict(random_seeds or {}),
     )
 
 
