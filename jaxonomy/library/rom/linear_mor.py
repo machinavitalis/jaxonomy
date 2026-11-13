@@ -288,40 +288,77 @@ balred = balanced_truncation
 # --------------------------------------------------------------------------- #
 # Minimal realization (Kalman decomposition via subspace projection)
 # --------------------------------------------------------------------------- #
-def _range_basis(M, tol):
-    """Orthonormal basis for the column space of ``M`` (relative SVD tol)."""
-    if M.size == 0:
-        return np.zeros((M.shape[0], 0))
-    U, s, _ = np.linalg.svd(M, full_matrices=False)
-    if s.size == 0 or s[0] == 0.0:
-        return np.zeros((M.shape[0], 0))
-    r = int(np.sum(s > tol * s[0]))
-    return U[:, :r]
+def _balanced(A, B, C):
+    """``(A, B, C)`` under a diagonal similarity of the state, by powers of two
+    (so exactly), that makes each state's row of ``[A B]`` and its column of
+    ``[A; C]`` comparable in norm, as SLICOT's TB01ID does.  The transfer
+    function is unchanged.  Without it, a state whose units make one coupling
+    dwarf the rest (the integral of a current error feeding ``1/L``-sized
+    dynamics) sets the scale of every rank decision.
+    """
+    A, B, C = A.copy(), B.copy(), C.copy()
+    for _ in range(64):
+        converged = True
+        for i in range(A.shape[0]):
+            c = np.abs(A[:, i]).sum() - abs(A[i, i]) + np.abs(C[:, i]).sum()
+            r = np.abs(A[i, :]).sum() - abs(A[i, i]) + np.abs(B[i, :]).sum()
+            if c == 0.0 or r == 0.0:
+                continue
+            f = 2.0 ** np.round(0.5 * np.log2(r / c))
+            if f != 1.0 and c * f + r / f < 0.95 * (c + r):
+                A[:, i] *= f
+                C[:, i] *= f
+                A[i, :] /= f
+                B[i, :] /= f
+                converged = False
+        if converged:
+            break
+    return A, B, C
 
 
-def _controllability_matrix(A, B):
+def _reachable_basis(A, B, tol):
+    """Orthonormal basis of the subspace reachable from ``B`` under ``A``.
+
+    Grown one block at a time (the orthogonal staircase): each new block
+    ``A Q`` is orthogonalized against the basis so far, and its directions are
+    kept while their singular values exceed ``tol`` times the norm of what made
+    them (``B`` for the first block, ``A`` after).  A rank test on
+    ``[B, AB, ..., A^(n-1) B]`` instead compares columns that grow like
+    ``|A|^k``, so with a fast mode in ``A`` it drops the slower ones.
+    """
     n = A.shape[0]
-    cols = [B]
-    Ak = A
-    for _ in range(1, n):
-        cols.append(Ak @ B)
-        Ak = Ak @ A
-    return np.hstack(cols)
+    V = np.zeros((n, 0))
+    block, scale = B, np.linalg.norm(B, 2)
+    norm_A = np.linalg.norm(A, 2)
+    while V.shape[1] < n and block.size and scale > 0.0:
+        for _ in range(2):  # twice, for orthogonality to working precision
+            block = block - V @ (V.T @ block)
+        U, s, _ = np.linalg.svd(block, full_matrices=False)
+        r = min(int(np.sum(s > tol * scale)), n - V.shape[1])
+        if r == 0:
+            break
+        Q = U[:, :r]
+        V = np.hstack([V, Q])
+        block, scale = A @ Q, norm_A
+    return V
 
 
 def minimal_realization(sys, tol=1e-8):
     r"""Minimal realization of ``sys`` (Kalman decomposition).
 
     Removes uncontrollable and unobservable modes by projecting onto the
-    controllable subspace (range of the controllability matrix) and then onto
-    the observable subspace (range of the observability matrix transposed).
-    Ranks are decided from singular values with the relative threshold ``tol``.
-    The input/output transfer function is preserved.
+    controllable subspace and then onto the observable subspace, each built
+    by an orthogonal staircase on the balanced system (states scaled so that
+    their units do not decide).  At each step a new direction is kept when
+    its singular value exceeds ``tol`` times ``|B|`` (first step) or ``|A|``
+    (later steps), so a fast mode does not hide a slow one.  The input/output
+    transfer function is preserved.
     """
     A, B, C, D = _abcd(sys)
+    A, B, C = _balanced(A, B, C)
 
     # 1) restrict to the controllable subspace
-    Vc = _range_basis(_controllability_matrix(A, B), tol)
+    Vc = _reachable_basis(A, B, tol)
     if Vc.shape[1] == 0:
         # nothing controllable → static system
         return _make_reduced(sys, np.zeros((0, 0)), np.zeros((0, B.shape[1])),
@@ -331,7 +368,7 @@ def minimal_realization(sys, tol=1e-8):
     Cc = C @ Vc
 
     # 2) restrict to the observable subspace (dual of step 1)
-    Vo = _range_basis(_controllability_matrix(Ac.T, Cc.T), tol)
+    Vo = _reachable_basis(Ac.T, Cc.T, tol)
     if Vo.shape[1] == 0:
         return _make_reduced(sys, np.zeros((0, 0)), np.zeros((0, B.shape[1])),
                              np.zeros((C.shape[0], 0)), D)

@@ -238,6 +238,58 @@ class TestMinimalRealization:
         red = minimal_realization(siso_sys())
         assert np.asarray(red.A).shape == (3, 3)
 
+    @staticmethod
+    def _motor_loop(opened):
+        """A DC motor (states i, w, theta) under a current PI and a speed PI,
+        cut at the error of the ``opened`` loop ("current": the speed loop
+        absent; "speed": the current loop closed inside it).  Each PI is the
+        textbook pole-zero design (current crossover 600 rad/s, speed 100).
+        Theta is unobservable from the loop's output, every other state stays:
+        the integrators, the current (electrical) and the speed (mechanical)
+        modes."""
+        R, L, kt, ke, J, b = 2.0, 0.01, 0.1, 0.1, 0.002, 0.001
+        kp_i, ki_i = L * 600.0, R * 600.0
+        kp_w, ki_w = J * 100.0 / kt, J * 100.0 / kt * 10.0
+        # states [i, w, theta, z_i, z_w]; u is the opened loop's error
+        A = np.zeros((5, 5))
+        Bm = np.zeros((5, 1))
+        A[0, :2] = [-R / L, -ke / L]
+        A[1, :2] = [kt / J, -b / J]
+        A[2, 1] = 1.0
+        if opened == "current":  # v = kp_i e + ki_i z_i, z_i' = e; y = i
+            A[0, 3] = ki_i / L
+            Bm[[0, 3], 0] = [kp_i / L, 1.0]
+            keep = [0, 1, 2, 3]
+            C = np.array([[1.0, 0.0, 0.0, 0.0, 0.0]])
+        else:  # i_ref = kp_w e + ki_w z_w; v = kp_i (i_ref - i) + ki_i z_i; y = w
+            A[0, 0] -= kp_i / L
+            A[0, 3] = ki_i / L
+            A[0, 4] = kp_i * ki_w / L
+            A[3, 0], A[3, 4] = -1.0, ki_w
+            Bm[[0, 3, 4], 0] = [kp_i * kp_w / L, kp_w, 1.0]
+            keep = [0, 1, 2, 3, 4]
+            C = np.array([[0.0, 1.0, 0.0, 0.0, 0.0]])
+        return _linsys(A[np.ix_(keep, keep)], Bm[keep], C[:, keep], [[0.0]])
+
+    @pytest.mark.parametrize("opened", ["current", "speed"])
+    def test_keeps_the_current_and_speed_modes_of_a_cascade(self, opened):
+        full = self._motor_loop(opened)
+        red = minimal_realization(full)
+        n = np.asarray(full.A).shape[0]
+        assert np.asarray(red.A).shape == (n - 1, n - 1)  # only theta goes
+        # Same loop transfer, relative to its size, from DC to past crossover.
+        for w in np.logspace(-1, 4, 26):
+            g, g_red = _tf(full, 1j * w), _tf(red, 1j * w)
+            assert abs(g_red - g).max() <= 1e-6 * abs(g).max(), w
+
+    @pytest.mark.parametrize("opened", ["current", "speed"])
+    def test_cascade_order_matches_control_minreal(self, opened):
+        control = pytest.importorskip("control")
+        pytest.importorskip("slycot")
+        full = self._motor_loop(opened)
+        ref = control.ss(full.A, full.B, full.C, full.D).minreal()
+        assert np.asarray(minimal_realization(full).A).shape[0] == ref.nstates
+
     def test_matches_control_minreal(self):
         control = pytest.importorskip("control")
         pytest.importorskip("slycot")
