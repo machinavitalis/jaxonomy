@@ -20,7 +20,7 @@ import jaxonomy
 from jaxonomy.library import Constant
 from jaxonomy.framework import DiagramBuilder
 from jaxonomy.framework.error import ShapeMismatchError
-from jaxonomy.simulation import SimulatorOptions, estimate_max_major_steps
+from jaxonomy.simulation import SimulatorOptions
 
 if TYPE_CHECKING:
     from jaxonomy.framework import SystemBase, ContextBase
@@ -62,6 +62,24 @@ def _forward(
     return results.context
 
 
+def _major_step_bound(system: SystemBase, dt: float) -> int:
+    """Major steps one call of ``step`` (a run of length ``dt``) can take,
+    doubled for safety: the end of the period, each update of every periodic
+    timing that falls inside it, and two firings of each zero-crossing event.
+
+    The reverse pass of ``step`` costs in proportion to this bound, and
+    ``estimate_max_major_steps``, which sizes a whole run, never answers below
+    100 (200 without a periodic event).
+    """
+    timings = {
+        (float(ev.event_data.period), float(ev.event_data.offset))
+        for ev in system.periodic_events
+    }
+    n = 1 + sum(int(np.ceil(dt / period)) + 1 for period, _ in timings if period > 0)
+    n += 2 * system.zero_crossing_events.num_events
+    return 2 * n
+
+
 def _get_obs(
     plant: SystemBase, input_id: Hashable, context: ContextBase, u: jax.Array
 ) -> jax.Array:
@@ -83,7 +101,10 @@ class RLEnv(BraxEnv):
 
     ``step`` is differentiable: ``jax.grad`` of a reward through it works, as
     the simulation runs with ``enable_autodiff=True`` and a major-step bound
-    estimated for one ``dt`` unless ``sim_options`` says otherwise.  The action
+    sized for one ``dt`` unless ``sim_options`` says otherwise: twice the end
+    of the period, the periodic updates inside it and two firings of each
+    zero-crossing event.  A plant whose events fire more often than that in
+    one ``dt`` needs ``sim_options`` with a larger ``max_major_steps``.  The action
     is a vector of ``act_size`` entries; a plant whose input is a scalar gets
     the single entry of a one-entry action.
     """
@@ -127,7 +148,7 @@ class RLEnv(BraxEnv):
         if sim_options is None:
             sim_options = SimulatorOptions(
                 enable_autodiff=True,
-                max_major_steps=estimate_max_major_steps(self.diagram, (0.0, dt)),
+                max_major_steps=_major_step_bound(self.diagram, dt),
             )
         self.sim_options = sim_options
 

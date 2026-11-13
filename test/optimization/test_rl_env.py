@@ -164,3 +164,71 @@ def test_reward_is_differentiable_through_step(adapter):
     expected = -2.0 * (0.5 * g - 1.0) * g
     assert grad.shape == (1,)
     assert float(grad[0]) == pytest.approx(float(expected), rel=1e-4)
+
+
+def _sampled_plant():
+    """x' = -x + u, with u held by a zero-order hold at a quarter of dt."""
+    b = jaxonomy.DiagramBuilder()
+    x = b.add(library.Integrator(0.0, name="x"))
+    k = b.add(library.Gain(-1.0, name="k"))
+    hold = b.add(library.ZeroOrderHold(0.025, name="hold"))
+    s = b.add(library.Adder(2, operators="++", name="s"))
+    b.connect(x.output_ports[0], k.input_ports[0])
+    b.connect(k.output_ports[0], s.input_ports[0])
+    b.connect(hold.output_ports[0], s.input_ports[1])
+    b.connect(s.output_ports[0], x.input_ports[0])
+    b.export_input(hold.input_ports[0], "u")
+    b.export_output(x.output_ports[0], "y")
+    return b.build(name="plant")
+
+
+def _episode_gradient(env, n_steps=20):
+    state0 = env.reset(jax.random.PRNGKey(0))
+
+    def total(actions):
+        def body(state, a):
+            state = env.step(state, a)
+            return state, state.reward
+
+        return jnp.sum(jax.lax.scan(body, state0, actions)[1])
+
+    return jax.jit(jax.grad(total)), jnp.linspace(0.0, 1.0, n_steps)[:, None]
+
+
+_GENEROUS = jaxonomy.SimulatorOptions(enable_autodiff=True, max_major_steps=200)
+
+
+@requires_jax()
+@pytest.mark.parametrize("make_plant", [lambda: _first_order_plant(False), _sampled_plant],
+                         ids=["continuous", "sampled"])
+def test_default_step_bound_keeps_the_episode_gradient(make_plant):
+    env = _TrackOne(make_plant(), 1, 0.1)
+    # One period of the continuous plant is one major step; the sampled one
+    # adds the hold's updates in it.
+    assert env.sim_options.max_major_steps <= 2 * (1 + 2 * 5)
+    grad, actions = _episode_gradient(env)
+    ref_grad, _ = _episode_gradient(_TrackOne(make_plant(), 1, 0.1, sim_options=_GENEROUS))
+    g, ref = grad(actions), ref_grad(actions)
+    assert jnp.all(jnp.abs(ref) > 1e-3)
+    assert jnp.allclose(g, ref, rtol=1e-10, atol=0.0), (g, ref)
+
+
+@requires_jax()
+def test_default_step_bound_makes_the_episode_gradient_cheaper():
+    import statistics
+    import time
+
+    def warm_median(env, runs=7):
+        grad, actions = _episode_gradient(env)
+        jax.block_until_ready(grad(actions))
+        times = []
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            jax.block_until_ready(grad(actions))
+            times.append(time.perf_counter() - t0)
+        return statistics.median(times)
+
+    fast = warm_median(_TrackOne(_first_order_plant(False), 1, 0.1))
+    slow = warm_median(_TrackOne(_first_order_plant(False), 1, 0.1, sim_options=_GENEROUS))
+    # About 6 to 10 times here; 2 leaves room for a loaded machine.
+    assert slow > 2.0 * fast, (slow, fast)
