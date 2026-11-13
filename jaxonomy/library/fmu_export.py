@@ -115,6 +115,26 @@ _WRAPPER_REMEDIATION = (
 )
 
 
+def _wrapper_steps(system: str, machine: str) -> str:
+    """How a host gets a pythonfmu wrapper an FMU loads with: the extra,
+    then, where its wheel ships none (anything but x86-64 Linux and
+    Windows, macOS among them), a wrapper built for the host."""
+    if machine == "x86-64" and system in ("linux", "windows"):
+        return (
+            f"Install FMU support with {_FMU_INSTALL}; if its wrapper "
+            "still does not load, " + _WRAPPER_REMEDIATION[0].lower()
+            + _WRAPPER_REMEDIATION[1:]
+        )
+    host = "macOS" if system == "darwin" else f"{system} {machine}"
+    return (
+        f"Two steps, in order: (1) {_FMU_INSTALL}; (2) build the {host} "
+        "wrapper with scripts/build_pythonfmu_wrapper.sh (it patches "
+        "PythonFMU to link Python3::Python and installs the result into the "
+        "active pythonfmu). Step (1) alone is not enough: the pythonfmu wheel "
+        f"ships wrappers for x86-64 Linux and Windows only, none for {host}."
+    )
+
+
 def _normalize_machine(name: str) -> str:
     """Map a ``platform.machine()`` spelling onto our canonical names."""
     lowered = name.lower()
@@ -500,9 +520,15 @@ def build_fmu(
     try:
         from pythonfmu import FmuBuilder
     except ImportError as exc:
+        if sys.platform == "darwin":
+            hint = (
+                "its FMUs load here only with a macOS wrapper. "
+                + _wrapper_steps("darwin", _normalize_machine(platform.machine()))
+            )
+        else:
+            hint = _FMU_INSTALL
         raise FmuBuildError(
-            "build_fmu requires the optional 'pythonfmu' package: "
-            f"{_FMU_INSTALL}"
+            f"build_fmu requires the optional 'pythonfmu' package: {hint}"
         ) from exc
 
     slave_script = os.fspath(slave_script)

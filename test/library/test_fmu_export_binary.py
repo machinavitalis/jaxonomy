@@ -178,13 +178,22 @@ def test_build_fmu_missing_script_raises(tmp_path: Path):
         build_fmu(tmp_path / "nope.py", tmp_path / "out.fmu")
 
 
-def test_build_fmu_without_pythonfmu_names_the_extra(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("host", ["darwin", "linux"])
+def test_build_fmu_without_pythonfmu_names_the_extra(tmp_path: Path, monkeypatch, host):
     """pythonfmu is an optional dependency: its absence names the extra
-    that installs it."""
+    that installs it, and on macOS, whose pythonfmu wheel ships no wrapper,
+    the wrapper build that must follow it."""
     monkeypatch.setitem(sys.modules, "pythonfmu", None)
+    monkeypatch.setattr(sys, "platform", host)
     with pytest.raises(FmuBuildError) as info:
         build_fmu(tmp_path / "slave.py", tmp_path / "out.fmu")
-    assert 'pip install "jaxonomy[fmu]"' in str(info.value), str(info.value)
+    message = str(info.value)
+    assert 'pip install "jaxonomy[fmu]"' in message, message
+    if host == "darwin":
+        assert "not enough" in message, message
+        assert message.index('pip install "jaxonomy[fmu]"') < message.index("build_pythonfmu_wrapper.sh"), message
+    else:
+        assert "build_pythonfmu_wrapper.sh" not in message, message
 
 
 # ── 2. Round-trip (linux64 / win64): export -> fmpy import -> compare ─

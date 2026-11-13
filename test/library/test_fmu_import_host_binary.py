@@ -211,8 +211,15 @@ def test_pythonfmu_fmu_without_host_wrapper_says_how_to_get_one(
     message = str(info.value)
     assert foreign in message and fmpy.platform in message, message
     assert "PythonFMU" in message, message
-    assert 'pip install "jaxonomy[fmu]"' in message, message
-    assert "build_pythonfmu_wrapper.sh" in message, message
+    # Both steps, in order; where the pythonfmu wheel ships no wrapper for
+    # this host (anything but x86-64 Linux and Windows), the extra alone is
+    # said not to be enough.
+    install, build = message.find('pip install "jaxonomy[fmu]"'), message.find("build_pythonfmu_wrapper.sh")
+    assert 0 <= install < build, message
+    from jaxonomy.library.fmu_export import _normalize_machine
+
+    wheel_has_one = _normalize_machine(platform.machine()) == "x86-64" and fmpy.system in ("linux", "windows")
+    assert ("not enough" in message) != wheel_has_one, message
 
 
 # ── An FMU that ships its C sources ──────────────────────────────────
