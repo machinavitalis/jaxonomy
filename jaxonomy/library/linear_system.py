@@ -461,11 +461,15 @@ class LinearizedSystem:
         # The generated dataclass repr dumps the full A/B/C/D arrays (~100
         # lines for a modest model), which buries slips like printing a bound
         # method.  Report shapes and the time base instead.
-        n = getattr(self.A, "shape", (None,))[0]
+        shape = getattr(self.A, "shape", (None,))
+        n = shape[-1] if len(shape) >= 2 else shape[0]
         m = getattr(self.B, "shape", (None, None))[-1]
-        p = getattr(self.C, "shape", (None,))[0]
+        p = getattr(self.C, "shape", (None,))
+        p = p[-2] if len(p) >= 2 else p[0]
+        # A family from ``jax.vmap(linearize)`` carries its grid axes first.
+        family = f"family={tuple(shape[:-2])}, " if len(shape) > 2 else ""
         return (
-            f"{type(self).__name__}(n_states={n}, n_inputs={m}, "
+            f"{type(self).__name__}({family}n_states={n}, n_inputs={m}, "
             f"n_outputs={p}, dt={self.dt!r})"
         )
 

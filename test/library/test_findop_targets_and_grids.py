@@ -104,6 +104,7 @@ def test_findop_and_linearize_vmap_over_a_grid_of_trims():
     ctx = motor.create_context()
     ops, family = jax.vmap(lambda w: _trim_and_linearize(motor, ctx, w))(SPEEDS)
     assert family.A.shape == (SPEEDS.size, 2, 2)
+    assert "family=(20,), n_states=2, n_inputs=1, n_outputs=1" in repr(family)
     assert np.all(np.asarray(ops.converged))
     poles = np.asarray(family.eigenvalues())
     assert poles.shape == (SPEEDS.size, 2)
