@@ -15,7 +15,8 @@ Public entry points:
 * Sobol: :func:`sobol_indices`, :func:`saltelli_sample`.
 * Morris: :func:`morris_screening`, :func:`morris_sample`.
 * Requirements over a batch: :class:`Requirement`, :func:`pass_rate` (a
-  pass rate with its Clopper-Pearson bound and the failing members).
+  pass rate with its Clopper-Pearson bound and the failing members),
+  :func:`margin_table` (margins, feasible set, binding requirement).
 
 Both :func:`sobol_indices` and :func:`morris_screening` accept either a real
 :class:`Diagram` (running ``simulate_batch`` under the hood) or
@@ -62,9 +63,11 @@ from .distributions import (
 from .morris import morris_sample, morris_screening
 from .quasi_mc import halton_sequence, quasi_monte_carlo, sobol_sequence
 from .requirements import (
+    MarginTable,
     PassRate,
     Requirement,
     clopper_pearson,
+    margin_table,
     pass_rate,
 )
 from .sampling import (
@@ -75,9 +78,11 @@ from .sampling import (
 from .sobol import saltelli_sample, sobol_indices
 
 __all__ = [
+    "MarginTable",
     "PassRate",
     "Requirement",
     "clopper_pearson",
+    "margin_table",
     "pass_rate",
     "Bernoulli",
     "Beta",

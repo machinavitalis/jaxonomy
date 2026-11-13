@@ -10,6 +10,8 @@ member of a :func:`~jaxonomy.simulation.simulate_batch` result:
 * :func:`pass_rate` turns a Monte Carlo batch into "passes in this share of
   cases", with an exact (Clopper-Pearson) confidence bound and the failing
   members, each of which replays alone;
+* :func:`margin_table` turns a design sweep into a margin per design and
+  requirement, the feasible set, and the binding requirement of each design.
 
 The margin of a value is ``(bound - value) / |bound|`` for ``"<="`` and
 ``(value - bound) / |bound|`` for ``">="`` (``|bound|`` replaced by 1 when the
@@ -30,6 +32,8 @@ __all__ = [
     "PassRate",
     "pass_rate",
     "clopper_pearson",
+    "MarginTable",
+    "margin_table",
 ]
 
 
@@ -45,7 +49,9 @@ class Requirement:
             ``signal``, or a callable taking a run (anything with ``time``
             and ``outputs``, such as a :class:`~jaxonomy.simulation.Trajectory`
             or ``SimulationResults``) and returning a scalar. Write a callable
-            with ``jax.numpy`` to use it as an optimizer's constraint.
+            with ``jax.numpy`` to use it as an optimizer's constraint. ``None``
+            for a requirement whose values are computed elsewhere and given
+            to :func:`margin_table` (``values=``).
         bound: The limit.
         sense: ``"<="`` (the metric must not exceed ``bound``) or ``">="``.
         signal: The recorded signal a named metric reads.
@@ -54,8 +60,8 @@ class Requirement:
     """
 
     name: str
-    metric: Any
-    bound: float
+    metric: Any = None
+    bound: float = 0.0
     sense: str = "<="
     signal: str | None = None
     options: Mapping[str, Any] = dataclasses.field(default_factory=dict)
@@ -78,13 +84,18 @@ class Requirement:
                     f"Requirement {self.name!r}: the named metric {self.metric!r} "
                     "needs the recorded signal it reads (signal=...)"
                 )
-        elif not callable(self.metric):
+        elif self.metric is not None and not callable(self.metric):
             raise TypeError(
-                f"Requirement {self.name!r}: metric must be a metric name or a callable"
+                f"Requirement {self.name!r}: metric must be a metric name, a callable or None"
             )
 
     def value(self, run):
         """The metric of one run (anything with ``time`` and ``outputs``)."""
+        if self.metric is None:
+            raise ValueError(
+                f"Requirement {self.name!r} has no metric: its values are given to "
+                "margin_table (values=)"
+            )
         if callable(self.metric):
             return self.metric(run)
         from ..library.trajectory_metrics import TRAJECTORY_METRICS
@@ -312,4 +323,109 @@ def pass_rate(batch, requirements, *, confidence: float = 0.95) -> PassRate:
         mask=ok,
         values=values,
         failures=failures,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Margin table
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass
+class MarginTable:
+    """Margins of every design against every requirement.
+
+    Attributes:
+        requirements: Requirement names, the columns.
+        values: ``(N, R)`` metric values.
+        margins: ``(N, R)`` relative margins (>= 0 where a requirement holds).
+        feasible: ``(N,)`` True where every margin is >= 0.
+        binding: For each design, the requirement with the smallest margin:
+            for a rejected design, the one it misses by most.
+        parameters: The designs' swept values (``{path: (N,)}``) when the
+            batch carries them.
+    """
+
+    requirements: list
+    values: np.ndarray
+    margins: np.ndarray
+    feasible: np.ndarray
+    binding: list
+    parameters: dict | None = None
+
+    @property
+    def rejected(self) -> np.ndarray:
+        """Indices of the designs that miss a requirement."""
+        return np.flatnonzero(~self.feasible)
+
+    def margins_of(self, idx: int) -> dict:
+        """``{requirement: margin}`` of design ``idx``."""
+        return {r: float(m) for r, m in zip(self.requirements, self.margins[idx])}
+
+    def most_robust(self) -> int | None:
+        """The feasible design whose smallest margin is largest, or ``None``."""
+        if not self.feasible.any():
+            return None
+        worst = np.where(self.feasible, self.margins.min(axis=1), -np.inf)
+        return int(np.argmax(worst))
+
+    def rows(self) -> list:
+        """One dict per design: its parameters, values, margins, feasibility
+        and binding requirement."""
+        out = []
+        for i in range(self.values.shape[0]):
+            row = {}
+            if self.parameters:
+                row.update({p: v[i].item() for p, v in self.parameters.items()})
+            for j, r in enumerate(self.requirements):
+                row[r] = float(self.values[i, j])
+                row[f"{r} margin"] = float(self.margins[i, j])
+            row["feasible"] = bool(self.feasible[i])
+            row["binding"] = self.binding[i]
+            out.append(row)
+        return out
+
+
+def margin_table(batch, requirements: Sequence[Requirement], *, values=None) -> MarginTable:
+    """Margins of each design of a sweep against each requirement.
+
+    Args:
+        batch: A :func:`~jaxonomy.simulation.simulate_batch` result (each
+            member a design), or ``None`` when ``values`` are given.
+        requirements: The :class:`Requirement` list, the columns.
+        values: Optional ``{requirement name: (N,) metric values}`` computed
+            elsewhere (a closed-form mission, a surrogate); used instead of
+            scoring ``batch`` for those requirements.
+
+    Returns:
+        A :class:`MarginTable`.
+    """
+    reqs = list(requirements)
+    if not reqs:
+        raise ValueError("margin_table needs at least one requirement")
+    for r in reqs:
+        if not isinstance(r, Requirement):
+            raise TypeError("margin_table takes Requirement objects")
+    given = dict(values or {})
+    columns = []
+    for r in reqs:
+        if r.name in given:
+            columns.append(np.asarray(given[r.name], dtype=float).reshape(-1))
+        elif batch is None:
+            raise ValueError(f"no batch and no values for requirement {r.name!r}")
+        else:
+            columns.append(np.asarray(_score(batch, r), dtype=float).reshape(-1))
+    vals = np.stack(columns, axis=1)
+    margins = np.stack([r.margin(vals[:, j]) for j, r in enumerate(reqs)], axis=1)
+    feasible = np.all(margins >= 0.0, axis=1)
+    names = [r.name for r in reqs]
+    binding = [names[int(j)] for j in np.argmin(margins, axis=1)]
+    params = getattr(batch, "parameters", None) if batch is not None else None
+    return MarginTable(
+        requirements=names,
+        values=vals,
+        margins=margins,
+        feasible=feasible,
+        binding=binding,
+        parameters=None if params is None else {k: np.asarray(v) for k, v in params.items()},
     )
