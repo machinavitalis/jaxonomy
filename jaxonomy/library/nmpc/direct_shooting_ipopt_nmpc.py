@@ -10,7 +10,12 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 
-from .base import NonlinearMPCIpopt, NMPCProblemStructure
+from .base import (
+    NonlinearMPCIpopt,
+    NMPCProblemStructure,
+    shifted_guess,
+    stacked_guess,
+)
 
 from ..utils import make_ode_rhs
 from ..utils import rk4_major_step_constant_u
@@ -61,7 +66,13 @@ class DirectShootingNMPC(NonlinearMPCIpopt):
             Upper bound on the control input vector.
 
         u_optvars_0: Array
-            Initial guess for the control vector optimization variables in the NLP.
+            Initial guess for the control vector optimization variables in the NLP,
+            shape ``(N, nu)``. Defaults to zeros.
+
+        warm_start: bool
+            If True, each solve after the first starts from the previous solution
+            advanced one step (its last point repeated) instead of from the
+            initial guess.
     """
 
     def __init__(
@@ -101,10 +112,12 @@ class DirectShootingNMPC(NonlinearMPCIpopt):
         if ub_u is None:
             self.ub_u = 1e20 * jnp.ones(self.nu)
 
-        # Currently guesses are not taken into account
-        self.u_optvars_0 = u_optvars_0  # Currently does nothing
-        if u_optvars_0 is None:
-            u_optvars_0 = jnp.zeros((N, self.nu))
+        self.u_optvars_0 = u_optvars_0
+        self._optvars_guess = stacked_guess(
+            "DirectShootingNMPC",
+            name,
+            (("u_optvars_0", u_optvars_0, (N, self.nu)),),
+        )
 
         self.ode_rhs = make_ode_rhs(plant, self.nu)
 
@@ -135,6 +148,12 @@ class DirectShootingNMPC(NonlinearMPCIpopt):
         lb = jnp.tile(self.lb_u, self.N)
         ub = jnp.tile(self.ub_u, self.N)
         return (lb, ub)
+
+    def _initial_guess(self):
+        return self._optvars_guess
+
+    def _shift_solution(self, optvars_sol):
+        return shifted_guess(optvars_sol, ((self.N, self.nu),))
 
     @property
     def bounds_constraints(self):

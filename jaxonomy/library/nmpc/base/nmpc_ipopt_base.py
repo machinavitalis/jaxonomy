@@ -2,12 +2,14 @@
 
 """Base class for nonlinear MPCs utilizing Ipopt"""
 
+import warnings
 from abc import abstractmethod
 from typing import Tuple
 from functools import partial
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from jaxonomy.lazy_loader import LazyLoader
 from ....backend.typing import Array
@@ -26,6 +28,34 @@ cyipopt = LazyLoader(
     "cyipopt",
     error_message=_load_error_msg,
 )
+
+
+def stacked_guess(block, name, guesses):
+    """The flat initial guess of NLP variables laid out as ``guesses``, a
+    sequence of ``(label, guess, shape)`` in order. A missing guess is zeros,
+    and so is one of the wrong size, with a warning."""
+    parts = []
+    for label, guess, shape in guesses:
+        if guess is not None and np.size(guess) != np.prod(shape):
+            warnings.warn(
+                f"{block} {name!r}: {label} has shape {np.shape(guess)}, "
+                f"expected {shape}; starting from zeros instead.",
+                stacklevel=3,
+            )
+            guess = None
+        parts.append(np.zeros(shape) if guess is None else guess)
+    return np.hstack([np.ravel(p) for p in parts]).astype(float)
+
+
+def shifted_guess(optvars, shapes):
+    """``optvars``, laid out as blocks of ``shapes``, each advanced one row with
+    its last row repeated: a solution as the next step's guess."""
+    blocks, start = [], 0
+    for rows, cols in shapes:
+        b = np.reshape(optvars[start : start + rows * cols], (rows, cols))
+        blocks.append(np.vstack([b[1:], b[-1:]]).ravel())
+        start += rows * cols
+    return np.hstack(blocks)
 
 
 class NonlinearMPCIpopt(NonlinearMPCBase):

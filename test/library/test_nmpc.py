@@ -487,6 +487,99 @@ def test_direct_transcription_failure_names_block_time_and_status():
     assert "'mpc'" in msg and "t=0.3" in msg and "infeasib" in msg, msg
 
 
+# ---------------------------------------------------------------------------
+# Pendulum with an angle bound, for the Hermite-Simpson and shooting blocks.
+# ---------------------------------------------------------------------------
+
+_PN, _PNH, _PDT = 5, 2, 0.1
+_PX0 = jnp.array([1.0, 0.0])
+_ANGLE = jnp.pi / 2
+
+
+def _pendulum_nmpc(cls, **kwargs):
+    plant = PendulumDiagram(input_port=True, full_state_output=True)
+    Q, R = jnp.eye(2), 0.1 * jnp.eye(1)
+    bounds = dict(lb_u=jnp.array([-10.0]), ub_u=jnp.array([10.0]))
+    if cls is HermiteSimpsonNMPC:
+        args = (_PN, _PDT)
+        bounds.update(lb_x=jnp.array([-_ANGLE, -5.0]), ub_x=jnp.array([_ANGLE, 5.0]))
+    else:
+        args = (_PN, _PNH, _PDT)
+    return cls(plant, Q, Q, R, *args, name="mpc", **bounds, **kwargs)
+
+
+def _pendulum_refs(n_u):
+    return jnp.zeros((_PN + 1, 2)), jnp.zeros((n_u, 1))
+
+
+def _split_hs(optvars):
+    u = np.asarray(optvars[: _PN + 1]).reshape(_PN + 1, 1)
+    x = np.asarray(optvars[_PN + 1 :]).reshape(_PN + 1, 2)
+    return u, x
+
+
+@pytest.mark.parametrize("warm_start", [False, True])
+def test_hermite_simpson_starts_from_initial_guesses(ipopt_guesses, warm_start):
+    x_guess = jnp.tile(_PX0, (_PN + 1, 1))
+    u_guess = jnp.full((_PN + 1, 1), -0.5)
+    mpc = _pendulum_nmpc(
+        HermiteSimpsonNMPC,
+        x_optvars_0=x_guess,
+        u_optvars_0=u_guess,
+        warm_start=warm_start,
+    )
+    x_ref, u_ref = _pendulum_refs(_PN + 1)
+    sol = mpc.solve(0.0, None, _PX0, x_ref, u_ref)
+    mpc.solve(0.1, None, _PX0, x_ref, u_ref)
+
+    u0, x0 = _split_hs(ipopt_guesses[0])
+    np.testing.assert_array_equal(u0, u_guess)
+    np.testing.assert_array_equal(x0, x_guess)
+    u1, x1 = _split_hs(ipopt_guesses[1])
+    if warm_start:
+        u_sol, x_sol = _split_hs(sol)
+        np.testing.assert_allclose(u1, np.vstack([u_sol[1:], u_sol[-1:]]))
+        np.testing.assert_allclose(x1, np.vstack([x_sol[1:], x_sol[-1:]]))
+    else:
+        np.testing.assert_array_equal(u1, u_guess)
+        np.testing.assert_array_equal(x1, x_guess)
+
+
+@pytest.mark.parametrize("warm_start", [False, True])
+def test_direct_shooting_starts_from_initial_guess(ipopt_guesses, warm_start):
+    u_guess = jnp.full((_PN, 1), -0.5)
+    mpc = _pendulum_nmpc(DirectShootingNMPC, u_optvars_0=u_guess, warm_start=warm_start)
+    x_ref, u_ref = _pendulum_refs(_PN)
+    sol = np.asarray(mpc.solve(0.0, None, _PX0, x_ref, u_ref)).reshape(_PN, 1)
+    mpc.solve(0.1, None, _PX0, x_ref, u_ref)
+
+    np.testing.assert_array_equal(ipopt_guesses[0].reshape(_PN, 1), u_guess)
+    second = ipopt_guesses[1].reshape(_PN, 1)
+    if warm_start:
+        np.testing.assert_allclose(second, np.vstack([sol[1:], sol[-1:]]))
+    else:
+        np.testing.assert_array_equal(second, u_guess)
+
+
+def test_initial_guess_of_the_wrong_shape_warns_and_starts_from_zeros(ipopt_guesses):
+    with pytest.warns(UserWarning, match="u_optvars_0 has shape"):
+        mpc = _pendulum_nmpc(DirectShootingNMPC, u_optvars_0=jnp.ones((_PN + 3, 1)))
+    x_ref, u_ref = _pendulum_refs(_PN)
+    mpc.solve(0.0, None, _PX0, x_ref, u_ref)
+    np.testing.assert_array_equal(ipopt_guesses[0], np.zeros(_PN))
+
+
+def test_hermite_simpson_solves_from_a_state_just_past_its_bound():
+    # The measured angle is just past the bound; the first node is pinned to
+    # it, so only the predicted nodes are bounded.
+    mpc = _pendulum_nmpc(HermiteSimpsonNMPC)
+    x_ref, u_ref = _pendulum_refs(_PN + 1)
+    x_past = jnp.array([_ANGLE + 0.01, 0.0])
+    _, x = _split_hs(mpc.solve(0.2, None, x_past, x_ref, u_ref))
+    np.testing.assert_allclose(x[0], x_past, atol=1e-6)
+    assert np.all(np.abs(x[1:, 0]) <= _ANGLE + 1e-6), x[:, 0]
+
+
 if __name__ == "__main__":
     # test_nmpc_direct_shooting()
     # test_nmpc_direct_transcription()

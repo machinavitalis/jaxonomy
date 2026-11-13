@@ -12,7 +12,12 @@ import jax.numpy as jnp
 
 from ...backend import cond
 
-from .base import NonlinearMPCIpopt, NMPCProblemStructure
+from .base import (
+    NonlinearMPCIpopt,
+    NMPCProblemStructure,
+    shifted_guess,
+    stacked_guess,
+)
 
 from ..utils import make_ode_rhs
 
@@ -71,10 +76,22 @@ class HermiteSimpsonNMPC(NonlinearMPCIpopt):
             If True, the terminal control input is included as a constraint in the NLP.
 
         x_optvars_0: Array
-            Initial guess for the state vector optimization variables in the NLP.
+            Initial guess for the state vector optimization variables in the NLP,
+            shape ``(N + 1, nx)``. Defaults to zeros.
 
         u_optvars_0: Array
-            Initial guess for the control vector optimization variables in the NLP.
+            Initial guess for the control vector optimization variables in the NLP,
+            shape ``(N + 1, nu)``. Defaults to zeros.
+
+        warm_start: bool
+            If True, each solve after the first starts from the previous solution
+            advanced one step (its last point repeated) instead of from the
+            initial guesses.
+
+    Notes:
+        ``lb_x``/``ub_x`` bound the predicted states ``x_1 ... x_N``. The first
+        node is pinned to the measured state and left unbounded, so a plant that
+        drifts slightly past a bound between samples still gets a solution.
     """
 
     def __init__(
@@ -126,13 +143,16 @@ class HermiteSimpsonNMPC(NonlinearMPCIpopt):
         if ub_u is None:
             self.ub_u = 1e20 * jnp.ones(self.nu)
 
-        # Currently guesses are not taken into account
-        self.x_optvars_0 = x_optvars_0  # Currently does nothing
-        self.u_optvars_0 = u_optvars_0  # Currently does nothing
-        if x_optvars_0 is None:
-            x_optvars_0 = jnp.zeros((N + 1, self.nx))
-        if u_optvars_0 is None:
-            u_optvars_0 = jnp.zeros((N + 1, self.nu))
+        self.x_optvars_0 = x_optvars_0
+        self.u_optvars_0 = u_optvars_0
+        self._optvars_guess = stacked_guess(
+            "HermiteSimpsonNMPC",
+            name,
+            (
+                ("u_optvars_0", u_optvars_0, (N + 1, self.nu)),
+                ("x_optvars_0", x_optvars_0, (N + 1, self.nx)),
+            ),
+        )
 
         self.ode_rhs = make_ode_rhs(plant, self.nu)
 
@@ -163,13 +183,25 @@ class HermiteSimpsonNMPC(NonlinearMPCIpopt):
 
     @property
     def bounds_optvars(self):
+        # x_0 is pinned to the measured state by the first constraint; bounding
+        # it too makes the NLP infeasible whenever the plant sits even slightly
+        # outside lb_x/ub_x.
+        free = 1e20 * jnp.ones(self.nx)
         lb = jnp.hstack(
-            [jnp.tile(self.lb_u, self.N + 1), jnp.tile(self.lb_x, self.N + 1)]
+            [jnp.tile(self.lb_u, self.N + 1), -free, jnp.tile(self.lb_x, self.N)]
         )
         ub = jnp.hstack(
-            [jnp.tile(self.ub_u, self.N + 1), jnp.tile(self.ub_x, self.N + 1)]
+            [jnp.tile(self.ub_u, self.N + 1), free, jnp.tile(self.ub_x, self.N)]
         )
         return (lb, ub)
+
+    def _initial_guess(self):
+        return self._optvars_guess
+
+    def _shift_solution(self, optvars_sol):
+        return shifted_guess(
+            optvars_sol, ((self.N + 1, self.nu), (self.N + 1, self.nx))
+        )
 
     @property
     def bounds_constraints(self):

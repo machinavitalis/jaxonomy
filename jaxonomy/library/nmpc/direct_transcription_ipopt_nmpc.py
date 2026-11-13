@@ -4,14 +4,17 @@
 Implementation of nonlinear MPC with direct transcription and IPOPT as the NLP solver.
 """
 
-import warnings
 from functools import partial
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
-from .base import NonlinearMPCIpopt, NMPCProblemStructure
+from .base import (
+    NonlinearMPCIpopt,
+    NMPCProblemStructure,
+    shifted_guess,
+    stacked_guess,
+)
 
 from ..utils import make_ode_rhs
 from ..utils import rk4_major_step_constant_u
@@ -136,21 +139,14 @@ class DirectTranscriptionNMPC(NonlinearMPCIpopt):
 
         self.x_optvars_0 = x_optvars_0
         self.u_optvars_0 = u_optvars_0
-        guesses = []
-        for label, guess, shape in (
-            ("u_optvars_0", u_optvars_0, (N, self.nu)),
-            ("x_optvars_0", x_optvars_0, (N + 1, self.nx)),
-        ):
-            if guess is not None and np.size(guess) != np.prod(shape):
-                warnings.warn(
-                    f"DirectTranscriptionNMPC {name!r}: {label} has shape "
-                    f"{np.shape(guess)}, expected {shape}; starting from zeros "
-                    "instead.",
-                    stacklevel=2,
-                )
-                guess = None
-            guesses.append(np.zeros(shape) if guess is None else guess)
-        self._optvars_guess = np.hstack([np.ravel(g) for g in guesses]).astype(float)
+        self._optvars_guess = stacked_guess(
+            "DirectTranscriptionNMPC",
+            name,
+            (
+                ("u_optvars_0", u_optvars_0, (N, self.nu)),
+                ("x_optvars_0", x_optvars_0, (N + 1, self.nx)),
+            ),
+        )
 
         self.ode_rhs = make_ode_rhs(plant, self.nu)
 
@@ -195,12 +191,9 @@ class DirectTranscriptionNMPC(NonlinearMPCIpopt):
         return self._optvars_guess
 
     def _shift_solution(self, optvars_sol):
-        nu_N = self.nu * self.N
-        u = np.reshape(optvars_sol[:nu_N], (self.N, self.nu))
-        x = np.reshape(optvars_sol[nu_N:], (self.N + 1, self.nx))
-        u = np.vstack([u[1:], u[-1:]])
-        x = np.vstack([x[1:], x[-1:]])
-        return np.hstack([u.ravel(), x.ravel()])
+        return shifted_guess(
+            optvars_sol, ((self.N, self.nu), (self.N + 1, self.nx))
+        )
 
     @property
     def bounds_constraints(self):
