@@ -36,7 +36,7 @@ from typing import Optional
 import numpy as np
 
 from ..backend import numpy_api as npa
-from ..framework import LeafSystem
+from ..framework import LeafSystem, parameters
 from ..lazy_loader import LazyLoader
 
 
@@ -56,8 +56,12 @@ class LinearQuadraticGaussian(LeafSystem):
 
     Input / output shapes follow the plant: ``y`` is ``(ny,)``, ``u`` is
     ``(nu,)``, and the observer's internal state is ``(nx,)``.
+
+    The matrices are static parameters (the gains are designed once, at
+    construction), which is what a model document holds for the block.
     """
 
+    @parameters(static=["A", "B", "C", "D", "Qn", "Rn", "Qc", "Rc", "G", "x_hat_0"])
     def __init__(
         self,
         A: np.ndarray,

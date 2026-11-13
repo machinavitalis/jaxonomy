@@ -83,6 +83,52 @@ def _dlqr():
     )
 
 
+def _lqg():
+    return _closed_loop(
+        library.LinearQuadraticGaussian(
+            _A, _B, _C, _D,
+            Qn=0.1 * np.eye(2), Rn=0.01 * np.eye(2), Qc=np.eye(2), Rc=np.eye(1),
+            x_hat_0=np.array([0.5, 0.0]), name="blk",
+        )
+    )
+
+
+def _luenberger():
+    """The observer reads the plant's input and its first state."""
+    A_d = np.eye(2) + _DT * _A
+    b = DiagramBuilder()
+    u = b.add(library.Sine(amplitude=1.0, frequency=2.0, name="u"))
+    plant = b.add(
+        library.LTISystem(
+            _A, _B, np.array([[1.0, 0.0]]), np.zeros((1, 1)),
+            initialize_states=np.array([1.0, 0.0]), name="plant",
+        )
+    )
+    observer = b.add(
+        library.Luenberger(
+            _DT, A_d, _DT * _B, np.array([[1.0, 0.0]]),
+            L=np.array([[0.6], [0.4]]), name="blk",
+        )
+    )
+    b.connect(u.output_ports[0], plant.input_ports[0])
+    b.connect(u.output_ports[0], observer.input_ports[0])
+    b.connect(plant.output_ports[0], observer.input_ports[1])
+    return b.build(name="root")
+
+
+def _transport_delay():
+    b = DiagramBuilder()
+    u = b.add(library.Sine(amplitude=1.0, frequency=3.0, name="u"))
+    delay = b.add(
+        library.TransportDelay(
+            0.02, delay_seconds=0.3, initial_output=-0.5, history_length=24,
+            name="blk",
+        )
+    )
+    b.connect(u.output_ports[0], delay.input_ports[0])
+    return b.build(name="root")
+
+
 def _mpc(**kwargs):
     pytest.importorskip("osqp")
     model = library.LTISystem(_A, _B, _C, _D, name="model")
@@ -221,6 +267,9 @@ CASES = {
     "core.LinearDiscreteTimeMPC-bounded": lambda: _mpc(
         lbu=-0.5, ubu=0.5, soft_terminal_weight=10.0
     )(),
+    "core.LinearQuadraticGaussian": _lqg,
+    "core.Luenberger": _luenberger,
+    "core.TransportDelay": _transport_delay,
     "core.PIDController2DOF": _pid_2dof,
     "core.PID-external-initial-state": _pid_external_initial_state,
     "core.BandLimitedNoise": _band_limited_noise,
@@ -249,6 +298,9 @@ def _trajectory(diagram, t_end=2.0):
         library.LinearQuadraticRegulator,
         library.DiscreteTimeLinearQuadraticRegulator,
         library.LinearDiscreteTimeMPC,
+        library.LinearQuadraticGaussian,
+        library.Luenberger,
+        library.TransportDelay,
         library.PIDController2DOF,
         library.BandLimitedNoise,
         library.EnabledSubsystem,

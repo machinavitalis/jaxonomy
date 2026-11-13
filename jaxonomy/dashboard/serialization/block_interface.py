@@ -620,6 +620,19 @@ def LinearDiscreteTimeMPCBlock(A, B, N, dt, **kwargs):
     )
 
 
+@_loads(library.TransportDelay)
+def TransportDelayBlock(discrete_interval, history_length=None, **kwargs):
+    # A buffer length arrives as a float array; the block keeps it as an int.
+    dt = kwargs.pop("dt", None)
+    if history_length is not None:
+        history_length = int(history_length)
+    return _wrap(library.TransportDelay)(
+        dt if dt is not None else discrete_interval,
+        history_length=history_length,
+        **kwargs,
+    )
+
+
 @_loads(library.BandLimitedNoise)
 def BandLimitedNoiseBlock(seed=None, shape=(), **kwargs):
     # integer-valued parameters arrive as float arrays
@@ -1285,7 +1298,9 @@ _fcn_map = MappingProxyType(
         "core.InfiniteHorizonKalmanFilter": _wrap(library.InfiniteHorizonKalmanFilter),
         "core.UnscentedKalmanFilter": UnscentedKalmanFilterBlock,
         "core.ExtendedKalmanFilter": ExtendedKalmanFilterBlock,
+        "core.Luenberger": _wrap_discrete(library.Luenberger),
         "core.LinearDiscreteTimeMPC": LinearDiscreteTimeMPCBlock,
+        "core.LinearQuadraticGaussian": _wrap(library.LinearQuadraticGaussian),
         "core.LinearQuadraticRegulator": _wrap(library.LinearQuadraticRegulator),
         "core.Log": _wrap(library.Logarithm),
         "core.LogicalOperator": _wrap(library.LogicalOperator),
@@ -1346,6 +1361,7 @@ _fcn_map = MappingProxyType(
         "core.SumOfElements": _wrap(library.SumOfElements),
         "core.TransferFunction": TransferFunctionBlock,
         "core.TransferFunctionDiscrete": TransferFunctionDiscreteBlock,
+        "core.TransportDelay": TransportDelayBlock,
         "core.TriggeredSubsystem": _wrap_container(library.TriggeredSubsystem),
         "core.Trigonometric": _wrap(library.Trigonometric),
         "core.UnitDelay": _wrap_discrete(library.UnitDelay),

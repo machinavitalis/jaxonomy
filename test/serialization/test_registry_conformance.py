@@ -600,6 +600,11 @@ FACTORIES = _single_kinds({
             x_hat_0=np.zeros(2), P_hat_0=_I2, name="blk",
         )
     ),
+    "core.LinearQuadraticGaussian": (
+        lambda: library.LinearQuadraticGaussian(
+            _A, _B, _C, _D, Qn=_I2, Rn=np.eye(1), Qc=_I2, Rc=np.eye(1), name="blk"
+        )
+    ),
     "core.LinearQuadraticRegulator": (
         lambda: library.LinearQuadraticRegulator(_A, _B, _I2, np.eye(1), name="blk")
     ),
@@ -620,6 +625,12 @@ FACTORIES = _single_kinds({
     ),
     "core.MLP": (
         lambda: library.MLP(in_size=2, out_size=1, width_size=4, depth=1, seed=0, name="blk")
+    ),
+    "core.Luenberger": (
+        lambda: library.Luenberger(
+            0.1, _I2 + 0.1 * _A, 0.1 * _B, _C, L=np.array([[0.5], [0.1]]),
+            x_hat_0=np.array([1.0, 0.0]), name="blk",
+        )
     ),
     "core.MatrixConcatenation": (lambda: library.MatrixConcatenation(n_in=2, name="blk")),
     "core.MatrixInversion": (lambda: library.MatrixInversion(name="blk")),
@@ -687,6 +698,11 @@ FACTORIES = _single_kinds({
     ),
     "core.TransferFunctionDiscrete": (
         lambda: library.TransferFunctionDiscrete(dt=0.05, num=[1.0], den=[1.0, -0.5], name="blk")
+    ),
+    "core.TransportDelay": (
+        lambda: library.TransportDelay(
+            0.05, delay_seconds=0.2, initial_output=1.5, history_length=12, name="blk"
+        )
     ),
     "core.TriggeredSubsystem": (
         lambda: library.TriggeredSubsystem(
