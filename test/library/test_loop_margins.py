@@ -154,8 +154,16 @@ def test_result_is_immutable_with_plain_float_fields():
     assert isinstance(m, LoopMargins)
     with pytest.raises(dataclasses.FrozenInstanceError):
         m.gain_margin = 1.0
+    per_crossing = (
+        "gain_crossover_frequencies", "phase_margins",
+        "phase_crossover_frequencies", "gain_margins",
+    )
     for f in dataclasses.fields(m):
         value = getattr(m, f.name)
+        if f.name in per_crossing:  # one plain float per crossover
+            assert type(value) is tuple, f.name
+            assert all(type(v) is float for v in value), f.name
+            continue
         expected = bool if f.name == "closed_loop_stable" else float
         assert type(value) is expected, f.name
 

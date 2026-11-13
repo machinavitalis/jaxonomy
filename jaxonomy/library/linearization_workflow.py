@@ -54,6 +54,8 @@ __all__ = [
     "nyquist_data",
     "LoopMargins",
     "loop_margins",
+    "Resonance",
+    "resonances",
     "bandwidth",
     "StepMetrics",
     "step_metrics",
@@ -1561,6 +1563,15 @@ class LoopMargins:
             function leaves it out); ``None`` for frequency-response data,
             which cannot tell.  The margins are distances to instability only
             when this is True.
+        gain_crossover_frequencies: Every frequency where ``|L|`` crosses 1,
+            increasing (a lightly damped peak that lifts ``|L|`` above 1
+            again adds two); :attr:`gain_crossover_frequency` is one of them.
+        phase_margins: The phase margin at each of
+            :attr:`gain_crossover_frequencies`, as :attr:`phase_margin`.
+        phase_crossover_frequencies: Every frequency where ``L`` crosses the
+            negative real axis, increasing.
+        gain_margins: The gain margin (a factor) at each of
+            :attr:`phase_crossover_frequencies`, as :attr:`gain_margin`.
     """
 
     gain_margin: float
@@ -1574,6 +1585,10 @@ class LoopMargins:
     complementary_sensitivity_peak_frequency: float
     bandwidth: float
     closed_loop_stable: Optional[bool]
+    gain_crossover_frequencies: tuple = ()
+    phase_margins: tuple = ()
+    phase_crossover_frequencies: tuple = ()
+    gain_margins: tuple = ()
 
     @property
     def gain_margin_db(self) -> float:
@@ -1895,6 +1910,17 @@ def _bandwidth_from_magnitude(mag_fn, w, dc, dbdrop, refine):
     return float(np.exp(np.log(lo) + v0 / (v0 - v1) * (np.log(hi) - np.log(lo))))
 
 
+def _crossing_lists(w_pc, L_pc, w_gc, L_gc):
+    """Every crossover and its margin, as the trailing LoopMargins fields."""
+    with np.errstate(divide="ignore"):
+        gms = 1.0 / np.abs(L_pc)
+    pms = np.remainder(np.angle(L_gc, deg=True), 360.0) - 180.0
+    return (
+        tuple(float(x) for x in w_gc), tuple(float(x) for x in pms),
+        tuple(float(x) for x in w_pc), tuple(float(x) for x in gms),
+    )
+
+
 def _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, closed_loop_stable):
     with np.errstate(divide="ignore"):
         gms = 1.0 / np.abs(L_pc)
@@ -1996,9 +2022,8 @@ def loop_margins(loop) -> LoopMargins:
         if np.isfinite(L_ny) and L_ny.real < 0 and abs(L_ny.imag) <= 1e-9 * abs(L_ny):
             w_pc = np.append(w_pc, w[-1])
     w_pc = _distinct(w_pc)
-    gm, pm, dm, w_gm, w_pm = _margins_from_crossings(
-        w_pc, L_of(w_pc), w_gc, L_of(w_gc), stable
-    )
+    L_pc, L_gc = L_of(w_pc), L_of(w_gc)
+    gm, pm, dm, w_gm, w_pm = _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, stable)
 
     def mag_of(realization):
         return lambda x: np.abs(_siso_response(*realization, dt, x))
@@ -2011,7 +2036,8 @@ def loop_margins(loop) -> LoopMargins:
     mt, w_mt = _peak(mag_of(T), w, high_frequency_limit(T))
     T_dc = float(mag_of(T)([0.0])[0])
     bw = _bandwidth_from_magnitude(mag_of(T), w, T_dc, -3.0, refine=True)
-    return LoopMargins(gm, pm, dm, w_gm, w_pm, ms, w_ms, mt, w_mt, bw, stable)
+    return LoopMargins(gm, pm, dm, w_gm, w_pm, ms, w_ms, mt, w_mt, bw, stable,
+                       *_crossing_lists(w_pc, L_pc, w_gc, L_gc))
 
 
 def _loop_margins_from_data(w, L):
@@ -2038,7 +2064,8 @@ def _loop_margins_from_data(w, L):
     ks, kt = int(np.nanargmax(S)), int(np.nanargmax(T))
     bw = _bandwidth_from_magnitude(lambda x: T, w, float(T[0]), -3.0, refine=False)
     return LoopMargins(gm, pm, dm, w_gm, w_pm, float(S[ks]), float(w[ks]),
-                       float(T[kt]), float(w[kt]), bw, None)
+                       float(T[kt]), float(w[kt]), bw, None,
+                       *_crossing_lists(w_pc, L_pc, w_gc, L_gc))
 
 
 def bandwidth(system, dbdrop: float = -3.0) -> float:
@@ -2074,6 +2101,99 @@ def bandwidth(system, dbdrop: float = -3.0) -> float:
         return np.abs(_siso_response(A, B, C, D, dt, x))
 
     return _bandwidth_from_magnitude(mag_fn, w, float(mag_fn([0.0])[0]), dbdrop, refine=True)
+
+
+@dataclass(frozen=True)
+class Resonance:
+    """A lightly damped mode of a SISO system; see :func:`resonances`.
+
+    Attributes:
+        natural_frequency: ``|p|`` (rad/s) of the mode's pole pair ``p, p̄``
+            (for a discrete system, of ``p = log(z)/dt``).
+        damping: ``-Re(p)/|p|``; negative for an unstable mode.
+        peak_gain: The local maximum of ``|G(jω)|`` the mode raises, as a
+            factor (see :attr:`peak_gain_db`); ``nan`` when it raises none
+            (a mode damped above about ``1/√2``, or cancelled by a zero).
+        peak_frequency: Where that maximum is (rad/s); ``nan`` likewise.
+    """
+
+    natural_frequency: float
+    damping: float
+    peak_gain: float
+    peak_frequency: float
+
+    @property
+    def peak_gain_db(self) -> float:
+        """:attr:`peak_gain` in dB (``20 log10``)."""
+        return float(20.0 * np.log10(self.peak_gain))
+
+
+def resonances(system, max_damping: float = 0.3) -> tuple:
+    """The lightly damped modes of a SISO system, by increasing frequency.
+
+    Every complex pole pair that the input drives and the output sees (a
+    hidden mode cannot ring in this transfer) with damping at most
+    ``max_damping`` gives one :class:`Resonance`: its natural frequency and
+    damping from the pole itself, and the peak of the gain it raises,
+    located on a sweep around the mode and refined by bounded maximization.
+
+    Args:
+        system: A SISO :class:`LinearizedSystem` (continuous or discrete) or
+            an LTI block.
+        max_damping: Largest damping ratio reported.
+
+    Returns:
+        A tuple of :class:`Resonance`; empty without such a mode.
+
+    Not traceable (host-side, Python floats).
+    """
+    from scipy.optimize import minimize_scalar
+
+    ss = _siso_state_space(system, "resonances")
+    if ss is None:
+        raise TypeError(
+            "resonances takes a LinearizedSystem or an LTI block; got "
+            f"{type(system).__name__}."
+        )
+    A, B, C, D, dt = ss
+    poles = _seen_eigenvalues(A, B, C) if A.size else np.zeros(0, dtype=complex)
+    if dt is not None:
+        poles = poles[np.abs(poles) > 0]
+        poles = np.log(poles.astype(complex)) / dt
+    poles = poles[poles.imag > 0]  # one of each conjugate pair
+    w_max = np.inf if dt is None else np.pi / dt
+
+    def mag(x):
+        return np.abs(_siso_response(A, B, C, D, dt, x))
+
+    found = []
+    for p in poles:
+        wn = float(abs(p))
+        zeta = float(-p.real / wn)
+        if zeta > max_damping:
+            continue
+        if zeta == 0.0:
+            found.append(Resonance(wn, zeta, float("inf"), wn))
+            continue
+        half = min(5.0 * abs(zeta), 0.5)
+        w = np.linspace(wn * (1.0 - half), min(wn * (1.0 + half), w_max), 2001)
+        m = mag(w)
+        interior = np.nonzero((m[1:-1] > m[:-2]) & (m[1:-1] >= m[2:]))[0] + 1
+        if interior.size == 0:
+            found.append(Resonance(wn, zeta, float("nan"), float("nan")))
+            continue
+        k = int(interior[np.argmin(np.abs(w[interior] - wn))])
+        res = minimize_scalar(
+            lambda x: -mag(np.atleast_1d(x))[0],
+            bounds=(w[k - 1], w[k + 1]),
+            method="bounded",
+            options={"xatol": 1e-12 * wn},
+        )
+        w_peak, peak = (float(res.x), float(-res.fun)) if -res.fun >= m[k] else (
+            float(w[k]), float(m[k])
+        )
+        found.append(Resonance(wn, zeta, peak, w_peak))
+    return tuple(sorted(found, key=lambda r: r.natural_frequency))
 
 
 def _first_reach(t, d, level):
