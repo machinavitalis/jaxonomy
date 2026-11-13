@@ -45,6 +45,13 @@ from ._primitives_common import (
     is_discontinuity,
     prng_key,
 )
+from ..framework.units import parse_unit
+
+
+def _as_unit(units):
+    """A source's ``units=``: a :class:`Unit`, or its text (e.g. ``"N"``,
+    the form a model document holds), parsed with :func:`parse_unit`."""
+    return parse_unit(units) if isinstance(units, str) else units
 
 
 __all__ = [
@@ -182,9 +189,10 @@ class Constant(LeafSystem):
             If set, the constant value is cast to this dtype on output.
             See ``LookupTable1d`` for the per-block dtype contract.
         units (optional, T-104-followup-units-on-source-blocks):
-            If set, the output port advertises this :class:`Unit`. The
-            connect-time consistency check (T-104) then enforces
-            downstream ports declare a compatible unit. Default
+            If set, the output port advertises this :class:`Unit` (or
+            the unit its text names, e.g. ``"N"``). The connect-time
+            consistency check (T-104) then enforces downstream ports
+            declare a compatible unit. Default
             ``None`` keeps the legacy "no-units" behaviour
             (byte-equivalent to pre-T-104 diagrams).
 
@@ -214,7 +222,7 @@ class Constant(LeafSystem):
         # block can advertise its own output unit (rather than relying
         # on the downstream port to do so).
         self._output_port_idx = self.declare_output_port(
-            name="out_0", units=units
+            name="out_0", units=_as_unit(units)
         )
 
     def initialize(self, value):
@@ -401,9 +409,10 @@ class Ramp(SourceBlock):
         start_time:
             The time at which the ramp signal begins.
         units (optional, T-104-followup-units-on-source-blocks):
-            If set, the output port advertises this :class:`Unit`. The
-            connect-time consistency check (T-104) then enforces
-            downstream ports declare a compatible unit. Default
+            If set, the output port advertises this :class:`Unit` (or
+            the unit its text names, e.g. ``"N"``). The connect-time
+            consistency check (T-104) then enforces downstream ports
+            declare a compatible unit. Default
             ``None`` keeps the legacy "no-units" behaviour
             (byte-equivalent to pre-T-104 diagrams).
     """
@@ -419,7 +428,7 @@ class Ramp(SourceBlock):
     ):
         super().__init__(self._func, **kwargs)
         # T-104-followup-units-on-source-blocks: see Sine for rationale.
-        self.output_ports[self._output_port_idx].units = units
+        self.output_ports[self._output_port_idx].units = _as_unit(units)
 
     def initialize(self, start_value, slope, start_time):
         pass
@@ -516,9 +525,10 @@ class Sine(SourceBlock):
         bias:
             The bias of the sinusoidal signal.
         units (optional, T-104-followup-units-on-source-blocks):
-            If set, the output port advertises this :class:`Unit`. The
-            connect-time consistency check (T-104) then enforces
-            downstream ports declare a compatible unit. Default
+            If set, the output port advertises this :class:`Unit` (or
+            the unit its text names, e.g. ``"N"``). The connect-time
+            consistency check (T-104) then enforces downstream ports
+            declare a compatible unit. Default
             ``None`` keeps the legacy "no-units" behaviour
             (byte-equivalent to pre-T-104 diagrams).
     """
@@ -541,7 +551,7 @@ class Sine(SourceBlock):
         # port to do so). Stored as a plain attribute on the OutputPort
         # to match the convention established by T-104 phase 1 in
         # ``framework/system_base.py``.
-        self.output_ports[self._output_port_idx].units = units
+        self.output_ports[self._output_port_idx].units = _as_unit(units)
 
     def initialize(self, amplitude=1.0, frequency=1.0, phase=0.0, bias=0.0):
         pass
@@ -578,9 +588,10 @@ class Step(SourceBlock):
         step_time:
             The time at which the step occurs.
         units (optional, T-104-followup-units-on-source-blocks):
-            If set, the output port advertises this :class:`Unit`. The
-            connect-time consistency check (T-104) then enforces
-            downstream ports declare a compatible unit. Default
+            If set, the output port advertises this :class:`Unit` (or
+            the unit its text names, e.g. ``"N"``). The connect-time
+            consistency check (T-104) then enforces downstream ports
+            declare a compatible unit. Default
             ``None`` keeps the legacy "no-units" behaviour
             (byte-equivalent to pre-T-104 diagrams).
     """
@@ -596,7 +607,7 @@ class Step(SourceBlock):
     ):
         super().__init__(self._func, **kwargs)
         # T-104-followup-units-on-source-blocks: see Sine for rationale.
-        self.output_ports[self._output_port_idx].units = units
+        self.output_ports[self._output_port_idx].units = _as_unit(units)
         self._periodic_update_idx = self.declare_periodic_update()
 
     def initialize(self, start_value, end_value, step_time):

@@ -30,6 +30,7 @@ from jaxonomy.framework import LeafSystem
 from jaxonomy.framework.units import (
     UnitMismatchError,
     meter,
+    newton,
     second,
 )
 from jaxonomy.library import Constant, Ramp, Sine, Step
@@ -218,4 +219,21 @@ class TestConnectTimeEnforcement:
         builder = jaxonomy.DiagramBuilder()
         source = builder.add(make_source())
         sink = builder.add(_PassThrough(name="sink"))
+        builder.connect(source.output_ports[0], sink.input_ports[0])
+
+
+# =====================================================================
+# A unit given as text (the form a model document holds) is parsed.
+# =====================================================================
+
+
+@pytest.mark.parametrize("source_cls", [Constant, Sine, Step, Ramp])
+def test_source_accepts_a_unit_string(source_cls):
+    kwargs = {"value": 1.0} if source_cls is Constant else {}
+    block = source_cls(units="N", name="src", **kwargs)
+    assert block.output_ports[0].units == newton
+    builder = jaxonomy.DiagramBuilder()
+    source = builder.add(block)
+    sink = builder.add(_PassThrough(in_units=second, name="sink"))
+    with pytest.raises(UnitMismatchError):
         builder.connect(source.output_ports[0], sink.input_ports[0])

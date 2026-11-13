@@ -275,6 +275,26 @@ def test_json_scalars_and_lists_are_accepted():
     assert bool(Parameter.unwrap(diagram["c"].parameters["value"])) is True
 
 
+@pytest.mark.parametrize(
+    "kind, parameters",
+    [
+        ("core.Constant", {"value": "1.0"}),
+        ("core.Ramp", {"slope": "2.0"}),
+        ("core.SineWave", {"frequency": "1.0"}),
+        ("core.Step", {"step_time": "0.5"}),
+    ],
+)
+def test_source_unit_given_as_text_loads(kind, parameters):
+    from jaxonomy.framework.units import newton
+
+    document = _document(
+        [_node("src", kind, {**parameters, "units": _text("N")})]
+    )
+    for load in (load_model, load_model_strict):
+        diagram = load(copy.deepcopy(document)).diagram
+        assert diagram["src"].output_ports[0].units == newton
+
+
 # ---------------------------------------------------------------------------
 # Literal documents load, and load the same as the permissive loader
 # ---------------------------------------------------------------------------
