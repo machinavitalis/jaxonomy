@@ -30,6 +30,7 @@ from ..logging import logger
 from ..backend import io_callback, numpy_api as npa
 from ..lazy_loader import LazyLoader, LazyModuleAccessor
 from .fmu_export import (
+    _FMU_INSTALL,
     _WRAPPER_REMEDIATION,
     _binary_machine,
     _normalize_machine,
@@ -246,6 +247,7 @@ def _ensure_host_binary(
             "It was exported through PythonFMU, whose binary is a generic "
             "wrapper around the model's Python code, but the installed "
             f"pythonfmu has no {host_dir} wrapper for {host_machine} either. "
+            f"Install FMU support with {_FMU_INSTALL}, then: "
             + _WRAPPER_REMEDIATION
         )
     elif os.path.isdir(os.path.join(unzipdir, "sources")):

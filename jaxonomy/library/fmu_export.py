@@ -104,6 +104,10 @@ _ELF_MACHINES = {0x03: "x86", 0x28: "arm", 0x3E: "x86-64", 0xB7: "aarch64"}
 _PE_MACHINES = {0x014C: "x86", 0x8664: "x86-64", 0xAA64: "aarch64"}
 _MACHO_CPUS = {0x01000007: "x86-64", 0x0100000C: "aarch64"}
 
+# pythonfmu (export, and the wrapper an exported FMU runs on) and fmpy are
+# the optional ``fmu`` extra.
+_FMU_INSTALL = 'pip install "jaxonomy[fmu]"'
+
 _WRAPPER_REMEDIATION = (
     "Build a wrapper for this host with "
     "scripts/build_pythonfmu_wrapper.sh (it patches PythonFMU to link "
@@ -497,8 +501,8 @@ def build_fmu(
         from pythonfmu import FmuBuilder
     except ImportError as exc:
         raise FmuBuildError(
-            "build_fmu requires the 'pythonfmu' package "
-            "(pip install pythonfmu)"
+            "build_fmu requires the optional 'pythonfmu' package: "
+            f"{_FMU_INSTALL}"
         ) from exc
 
     slave_script = os.fspath(slave_script)

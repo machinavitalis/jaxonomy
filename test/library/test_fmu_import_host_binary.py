@@ -211,6 +211,7 @@ def test_pythonfmu_fmu_without_host_wrapper_says_how_to_get_one(
     message = str(info.value)
     assert foreign in message and fmpy.platform in message, message
     assert "PythonFMU" in message, message
+    assert 'pip install "jaxonomy[fmu]"' in message, message
     assert "build_pythonfmu_wrapper.sh" in message, message
 
 

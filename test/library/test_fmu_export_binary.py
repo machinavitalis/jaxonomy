@@ -178,6 +178,15 @@ def test_build_fmu_missing_script_raises(tmp_path: Path):
         build_fmu(tmp_path / "nope.py", tmp_path / "out.fmu")
 
 
+def test_build_fmu_without_pythonfmu_names_the_extra(tmp_path: Path, monkeypatch):
+    """pythonfmu is an optional dependency: its absence names the extra
+    that installs it."""
+    monkeypatch.setitem(sys.modules, "pythonfmu", None)
+    with pytest.raises(FmuBuildError) as info:
+        build_fmu(tmp_path / "slave.py", tmp_path / "out.fmu")
+    assert 'pip install "jaxonomy[fmu]"' in str(info.value), str(info.value)
+
+
 # ── 2. Round-trip (linux64 / win64): export -> fmpy import -> compare ─
 
 
