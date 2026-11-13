@@ -60,6 +60,7 @@ from .types import ResultsOptions, SimulationResults, SimulatorOptions
 __all__ = [
     "attach_provenance_to_batch",
     "BatchCostEstimate",
+    "BatchMember",
     "BatchSimulationResults",
     "estimate_batch_cost",
     "simulate_batch",
@@ -75,6 +76,33 @@ _MEMBER_AXIS = "simulate_batch_member"
 # ---------------------------------------------------------------------------
 # Public result type
 # ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class BatchMember:
+    """One member of a batch: what tells it apart, and how to run it alone.
+
+    Attributes:
+        index: Its row in the batch.
+        parameters: Its swept values, keyed by dot path.
+        seed: The job seed it ran with, or ``None``.
+        manifest: Its row's :class:`ProvenanceManifest` when the batch
+            recorded provenance, else ``None``.
+        values: Whatever a study scored it with (``{name: value}``).
+    """
+
+    index: int
+    parameters: dict[str, Any]
+    seed: int | None
+    manifest: ProvenanceManifest | None
+    values: dict[str, Any] = dataclasses.field(default_factory=dict)
+    _batch: Any = dataclasses.field(default=None, repr=False, compare=False)
+
+    def replay(self) -> SimulationResults:
+        """Run this member alone; see :meth:`BatchSimulationResults.replay`."""
+        if self._batch is None:
+            raise ValueError("this member was not taken from a batch result")
+        return self._batch.replay(self.index)
+
 
 @dataclasses.dataclass
 class BatchSimulationResults:
@@ -113,6 +141,68 @@ class BatchSimulationResults:
     parameters: dict[str, Any] | None = None
     seeds: list[int] | None = None
     manifests: list[ProvenanceManifest] | None = None
+    # What ``simulate_batch`` ran, for :meth:`replay`.
+    _run: dict | None = dataclasses.field(default=None, repr=False, compare=False)
+
+    @property
+    def size(self) -> int:
+        """The number of members."""
+        return int(np.shape(next(iter(self.outputs.values())))[0])
+
+    def member_parameters(self, idx: int) -> dict[str, Any]:
+        """Row ``idx``'s swept values, keyed by dot path."""
+        if self.parameters is None:
+            raise ValueError("this batch result carries no parameters")
+        return {path: values[idx] for path, values in self.parameters.items()}
+
+    def member(self, idx: int, values: dict | None = None) -> BatchMember:
+        """Member ``idx`` as a :class:`BatchMember` (parameters, seed,
+        manifest), which replays alone with one call."""
+        idx = int(idx)
+        return BatchMember(
+            index=idx,
+            parameters=self.member_parameters(idx) if self.parameters is not None else {},
+            seed=None if self.seeds is None else self.seeds[idx],
+            manifest=None if self.manifests is None else self.manifests[idx],
+            values=dict(values or {}),
+            _batch=self,
+        )
+
+    def replay(self, idx: int) -> SimulationResults:
+        """Run member ``idx`` alone with ``simulate``: the diagram with the
+        row's values, its job seed, and the batch's options, recorded signals
+        and results options. Its outputs equal row ``idx`` bit for bit.
+
+        Available on a result returned by :func:`simulate_batch`.
+        """
+        if self._run is None:
+            raise ValueError(
+                "replay needs the batch's diagram and options; it works on a "
+                "result returned by simulate_batch"
+            )
+        idx = int(idx)
+        if not 0 <= idx < self.size:
+            raise IndexError(f"member {idx} is outside a batch of {self.size}")
+        run = self._run
+        diagram = run["diagram"]
+        member = diagram.with_parameters(
+            {path: jnp.asarray(v) for path, v in self.member_parameters(idx).items()}
+        )
+        ctx = member.create_context()
+        seed = None if self.seeds is None else self.seeds[idx]
+        if seed is None:
+            ctx = seed_member(find_random_blocks(member), ctx, idx, None)
+        return simulate(
+            member,
+            ctx,
+            run["t_span"],
+            options=dataclasses.replace(run["options"], enable_autodiff=False),
+            recorded_signals=_remap_recorded_signals(
+                diagram, member, run["recorded_signals"]
+            ),
+            results_options=run["results_options"],
+            seed=seed,
+        )
 
     def mean(self, signal: str) -> Any:
         """Mean trajectory across the batch (axis 0)."""
@@ -906,6 +996,13 @@ def simulate_batch(
         path: np.asarray(values) for path, values in param_batches.items()
     }
     result.seeds = members.seeds()
+    result._run = dict(
+        diagram=diagram,
+        t_span=t_span,
+        options=options,
+        recorded_signals=recorded_signals,
+        results_options=results_options,
+    )
     if provenance_manifest is not None:
         result.provenance = provenance_manifest
         resolved = _apply_results_options(

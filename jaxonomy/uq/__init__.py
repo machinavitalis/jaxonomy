@@ -14,6 +14,8 @@ Public entry points:
   (stratified).
 * Sobol: :func:`sobol_indices`, :func:`saltelli_sample`.
 * Morris: :func:`morris_screening`, :func:`morris_sample`.
+* Requirements over a batch: :class:`Requirement`, :func:`pass_rate` (a
+  pass rate with its Clopper-Pearson bound and the failing members).
 
 Both :func:`sobol_indices` and :func:`morris_screening` accept either a real
 :class:`Diagram` (running ``simulate_batch`` under the hood) or
@@ -59,6 +61,12 @@ from .distributions import (
 )
 from .morris import morris_sample, morris_screening
 from .quasi_mc import halton_sequence, quasi_monte_carlo, sobol_sequence
+from .requirements import (
+    PassRate,
+    Requirement,
+    clopper_pearson,
+    pass_rate,
+)
 from .sampling import (
     latin_hypercube_centered_sample,
     latin_hypercube_sample,
@@ -67,6 +75,10 @@ from .sampling import (
 from .sobol import saltelli_sample, sobol_indices
 
 __all__ = [
+    "PassRate",
+    "Requirement",
+    "clopper_pearson",
+    "pass_rate",
     "Bernoulli",
     "Beta",
     "Categorical",

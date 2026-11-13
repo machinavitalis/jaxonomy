@@ -3,6 +3,7 @@
 from .batch import (
     attach_provenance_to_batch,
     BatchCostEstimate,
+    BatchMember,
     BatchSimulationResults,
     estimate_batch_cost,
     simulate_batch,
@@ -18,6 +19,7 @@ from .simulator import (
     scalar_cost_simulate,
 )
 from .simulate_variants import simulate_variant_sweep
+from .trajectory import Trajectory, record_trajectory, trajectory_grid
 from .static_sweep import simulate_static_sweep
 from .cloud_runner import simulate_cloud
 from .testing_systems import Decay
@@ -72,6 +74,7 @@ __all__ = [
     "algebraic_row_mask",
     "attach_provenance_to_batch",
     "BatchCostEstimate",
+    "BatchMember",
     "BatchSimulationResults",
     "bundle_results",
     "clear_simulate_cache",
@@ -117,6 +120,9 @@ __all__ = [
     "simulate_cloud",
     "simulate_jacfwd",
     "scalar_cost_simulate",
+    "record_trajectory",
+    "Trajectory",
+    "trajectory_grid",
     "simulate_static_sweep",
     "simulate_variant_sweep",
     "simulate_with_event_time_grad",

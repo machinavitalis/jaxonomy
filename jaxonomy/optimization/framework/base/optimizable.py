@@ -222,7 +222,16 @@ class OptimizableBase(ABC):
             else None
         )
 
-        self.has_constraints = self.constraints_from_context(base_context) is not None
+        if getattr(self, "_record", None) is not None:
+            # The hooks take a recorded trajectory: one is not made here.
+            self.has_constraints = (
+                type(self).constraints_from_context
+                is not OptimizableBase.constraints_from_context
+            )
+        else:
+            self.has_constraints = (
+                self.constraints_from_context(base_context) is not None
+            )
 
     @abstractmethod
     def optimizable_params(self, context) -> dict:
@@ -234,11 +243,15 @@ class OptimizableBase(ABC):
 
     @abstractmethod
     def objective_from_context(self, context):
-        """Model-specific objective function, evaluated on final context"""
+        """Model-specific objective function, evaluated on final context
+        (on a :class:`~jaxonomy.simulation.Trajectory` when the optimizable
+        records signals)."""
         pass
 
     def constraints_from_context(self, context):
-        """Model-specific constraints, evaluated on final context.
+        """Model-specific constraints, evaluated on final context (on a
+        :class:`~jaxonomy.simulation.Trajectory` when the optimizable records
+        signals). Each entry must be >= 0 at a feasible point.
         If constraints are present then this method should be overridden by the user.
         """
         return None
@@ -252,6 +265,14 @@ class Optimizable(OptimizableBase):
 
     The abstract method `prepare_context` should update the context to incorporate the
     optimization parameters.
+
+    With ``recorded_signals`` (``{name: output port}``) and ``record_interval``
+    (seconds), the objective and constraints are functions of the recorded
+    trajectory: `objective_from_context` and `constraints_from_context` receive
+    a :class:`~jaxonomy.simulation.Trajectory` (``time``, ``outputs``,
+    ``context``) recorded with :func:`~jaxonomy.simulation.record_trajectory`,
+    so an overshoot, a settling time or an integral of the error is a
+    constraint without an integrator added to the diagram.
 
     This classs creates methods for evaluation of the objective and constraints from the
     concrete implementation of the abstract methods. This class also creates methods for
@@ -270,7 +291,21 @@ class Optimizable(OptimizableBase):
         init_min_max=None,
         seed=None,
         sim_options=None,
+        recorded_signals=None,
+        record_interval=None,
     ):
+        self._record = None
+        if recorded_signals is not None:
+            if record_interval is None:
+                raise ValueError(
+                    "recorded_signals needs record_interval, the spacing in seconds "
+                    "of the grid the signals are recorded on"
+                )
+            from jaxonomy.simulation.trajectory import make_trajectory_recorder
+
+            self._record = make_trajectory_recorder(
+                diagram, recorded_signals, sim_t_span, record_interval, sim_options
+            )
         super().__init__(
             diagram,
             base_context,
@@ -302,10 +337,14 @@ class Optimizable(OptimizableBase):
 
     def run_simulation(self, params: dict):
         """
-        Run simulation and return final results context.
+        Run simulation and return final results context, or, when the
+        optimizable records signals, the :class:`~jaxonomy.simulation.Trajectory`
+        (its ``time``, ``outputs`` and final ``context``), differentiably.
         """
         context = self.base_context.with_time(self.start_time)
         context = self.prepare_context(context, params)
+        if self._record is not None:
+            return self._record(context)
         results = self.simulator.advance_to(self.stop_time, context)
         return results.context
 

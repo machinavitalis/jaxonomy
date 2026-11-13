@@ -173,6 +173,41 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
 - Because `simulate` is differentiable, parameter estimation, trajectory
   optimization, and controller tuning are just gradient-based optimizations
   over the simulation — use JAX autodiff / the provided tuning helpers.
+- Fit parameters to a measurement with `jaxonomy.optimization.tune_parameters`:
+  give it a `residual_fn` over signals recorded on a grid
+  (`recorded_signals`, `record_interval`; the recording is differentiable,
+  `jx.simulation.record_trajectory`) and the result carries the covariance at
+  the optimum (Gauss–Newton), standard errors, confidence intervals, and the
+  parameters the data does not determine (`unidentifiable_params`).
+
+  ```python
+  import numpy as np
+  import jaxonomy as jx
+  from jaxonomy import library as lib
+  from jaxonomy.optimization import tune_parameters
+
+  p = {"K": jx.Parameter(1.0), "a": jx.Parameter(1.0)}  # x' = a (K - x)
+  b = jx.DiagramBuilder()
+  one = b.add(lib.Constant(1.0)); k = b.add(lib.Gain(p["K"]))
+  err = b.add(lib.Adder(2, operators="+-")); rate = b.add(lib.Gain(p["a"]))
+  x = b.add(lib.Integrator(0.0, name="x"))
+  b.connect(one.output_ports[0], k.input_ports[0]); b.connect(k.output_ports[0], err.input_ports[0])
+  b.connect(x.output_ports[0], err.input_ports[1]); b.connect(err.output_ports[0], rate.input_ports[0])
+  b.connect(rate.output_ports[0], x.input_ports[0])
+  plant = b.build(parameters=p)
+
+  t = np.arange(0.0, 4.0 + 1e-9, 0.05)  # the measurement: K = 2, a = 1.5, noise 0.05
+  y = 2.0 * (1 - np.exp(-1.5 * t)) + 0.05 * np.random.default_rng(0).standard_normal(t.size)
+  fit = tune_parameters(
+      plant, plant.create_context(), (0.0, 4.0), {"K": 1.0, "a": 1.0},
+      set_params=lambda ctx, v: ctx.with_parameters(v),
+      residual_fn=lambda traj: traj.outputs["x"] - y,
+      recorded_signals={"x": x.output_ports[0]}, record_interval=0.05,
+      bounds={"K": (0.1, 10.0), "a": (0.1, 10.0)}, verbose=False,
+  )
+  lo, hi = fit.confidence_intervals["K"]  # 95 % (confidence_level=): holds the true K in 95 % of noise draws
+  assert lo < float(fit.params["K"]) < hi and fit.unidentifiable_params == []
+  ```
 
 For exact signatures, see the docs at py.jaxonomy.com and the `examples/`
 notebooks — prefer those over guessing an API.

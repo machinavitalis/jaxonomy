@@ -61,6 +61,7 @@ Example
 from __future__ import annotations
 
 import dataclasses
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Optional, Tuple, Union
 
@@ -95,11 +96,30 @@ class TuningResult:
     Attributes:
         params: Optimal parameter values as a dict {name: jax.Array}.
         objective: Final objective value (scalar).
-        history: List of (iteration, objective) tuples if tracking enabled.
+        history: The objective at each optimizer iteration.
         success: True if the optimizer reported successful convergence.
         message: Human-readable status from the underlying optimizer.
         raw: Underlying `OptimizationResult` from the optimizer framework
             (for inspection of optimizer-specific fields).
+        param_names: Flat parameter names (``"theta[1]"`` for an entry of an
+            array parameter), the order of ``covariance``.
+        covariance: Parameter covariance at the optimum, ``sigma^2 (J^T J)^-1``
+            (Gauss-Newton, ``J`` the Jacobian of the residuals, ``sigma^2``
+            their variance estimated from the fit), when ``residual_fn`` was
+            given; else ``None``.
+        standard_errors: ``{name: standard error}``; ``inf`` for a parameter
+            the data does not determine.
+        confidence_intervals: ``{name: (low, high)}`` at ``confidence_level``
+            (Student t with ``n_residuals - n_params`` degrees of freedom).
+        confidence_level: The level of the intervals.
+        residual_variance: ``sigma^2 = SSR / (n_residuals - n_params)``.
+        n_residuals: Number of residuals.
+        rank_deficient: True when the residual Jacobian is (numerically) rank
+            deficient: some parameter or combination is not determined by
+            the data.
+        unidentifiable: The flat directions found (``UnidentifiableDirection``,
+            each naming its parameters and the combination that is
+            determined).
     """
 
     params: Dict[str, jax.Array]
@@ -108,7 +128,28 @@ class TuningResult:
     success: bool = True
     message: str = ""
     raw: Optional[OptimizationResult] = None
+    param_names: list = field(default_factory=list)
+    covariance: Optional[np.ndarray] = None
+    standard_errors: Optional[dict] = None
+    confidence_intervals: Optional[dict] = None
+    confidence_level: Optional[float] = None
+    residual_variance: Optional[float] = None
+    n_residuals: Optional[int] = None
+    rank_deficient: bool = False
+    unidentifiable: list = field(default_factory=list)
 
+    @property
+    def unidentifiable_params(self) -> list:
+        """Names of the parameters on a flat direction, sorted."""
+        return sorted({p for d in self.unidentifiable for p in d.params})
+
+    def interval(self, name: str) -> Tuple[float, float]:
+        """The confidence interval of parameter ``name``."""
+        if self.confidence_intervals is None:
+            raise ValueError(
+                "no confidence intervals: pass residual_fn to tune_parameters"
+            )
+        return self.confidence_intervals[name]
 
 # ---------------------------------------------------------------------------
 # Internal Optimizable subclass — constructed dynamically per call
@@ -135,6 +176,8 @@ class _CallableOptimizable(Optimizable):
         set_params_fn,
         objective_fn,
         sim_options,
+        recorded_signals=None,
+        record_interval=None,
     ):
         self._set_params_fn = set_params_fn
         self._objective_fn = objective_fn
@@ -146,6 +189,8 @@ class _CallableOptimizable(Optimizable):
             params_0=params_0,
             bounds=bounds,
             sim_options=sim_options,
+            recorded_signals=recorded_signals,
+            record_interval=record_interval,
         )
 
     def prepare_context(self, context, params: dict):
@@ -209,13 +254,18 @@ def tune_parameters(
     sim_t_span: Tuple[float, float],
     params_0: Dict[str, Any],
     set_params: Callable[[Any, Dict[str, jax.Array]], Any],
-    objective_fn: Callable[[Any], jax.Array],
+    objective_fn: Optional[Callable[[Any], jax.Array]] = None,
     bounds: Optional[Dict[str, Tuple[float, float]]] = None,
     optimizer: str = "scipy-lbfgs",
     n_iter: int = 100,
     learning_rate: float = 0.05,
     sim_options: Optional[SimulatorOptions] = None,
     verbose: bool = True,
+    *,
+    residual_fn: Optional[Callable[[Any], jax.Array]] = None,
+    recorded_signals: Optional[Dict[str, Any]] = None,
+    record_interval: Optional[float] = None,
+    confidence_level: float = 0.95,
 ) -> TuningResult:
     """Tune scalar parameters of a jaxonomy diagram to minimize an objective.
 
@@ -237,7 +287,9 @@ def tune_parameters(
             parameters via `context.with_parameter(...)`, or modify initial
             states.
         objective_fn: Callback `(results_context) -> scalar`. The optimizer
-            minimizes this. Must be differentiable through JAX.
+            minimizes this. Must be differentiable through JAX. Optional when
+            `residual_fn` is given (the objective is then the sum of squared
+            residuals).
         bounds: Optional dict `{param_name: (lb, ub)}` for box constraints.
             Only honoured by box-constrained optimizers (l-bfgs-b, slsqp,
             trust-constr); ignored otherwise.
@@ -250,10 +302,40 @@ def tune_parameters(
             solver tolerances (`rtol`, `atol`) as the simulated objective does;
             `max_checkpoints` sets only how much of the forward pass is kept.
         verbose: If True, log progress to the jaxonomy logger.
+        residual_fn: Callback `(results) -> residual vector` for a
+            least-squares fit (model minus measurement at each sample). With
+            it, the result carries the parameter covariance at the optimum
+            (Gauss-Newton: ``sigma^2 (J^T J)^-1``, ``J`` the residuals'
+            Jacobian by reverse-mode autodiff, ``sigma^2`` the residual
+            variance ``SSR / (n - p)``), standard errors, confidence intervals
+            at `confidence_level`, and, when ``J`` is rank deficient, the
+            parameters the data does not determine.
+        recorded_signals: ``{name: output port}`` recorded every
+            `record_interval` seconds, differentiably
+            (:func:`jaxonomy.simulation.record_trajectory`). With them, the
+            callbacks receive a ``Trajectory`` (``time``, ``outputs``,
+            ``context``) instead of the final context, so an objective or a
+            residual can be any function of the recorded signals.
+        record_interval: Grid spacing for `recorded_signals`, in seconds.
+        confidence_level: Level of the confidence intervals (default 0.95).
 
     Returns:
         A `TuningResult` with optimal parameter values, the final objective,
-        and a reference to the raw optimizer result.
+        and a reference to the raw optimizer result; with `residual_fn`, the
+        covariance and intervals.
+
+    Example (a fit with intervals)::
+
+        result = tune_parameters(
+            plant, plant.create_context(), (0.0, 4.0), {"K": 1.0, "a": 1.0},
+            set_params=lambda ctx, p: ctx.with_parameters(p),
+            residual_fn=lambda traj: traj.outputs["y"] - y_measured,
+            recorded_signals={"y": plant["x"].output_ports[0]},
+            record_interval=0.05,
+            bounds={"K": (0.1, 10.0), "a": (0.1, 10.0)},
+        )
+        result.confidence_intervals["K"]   # (low, high) at 95 %
+        result.unidentifiable_params       # [] when the data determines all
 
     Notes:
         - **Discrete parameters** (e.g., a horizon length `N`, a state-machine
@@ -275,6 +357,14 @@ def tune_parameters(
         function wraps. Use it directly if you need stochastic variables,
         constraints, or batched evaluations.
     """
+    if objective_fn is None:
+        if residual_fn is None:
+            raise TypeError("tune_parameters needs objective_fn or residual_fn")
+
+        def objective_fn(results):
+            r = jnp.ravel(residual_fn(results))
+            return jnp.sum(r * r)
+
     if sim_options is None:
         sim_options = SimulatorOptions(enable_autodiff=True)
 
@@ -296,6 +386,8 @@ def tune_parameters(
         set_params_fn=set_params,
         objective_fn=objective_fn,
         sim_options=sim_options,
+        recorded_signals=recorded_signals,
+        record_interval=record_interval,
     )
 
     # Resolve optimizer choice
@@ -344,7 +436,7 @@ def tune_parameters(
             f"success={success}"
         )
 
-    return TuningResult(
+    result = TuningResult(
         params=optimal_params,
         objective=final_objective,
         history=list(getattr(raw_result, "loss_history", []) or []),
@@ -352,6 +444,85 @@ def tune_parameters(
         message=message,
         raw=raw_result,
     )
+    if residual_fn is not None:
+        _attach_uncertainty(
+            result, optimizable, residual_fn, optimal_params, confidence_level
+        )
+    return result
+
+
+def _attach_uncertainty(result, optimizable, residual_fn, params, level):
+    """Gauss-Newton covariance, standard errors and intervals at the optimum."""
+    from scipy.stats import t as student_t
+
+    from jax.flatten_util import ravel_pytree
+
+    from jaxonomy.optimization.framework.base.identifiability import (
+        _expand_param_names,
+        find_unidentifiable_directions,
+    )
+
+    if not 0.0 < level < 1.0:
+        raise ValueError(f"confidence_level must be in (0, 1), got {level}")
+    flat, unflatten = ravel_pytree({k: jnp.asarray(v, dtype=float) for k, v in params.items()})
+
+    def residuals(theta):
+        return jnp.ravel(residual_fn(optimizable.run_simulation(unflatten(theta))))
+
+    def with_value(theta):
+        r_ = residuals(theta)
+        return r_, r_
+
+    J, r = jax.jit(jax.jacrev(with_value, has_aux=True))(flat)
+    r = np.asarray(r, dtype=float)
+    J = np.asarray(J, dtype=float).reshape(r.size, -1)
+    n, p = J.shape
+    names = _expand_param_names(unflatten(flat))
+    dof = n - p
+    if dof < 1:
+        raise ValueError(
+            f"{n} residuals cannot give intervals for {p} parameters: the "
+            "residual variance needs more residuals than parameters"
+        )
+    sigma2 = float(r @ r) / dof
+    JtJ = J.T @ J
+    theta = np.asarray(flat, dtype=float)
+
+    def sum_of_squares(th):
+        rr = residuals(th)
+        return jnp.sum(rr * rr)
+
+    directions = find_unidentifiable_directions(
+        JtJ, J.T @ r, theta, names, objective=jax.jit(sum_of_squares)
+    )
+    lam, V = np.linalg.eigh(0.5 * (JtJ + JtJ.T))
+    top = float(np.max(np.abs(lam))) if lam.size else 0.0
+    keep = lam > 1e-12 * top if top > 0 else np.zeros_like(lam, dtype=bool)
+    inv = (V[:, keep] / lam[keep]) @ V[:, keep].T
+    cov = sigma2 * inv
+    se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    flat_members = {p_ for d in directions for p_ in d.params}
+    se = np.array([np.inf if nm in flat_members else v for nm, v in zip(names, se)])
+    q = float(student_t.ppf(0.5 * (1.0 + level), dof))
+    result.param_names = names
+    result.covariance = cov
+    result.standard_errors = dict(zip(names, se.tolist()))
+    result.confidence_intervals = {
+        nm: (float(th - q * e), float(th + q * e)) for nm, th, e in zip(names, theta, se)
+    }
+    result.confidence_level = float(level)
+    result.residual_variance = sigma2
+    result.n_residuals = int(n)
+    result.unidentifiable = directions
+    result.rank_deficient = bool(directions) or int(np.sum(keep)) < p
+    if result.rank_deficient:
+        named = ", ".join(sorted(flat_members)) or "a combination of parameters"
+        note = (
+            f"the data does not determine {named}: their intervals are unbounded "
+            "(" + "; ".join(str(d) for d in directions) + ")"
+        )
+        result.message = (result.message + "; " if result.message else "") + note
+        warnings.warn(f"tune_parameters: {note}", UserWarning, stacklevel=3)
 
 
 # ---------------------------------------------------------------------------
