@@ -6,6 +6,11 @@ https://github.com/CATIA-Systems/FMPy/blob/main/fmpy/examples/custom_input.py
 """
 
 import ctypes
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
 from collections import namedtuple
 from math import prod
 from typing import TYPE_CHECKING
@@ -24,6 +29,12 @@ from ..framework import (
 from ..logging import logger
 from ..backend import io_callback, numpy_api as npa
 from ..lazy_loader import LazyLoader, LazyModuleAccessor
+from .fmu_export import (
+    _WRAPPER_REMEDIATION,
+    _binary_machine,
+    _normalize_machine,
+    wrapper_diagnostics,
+)
 
 if TYPE_CHECKING:
     import fmpy
@@ -132,6 +143,217 @@ def _variable_shape(variable) -> tuple:
     return tuple(getattr(variable, "shape", ()) or ())
 
 
+# ── The FMU's binary for this host: present, built, or explained ─────
+#
+# fmpy loads ``binaries/<platform>/<modelIdentifier>`` from the extracted
+# FMU and, when it is missing, reports only that path. FMI 2.0 names the
+# folder by OS and word size (``darwin64``), FMI 3.0 by architecture and
+# OS (``aarch64-darwin``); the FMI 2.0 name does not say which instruction
+# set the binary is, so an x86-64 ``darwin64`` binary is as unusable on
+# Apple silicon as a missing one.
+
+_LANGUAGE_STD = {
+    "C89": "c89", "C90": "c90", "C99": "c99", "C11": "c11", "C17": "c17",
+    "C++11": "c++11", "C++14": "c++14", "C++17": "c++17", "C++20": "c++20",
+}
+_CXX_SUFFIXES = (".cc", ".cpp", ".cxx", ".c++")
+
+
+def _host_binary_dir(fmi_version: str) -> str:
+    """The ``binaries/`` folder fmpy loads from on this host."""
+    return fmpy.platform_tuple if fmi_version == "3.0" else fmpy.platform
+
+
+def _fmu_build_cache_dir() -> str:
+    """Where binaries built from FMU sources are kept between processes.
+
+    ``JAXONOMY_FMU_CACHE_DIR`` overrides ``~/.cache/jaxonomy/fmu``; delete
+    the directory to force a rebuild (after a compiler upgrade, say).
+    """
+    return os.path.expanduser(
+        os.environ.get("JAXONOMY_FMU_CACHE_DIR") or "~/.cache/jaxonomy/fmu"
+    )
+
+
+def _install_binary(source: str, target: str) -> None:
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    shutil.copy2(source, target)
+
+
+def _ensure_host_binary(
+    file_name, unzipdir, model_description, model_identifier, fmi_version
+) -> None:
+    """Make ``unzipdir`` hold a binary this host can load, or raise why not.
+
+    Only the temporary extraction is written to, never the user's ``.fmu``.
+    In order: a usable binary shipped for this host is left alone; else an
+    FMU that ships its C sources is built for this host (once, into the
+    build cache); else an FMU exported through PythonFMU, whose binary is
+    the generic wrapper around its Python model, gets the wrapper the
+    installed pythonfmu has for this host.
+    """
+    host_dir = _host_binary_dir(fmi_version)
+    lib_name = model_identifier + fmpy.sharedLibraryExtension
+    lib_path = os.path.join(unzipdir, "binaries", host_dir, lib_name)
+    host_machine = _normalize_machine(platform.machine())
+
+    wrong_isa = None
+    if os.path.isfile(lib_path):
+        machine = _binary_machine(lib_path)
+        if machine is None or machine == host_machine:
+            return
+        wrong_isa = machine
+
+    if model_description.buildConfigurations:
+        built = _build_host_binary(
+            file_name, unzipdir, model_description, model_identifier, host_dir
+        )
+        _install_binary(built, lib_path)
+        return
+
+    is_pythonfmu = os.path.isfile(
+        os.path.join(unzipdir, "resources", "slavemodule.txt")
+    )
+    if is_pythonfmu and fmi_version != "3.0":
+        wrapper = wrapper_diagnostics()
+        if wrapper["present"] and wrapper["arch_matches_host"]:
+            logger.info(
+                "FMU %s: using the installed pythonfmu %s wrapper",
+                os.path.basename(str(file_name)), host_dir,
+            )
+            _install_binary(wrapper["path"], lib_path)
+            return
+
+    binaries = os.path.join(unzipdir, "binaries")
+    shipped = sorted(
+        d for d in (os.listdir(binaries) if os.path.isdir(binaries) else [])
+        if os.path.isdir(os.path.join(binaries, d))
+        and os.listdir(os.path.join(binaries, d))
+    )
+    message = (
+        f"FMU {os.path.basename(str(file_name))} (FMI {fmi_version}) has no "
+        f"binary for this host ({fmpy.system}, {host_machine}). This host "
+        f"loads binaries/{host_dir}/{lib_name}, "
+        + (
+            f"which this FMU ships built for {wrong_isa}. "
+            if wrong_isa
+            else "which this FMU does not ship. "
+        )
+        + f"It ships binaries for: {', '.join(shipped) or 'no platform'}. "
+    )
+    if is_pythonfmu:
+        message += (
+            "It was exported through PythonFMU, whose binary is a generic "
+            "wrapper around the model's Python code, but the installed "
+            f"pythonfmu has no {host_dir} wrapper for {host_machine} either. "
+            + _WRAPPER_REMEDIATION
+        )
+    elif os.path.isdir(os.path.join(unzipdir, "sources")):
+        message += (
+            "It ships a sources/ folder but lists no source files to build, "
+            "so it cannot be built here either."
+        )
+    else:
+        message += (
+            "It ships no C sources (no sources/ folder), so it cannot be "
+            "built here either. Re-export it with a binary for this platform "
+            "or with its source code, or run it on a platform it ships."
+        )
+    raise RuntimeError(message)
+
+
+def _find_compiler(cxx: bool):
+    names = ("c++", "clang++", "g++") if cxx else ("cc", "clang", "gcc")
+    for candidate in (os.environ.get("CXX" if cxx else "CC"), *names):
+        found = candidate and shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _build_host_binary(
+    file_name, unzipdir, model_description, model_identifier, host_dir
+) -> str:
+    """Compile the FMU's sources for this host; return the cached library.
+
+    The cache key is the FMU file's SHA-256, so a changed FMU rebuilds and
+    an unchanged one is compiled once. The source list, include folders,
+    preprocessor definitions and language come from the model description
+    (FMI 2.0 ``SourceFiles``, FMI 3.0 ``buildDescription.xml``); the FMI
+    headers, which an FMU may leave to the importer, come from fmpy.
+    """
+    fmu = os.path.basename(str(file_name))
+    digest = hashlib.sha256()
+    with open(file_name, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    out_dir = os.path.join(
+        _fmu_build_cache_dir(), digest.hexdigest()[:32], host_dir
+    )
+    out = os.path.join(out_dir, model_identifier + fmpy.sharedLibraryExtension)
+    if os.path.isfile(out):
+        return out
+
+    if fmpy.system == "windows":
+        raise RuntimeError(
+            f"FMU {fmu} ships no binary for {host_dir}, only C sources, and "
+            "building FMU sources is not supported on Windows hosts."
+        )
+
+    configs = model_description.buildConfigurations
+    config = next(
+        (c for c in configs if c.modelIdentifier == model_identifier), configs[0]
+    )
+    sources_dir = os.path.join(unzipdir, "sources")
+    files, includes, defines, language = [], [sources_dir], [], None
+    for file_set in config.sourceFileSets:
+        files += [os.path.join(sources_dir, f) for f in file_set.sourceFiles]
+        includes += [os.path.join(sources_dir, d) for d in file_set.includeDirectories]
+        defines += [
+            f"-D{d.name}" if d.value is None else f"-D{d.name}={d.value}"
+            for d in file_set.preprocessorDefinitions
+        ]
+        language = language or file_set.language
+    includes.append(os.path.join(os.path.dirname(fmpy.__file__), "c-code"))
+
+    cxx = (language or "").startswith("C++") or any(
+        f.lower().endswith(_CXX_SUFFIXES) for f in files
+    )
+    compiler = _find_compiler(cxx)
+    if compiler is None:
+        raise RuntimeError(
+            f"FMU {fmu} ships no binary for {host_dir} but ships its C "
+            f"sources; no {'C++' if cxx else 'C'} compiler was found to build "
+            f"them. Install one, or set {'CXX' if cxx else 'CC'}."
+        )
+
+    os.makedirs(out_dir, exist_ok=True)
+    partial = f"{out}.{os.getpid()}.partial"
+    std = _LANGUAGE_STD.get(language)
+    command = [
+        compiler, "-shared", "-fPIC", "-O2",
+        *([f"-std={std}"] if std else []),
+        *(f"-I{d}" for d in includes),
+        *defines,
+        *files,
+        "-o", partial,
+        "-lm",
+    ]
+    logger.info("FMU %s: building %s from its sources into %s", fmu, host_dir, out_dir)
+    done = subprocess.run(command, capture_output=True, text=True, check=False)
+    if done.returncode != 0 or not os.path.isfile(partial):
+        if os.path.exists(partial):
+            os.remove(partial)
+        raise RuntimeError(
+            f"FMU {fmu} has no binary for this host, and building it from "
+            f"its sources for {host_dir} failed "
+            f"({os.path.basename(compiler)} exited with status "
+            f"{done.returncode}):\n{(done.stderr or done.stdout).strip()}"
+        )
+    os.replace(partial, out)
+    return out
+
+
 class ModelicaFMU(LeafSystem):
     # Should we pass parameter overrides via kwargs? Sounds like it could conflict
     # in some rare cases (eg. dt, name...). The corresponding definition in
@@ -163,6 +385,19 @@ class ModelicaFMU(LeafSystem):
             upstream pythonfmu limitation, not a Jaxonomy one; FMUs from
             other exporters (OpenModelica, Dymola, Reference-FMUs) do
             not carry it.
+
+        .. note:: **Host binaries.** An FMU runs from the binary it ships
+            for this host's platform folder (FMI 2.0 ``darwin64`` /
+            ``linux64`` / ``win64``; FMI 3.0 ``aarch64-darwin``,
+            ``x86_64-linux``, ...). When it ships none for this host, or
+            ships one for another instruction set, an FMU with C sources
+            is compiled on load with the system C compiler (``CC``, else
+            ``cc``) into ``~/.cache/jaxonomy/fmu`` (override with
+            ``JAXONOMY_FMU_CACHE_DIR``), once per FMU file content. An FMU
+            exported through PythonFMU gets the wrapper the installed
+            pythonfmu has for this host. Otherwise loading fails with an
+            error naming the platforms the FMU ships and the one this
+            host needs.
 
         Args:
             file_name (str): path to FMU file
@@ -242,6 +477,9 @@ class ModelicaFMU(LeafSystem):
                     f"ModelicaFMU only supports co-simulation FMUs.",
                     system=self,
                 )
+            _ensure_host_binary(
+                file_name, unzipdir, model_description, cs.modelIdentifier, "3.0"
+            )
             self.fmu = fmu = fmi3.FMU3Slave(
                 guid=model_description.guid,
                 unzipDirectory=unzipdir,
@@ -253,6 +491,10 @@ class ModelicaFMU(LeafSystem):
             # via keyword args.
             fmu.enterInitializationMode(startTime=start_time)
         else:
+            _ensure_host_binary(
+                file_name, unzipdir, model_description,
+                model_description.coSimulation.modelIdentifier, "2.0",
+            )
             self.fmu = fmu = fmi2.FMU2Slave(
                 guid=model_description.guid,
                 unzipDirectory=unzipdir,
@@ -695,6 +937,10 @@ class ModelicaFMUME(LeafSystem):
     This is also the interface many tools export: OpenModelica emits
     model exchange, and its own importer accepts nothing else.
 
+    An FMU without a binary for this host is handled as in
+    :class:`ModelicaFMU`: built from its C sources when it ships them,
+    otherwise refused with the platforms it ships and the one needed.
+
     Args:
         file_name (str): path to the FMU file.
         name (str, optional): name of the block.
@@ -779,6 +1025,10 @@ class ModelicaFMUME(LeafSystem):
                 f"ModelicaFMU for a co-simulation FMU.",
                 system=self,
             )
+        _ensure_host_binary(
+            file_name, unzipdir, model_description, me.modelIdentifier,
+            self._fmi_version,
+        )
 
         if self._fmi_version == "3.0":
             self.fmu = fmu = fmi3.FMU3Model(
