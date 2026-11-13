@@ -70,7 +70,8 @@ from .early_stop import EventStats, report_early_stop, stop_facts
 from .sliding_mode import make_sliding_modes
 from .step_sizes import StepSizeRecorder, state_labels
 from ..backend._jax.ode_solver_impl import (
-    close_window, keep_steps, track_last_finite, track_steps, window_open,
+    close_window, keep_steps, place_failure, track_last_finite, track_steps,
+    window_open,
 )
 
 # T-137: modest floor for the auto-sized time-series recording buffer. The old
@@ -2783,6 +2784,10 @@ class Simulator:
                     sliding=cdata.sliding,
                 )
 
+            # A run that failed in this step ends it at its last finite instant.
+            solver_state, moved = place_failure(
+                cdata.ode_solver_state, solver_state, results_data
+            )
             context = context.with_time(solver_state.t)
             context = context.with_continuous_state(solver_state.unraveled_state)
 
@@ -2792,7 +2797,7 @@ class Simulator:
             # know we have reached the end of the interval and can keep the requested end
             # time.
             int_tf = npa.where(
-                triggered | getattr(solver_state, "failed", False),
+                triggered | getattr(solver_state, "failed", False) | moved,
                 IntegerTime.from_decimal(context.time),
                 int_tf,
             )

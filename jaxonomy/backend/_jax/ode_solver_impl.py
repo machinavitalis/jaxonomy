@@ -35,6 +35,7 @@ __all__ = [
     "norm",
     "error_step_size_too_small",
     "track_last_finite",
+    "place_failure",
     "StepStats",
     "StepView",
     "track_steps",
@@ -264,6 +265,32 @@ def track_last_finite(prev, new):
         y_finite=jnp.where(ok, new.y, prev.y_finite),
         t_finite=jnp.where(ok, new.t, prev.t_finite).astype(jnp.result_type(prev.t_finite)),
     )
+
+
+def place_failure(start, end, results_data):
+    """``end``, the solver state that ends a major step, moved back to its
+    last finite instant when the step began finite, ended non-finite, and
+    nothing was recorded after that instant; and whether it was moved.
+
+    Then the failing step jumped from the last finite state to the end of the
+    major step (a step size gone NaN, or BDF's bailout), and the next sample
+    records the failure at that instant, where ``results.early_stop`` puts
+    it, rather than at the boundary. Checked once per major step.
+    """
+    t_finite = getattr(end, "t_finite", None)
+    rd = getattr(results_data, "_solution_data", results_data)
+    times, index = getattr(rd, "time", None), getattr(rd, "buffer_index", None)
+    if t_finite is None or times is None or index is None:
+        return end, False
+    last = times[jnp.maximum(index - 1, 0)]
+    moved = (
+        jnp.all(jnp.isfinite(start.y))
+        & ~jnp.all(jnp.isfinite(end.y))
+        & (t_finite < end.t)
+        & (last <= t_finite)
+    )
+    t = jnp.where(moved, t_finite, end.t).astype(jnp.result_type(end.t))
+    return dataclasses.replace(end, t=t), moved
 
 
 def hermite_interpolate(dense, t):

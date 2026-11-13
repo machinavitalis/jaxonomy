@@ -146,6 +146,28 @@ def test_nonfinite_state_report_names_the_block_and_time(opts):
     assert "growing without bound" in report.message
 
 
+@pytest.mark.parametrize("max_major_step_length", [None, 0.1])
+@pytest.mark.parametrize("opts", _SOLVERS, ids=lambda o: o["ode_solver_method"])
+def test_first_nonfinite_row_is_recorded_at_the_reported_time(opts, max_major_step_length):
+    """The recording is finite up to ``early_stop.time`` and turns non-finite
+    there, or at the solver step that went non-finite, not at the next
+    major-step boundary (a buffer large enough to keep every step)."""
+    d = _runaway_current()
+    options = SimulatorOptions(
+        max_major_step_length=max_major_step_length, buffer_length=100_000, **opts
+    )
+    results, _ = _simulate(
+        d, d.create_context(), (0.0, 2.0), options=options,
+        recorded_signals={"i": d["current"].output_ports[0]},
+    )
+    t, y = np.asarray(results.time), np.asarray(results.outputs["i"])
+    bad = int(np.flatnonzero(~np.isfinite(y))[0])
+    assert np.all(np.isfinite(y[:bad]))
+    assert t[bad - 1] == results.early_stop.time
+    step = t[bad - 1] - t[bad - 2]
+    assert t[bad] - results.early_stop.time <= step, t[bad - 2 : bad + 2]
+
+
 def _nan_from_a_clocked_signal():
     """log(1 - k*0.5): -inf once the clock reaches 1, at t = 1."""
     b = jaxonomy.DiagramBuilder()
