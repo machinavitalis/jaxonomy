@@ -321,3 +321,97 @@ def test_chained_action_is_differentiable():
 
     assert float(final_y(2.0)) == pytest.approx(6.0)
     assert float(jax.grad(final_y)(jnp.array(2.0))) == pytest.approx(3.0)
+
+
+def _chart_with_gain():
+    b = jaxonomy.DiagramBuilder()
+    ramp = b.add(library.Ramp(start_value=0.0, slope=1.0, start_time=0.0, name="u"))
+    g = b.add(library.Gain(1.0, name="g"))
+    chart = b.add(_off_standby_active_chart())
+    b.connect(ramp.output_ports[0], g.input_ports[0])
+    b.connect(g.output_ports[0], chart.input_ports[0])
+    return b.build(name="root")
+
+
+def test_with_parameters_copies_of_a_chart_share_one_kernel():
+    # The loop check is part of the traced program, so a copy that differs
+    # only in a dynamic parameter runs on the kernel compiled for the first.
+    from jaxonomy.simulation.simulator import clear_simulate_cache, simulate_cache_info
+
+    diagram = _chart_with_gain()
+    diagram.create_context()
+    clear_simulate_cache()
+    first_standby = []
+    for gain in (1.0, 2.0, 4.0):
+        copy = diagram.with_parameters({"g.gain": gain})
+        r = jaxonomy.simulate(
+            copy,
+            copy.create_context(),
+            (0.0, 3.0),
+            recorded_signals={"mode": _mode_port(copy["chart"])},
+        )
+        t, mode = np.asarray(r.time), np.asarray(r.outputs["mode"])
+        first_standby.append(t[np.argmax(mode > 0.5)])
+    assert first_standby == pytest.approx([1.0, 0.5, 0.25])
+    assert simulate_cache_info()["misses"] == 1
+    clear_simulate_cache()
+
+
+def _loop_diagram():
+    edges = [(0, 1, _u_high), (1, 2, _u_high), (2, 1, _u_high)]
+    sm = _registry_chart(3, edges)
+    b = jaxonomy.DiagramBuilder()
+    step = b.add(library.Step(start_value=0.0, end_value=1.0, step_time=1.0, name="u"))
+    b.add(sm)
+    b.connect(step.output_ports[0], sm.input_ports[0])
+    return b.build(), sm
+
+
+def _assert_names_the_loop(error):
+    message = str(error)
+    assert "StateMachine 'chart'" in message
+    assert "loop 's1' -> 's2' -> 's1'" in message or "loop 's2' -> 's1' -> 's2'" in message
+    assert "t=1 " in message
+
+
+@pytest.mark.parametrize("use_vmap", [False, True])
+def test_guard_loop_raises_in_a_batch(use_vmap):
+    d, sm = _loop_diagram()
+    with pytest.raises((BlockRuntimeError, RuntimeError)) as e:
+        jaxonomy.simulate_batch(
+            d,
+            t_span=(0.0, 2.0),
+            param_batches={"u.end_value": jnp.array([0.0, 1.0])},
+            options=SimulatorOptions(max_major_steps=50),
+            recorded_signals={"n": sm.output_ports[0]},
+            use_vmap=use_vmap,
+        )
+    _assert_names_the_loop(e.value)
+
+
+def test_guard_loop_raises_in_a_fast_restart():
+    from jaxonomy.simulation.fast_restart import FastRestartSimulator
+
+    d, sm = _loop_diagram()
+    sim = FastRestartSimulator(
+        d,
+        t_span=(0.0, 2.0),
+        options=SimulatorOptions(max_major_steps=50),
+        recorded_signals={"n": sm.output_ports[0]},
+    )
+    with pytest.raises((BlockRuntimeError, RuntimeError)) as e:
+        sim.run()
+    _assert_names_the_loop(e.value)
+
+
+def test_guard_loop_raises_under_an_outer_jit():
+    d, _ = _loop_diagram()
+    options = SimulatorOptions(max_major_steps=50)
+
+    @jax.jit
+    def final_time(context):
+        return jaxonomy.simulate(d, context, (0.0, 2.0), options=options).context.time
+
+    with pytest.raises((BlockRuntimeError, RuntimeError)) as e:
+        jax.block_until_ready(final_time(d.create_context()))
+    _assert_names_the_loop(e.value)

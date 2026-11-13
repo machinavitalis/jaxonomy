@@ -95,6 +95,7 @@ import jax.numpy as jnp
 from ..framework.diagram import Diagram
 from ..framework.port import OutputPort
 from ..framework.unit_propagation import recorded_signal_units
+from ..library.state_machine import raise_if_unsettled, unsettled_charts
 from .batch import _pure_patch_context
 from .errors import remap_simulation_errors
 from .simulator import _check_options
@@ -359,6 +360,7 @@ class FastRestartSimulator:
 
         # Drive the JIT-compiled kernel.
         sim_state = self._kernel(ctx)
+        raise_if_unsettled(self.system, unsettled_charts(sim_state.context))
         results_data = sim_state.results_data
         time, outputs = results_data.finalize()
 
@@ -463,6 +465,7 @@ class FastRestartSimulator:
         # identically here.
         batched_kernel = jax.vmap(self._kernel, axis_name="batch")
         batch_sim_states = batched_kernel(batched_ctx)
+        raise_if_unsettled(self.system, unsettled_charts(batch_sim_states.context))
         results_data_batch = batch_sim_states.results_data
 
         # Finalize each batch row (results_data carries variable-length
@@ -713,6 +716,7 @@ class FastRestartSimulator:
 
         # Drive the cached JIT kernel.
         sim_state = bundle["kernel"](ctx)
+        raise_if_unsettled(diagram, unsettled_charts(sim_state.context))
         results_data = sim_state.results_data
         time, outputs = results_data.finalize()
 

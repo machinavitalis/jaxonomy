@@ -140,6 +140,8 @@ class EventStats(NamedTuple):
 
 def stop_facts(sim_state) -> dict:
     """The in-kernel facts the report needs, as a small pytree."""
+    from ..library.state_machine import unsettled_charts
+
     solver_state = sim_state.ode_solver_state
     leaves = jax.tree.leaves(sim_state.context.continuous_state)
     finite = (
@@ -158,6 +160,7 @@ def stop_facts(sim_state) -> dict:
         "event_stats": sim_state.event_stats,
         "sliding": sim_state.sliding,
         "steps": getattr(solver_state, "steps", None),
+        "unsettled": unsettled_charts(sim_state.context),
     }
 
 
@@ -748,7 +751,12 @@ def _diagnose_nonfinite(system, options, final_context, facts, t_finite, tf, met
 def report_early_stop(system, options, t_span, final_context, facts,
                       initial_context=None):
     """Diagnose the run and emit one :class:`EarlyStopWarning`; return the
-    :class:`EarlyStop` record (or ``None`` for a healthy run)."""
+    :class:`EarlyStop` record (or ``None`` for a healthy run).
+
+    Raises the error of a state chart whose transitions never settled."""
+    from ..library.state_machine import raise_if_unsettled
+
+    raise_if_unsettled(system, facts.get("unsettled"))
     try:
         report = diagnose(
             system, options, t_span, final_context, facts,

@@ -39,6 +39,42 @@ ALWAYS_FALSE_GUARD_ID = 0
 # are declared a loop that never settles (Stateflow's default super-step limit).
 MAX_TRANSITIONS_PER_INSTANT = 1000
 
+# Fields a zero-crossing chart's discrete state carries besides its outputs: the
+# time of a chain of transitions that did not settle and the states it last
+# entered (all -1 while every chain settled).  The chart stops there, and the
+# run raises from this record once its kernel returns, so the check needs no
+# host callback inside the compiled program.
+UNSETTLED_FIELDS = ("unsettled_time", "unsettled_loop")
+
+
+def unsettled_charts(context) -> dict:
+    """``{index: (unsettled_time, unsettled_loop)}`` for each zero-crossing
+    ``StateMachine`` in ``context``, ``index`` being its position among the
+    leaf contexts (the same in every ``with_parameters`` copy, and a static
+    key when the record leaves a compiled kernel)."""
+    from ..framework.context import DiagramContext
+
+    subs = (
+        context.subcontexts.values()
+        if isinstance(context, DiagramContext)
+        else (context,)
+    )
+    return {
+        i: (sub.discrete_state.unsettled_time, sub.discrete_state.unsettled_loop)
+        for i, sub in enumerate(subs)
+        if isinstance(sub.owning_system, StateMachine)
+        and sub.owning_system.time_mode != "discrete"
+    }
+
+
+def raise_if_unsettled(system, records) -> None:
+    """Raise the error of a chart of ``system`` whose record (from
+    :func:`unsettled_charts` at the end of a run) holds a chain of transitions
+    that did not settle."""
+    leaves = getattr(system, "leaf_systems", None) or [system]
+    for i, (unsettled_time, unsettled_loop) in (records or {}).items():
+        leaves[i]._raise_recorded(unsettled_time, unsettled_loop)
+
 
 @dataclass(frozen=True)
 class StateMachineTransition:
@@ -546,7 +582,10 @@ class StateMachine(LeafSystem):
     if a guard of the state reached still holds after that, the guards form a
     loop that never settles and the simulation raises an error naming the
     states of the loop.  An unguarded exit therefore fires on entry, and a
-    cycle of unguarded exits is such a loop.
+    cycle of unguarded exits is such a loop.  The check is part of the
+    compiled program: the chart records the loop in its discrete state
+    (``unsettled_time``, ``unsettled_loop``, next to its outputs), takes no
+    further transition, and the error is raised when the run returns.
 
     In the periodic case, the chart takes at most one transition per update,
     and the first update is at ``t = dt``: a guard that holds on entry fires at
@@ -715,7 +754,8 @@ class StateMachine(LeafSystem):
             # start of the simulation and after another block's event changed
             # an input at the same instant.  Once a reset has settled the
             # chart, none of its guards holds, so the level trigger fires only
-            # on a crossing otherwise.
+            # on a crossing otherwise.  A chart whose chain did not settle
+            # records it in its state and takes no further transition.
             #
             # wrap the callback generation so that they do not get overwritten
             # in subsequent calls to declare_zero_crossing()
@@ -727,7 +767,7 @@ class StateMachine(LeafSystem):
                     # Inputs are in order of port declaration, so they match `self._input_names`
                     inputs = dict(zip(self._input_names, inputs))
                     # get the values of the outputs as they are presently.
-                    outputs = state.discrete_state._asdict()
+                    outputs = self._outputs_of(state)
                     my_truth = _eval_guard(t.guard_id, inputs, outputs)
                     # AND-NOT each higher-priority sibling guard so that
                     # the lowest-index simultaneous truth wins.
@@ -740,6 +780,7 @@ class StateMachine(LeafSystem):
                         my_truth, npa.logical_not(blocked)
                     )
                     effective = npa.logical_and(state.mode == src, effective)
+                    effective = npa.logical_and(effective, self._settled(state))
                     # we do this so that when a guard goes False-True,
                     # it creates a zero-crossing that can be localized in time.
                     g = npa.where(effective, 1.0, -1.0)
@@ -747,26 +788,21 @@ class StateMachine(LeafSystem):
 
                 return _guard
 
-            def _make_reset_callback(t, guard):
+            def _make_reset_callback(t):
                 def _reset(time, state, *inputs, **p):
                     # Inputs are in order of port declaration, so they match `self._input_names`
                     named_inputs = dict(zip(self._input_names, inputs))
                     # get the values of the outputs as they are presently.
-                    outputs = state.discrete_state._asdict()
+                    outputs = self._outputs_of(state)
                     outputs = self._take_exit(t, named_inputs, outputs)
                     mode, outputs, ring, n, unsettled = self._settle(
                         npa.asarray(t.dst, dtype=npa.asarray(state.mode).dtype),
                         named_inputs,
                         outputs,
                     )
-                    # Under vmap the reset is evaluated whether or not the
-                    # event fired; report only a chain this event started.
-                    fired = guard(time, state, *inputs, **p) > 0
-                    self._raise_if_unsettled(
-                        npa.logical_and(fired, unsettled), ring, n, time
-                    )
+                    record = self._record_unsettled(state, unsettled, ring, n, time)
                     state = state.with_discrete_state(
-                        value=self.DiscreteStateType(**outputs)
+                        value=self.DiscreteStateType(**outputs, **record)
                     )
                     return state.with_mode(mode)
 
@@ -790,7 +826,7 @@ class StateMachine(LeafSystem):
 
                 def _grad_guard(_time, state, *inputs, **parameters):
                     inputs = dict(zip(self._input_names, inputs))
-                    outputs = state.discrete_state._asdict()
+                    outputs = self._outputs_of(state)
                     return gg(**inputs, **outputs)
 
                 return _grad_guard
@@ -815,7 +851,7 @@ class StateMachine(LeafSystem):
                 guard = _make_guard_callback(src, t, list(preceding))
                 self.declare_zero_crossing(
                     guard=guard,
-                    reset_map=_make_reset_callback(t, guard),
+                    reset_map=_make_reset_callback(t),
                     direction="non_negative",
                     grad_guard=_make_grad_guard_callback(t),
                 )
@@ -835,7 +871,14 @@ class StateMachine(LeafSystem):
 
             attribs = [st_name] + self._output_names
         else:
-            attribs = self._output_names
+            clash = [
+                n for n in UNSETTLED_FIELDS
+                if n in self._input_names or n in self._output_names
+            ]
+            if clash:
+                msg = f"StateMachine {self.name} has port with same name as state {clash[0]}, this is not allowed."
+                raise StaticError(message=msg, system=self)
+            attribs = self._output_names + list(UNSETTLED_FIELDS)
         # declare the discrete_state as a namedtuple
         self.DiscreteStateType = namedtuple("DiscreteStateType", attribs)
 
@@ -880,7 +923,40 @@ class StateMachine(LeafSystem):
                 **initial_outputs,
             )
 
-        return self.DiscreteStateType(**initial_outputs)
+        return self.DiscreteStateType(
+            **initial_outputs,
+            unsettled_time=jnp.array(0.0),
+            unsettled_loop=jnp.full(len(self._sm.states) + 1, -1, dtype=jnp.int32),
+        )
+
+    def _outputs_of(self, state):
+        """The chart's outputs held in ``state`` (its discrete state also
+        carries the record of a chain that did not settle)."""
+        return {k: getattr(state.discrete_state, k) for k in self._output_names}
+
+    def _settled(self, state):
+        """False once a chain of transitions did not settle (zero-crossing)."""
+        return state.discrete_state.unsettled_loop[0] < 0
+
+    def _record_unsettled(self, state, unsettled, ring, n, time):
+        """The fields of ``UNSETTLED_FIELDS`` after a chain that started at
+        ``time``: unchanged if it settled, else the time and the states it
+        last entered.  On concrete values (no tracing) it raises at once."""
+        if not isinstance(unsettled, jax.core.Tracer):
+            self._report_unsettled(unsettled, ring, n, time)
+        xd = state.discrete_state
+        return {
+            "unsettled_time": npa.where(
+                unsettled,
+                npa.asarray(time, dtype=xd.unsettled_time.dtype),
+                xd.unsettled_time,
+            ),
+            "unsettled_loop": npa.where(
+                unsettled,
+                npa.asarray(ring, dtype=xd.unsettled_loop.dtype),
+                xd.unsettled_loop,
+            ),
+        }
 
     def _filter_locals(self, local_env):
         # remove any bindings from locals that are not outputs.
@@ -1041,11 +1117,21 @@ class StateMachine(LeafSystem):
         mode, outs, ring, n, k = carry
         return mode, dict(zip(names, outs)), ring, n, k < n_exits
 
-    def _raise_if_unsettled(self, unsettled, ring, n, time):
-        if isinstance(unsettled, jax.core.Tracer):
-            jax.debug.callback(self._report_unsettled, unsettled, ring, n, time)
+    def _raise_recorded(self, unsettled_time, unsettled_loop):
+        """Raise for the record a run left in this chart's state, if any.
+
+        Host side after the run; under an outer jit or vmap, where the record
+        is traced, through ``jax.debug.callback`` outside the compiled kernel.
+        """
+        unsettled = unsettled_loop[..., 0] >= 0
+        # A chain that did not settle took every transition it was allowed.
+        n = MAX_TRANSITIONS_PER_INSTANT
+        if isinstance(unsettled_loop, jax.core.Tracer):
+            jax.debug.callback(
+                self._report_unsettled, unsettled, unsettled_loop, n, unsettled_time
+            )
         else:
-            self._report_unsettled(unsettled, ring, n, time)
+            self._report_unsettled(unsettled, unsettled_loop, n, unsettled_time)
 
     def _report_unsettled(self, unsettled, ring, n, time):
         """Raise the error for a chain of transitions that does not settle.
