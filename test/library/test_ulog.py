@@ -434,6 +434,32 @@ def test_mapped_signals_use_the_log_start_as_time_origin(ds):
     assert "acc1_x" not in mapped.units
 
 
+def test_units_stated_with_the_signal_map_reach_the_dataset_units(flight_log, ds):
+    from jaxonomy.framework.units import Unit, meter, parse_unit
+
+    units = {"pos_x": "m", "acc1_x": "m/s^2"}
+    mapped = lib.read_ulog(flight_log, signal_map=SIGNAL_MAP, units=units)
+    # As SimulationResults.units has them: a Unit, keyed by signal name.
+    assert isinstance(mapped.units["pos_x"], Unit) and mapped.units["pos_x"] == meter
+    assert mapped.units["acc1_x"] == parse_unit("m/s**2")
+    assert mapped.signal("pos_x").unit == meter
+    assert "u" not in mapped.units  # stated for no one
+    assert mapped.units["vehicle_local_position.timestamp"] == "us"
+    later = ds.with_signal_map(SIGNAL_MAP, units=units)
+    assert later.units["pos_x"] == meter and later.units["acc1_x"] == mapped.units["acc1_x"]
+
+
+def test_a_stated_unit_names_a_mapped_signal_and_parses(ds):
+    with pytest.raises(KeyError, match=r"pos_y.*pos_x"):
+        ds.with_signal_map(SIGNAL_MAP, units={"pos_y": "m"})
+    with pytest.raises(ValueError, match="pos_x.*blorp"):
+        ds.with_signal_map(SIGNAL_MAP, units={"pos_x": "blorp"})
+    t_map = {"t": ("actuator_input", "timestamp")}
+    with pytest.raises(ValueError, match="'t'.*us"):
+        ds.with_signal_map(t_map, units={"t": "s"})
+    assert ds.with_signal_map(t_map, units={"t": "us"}).units["t"] == "us"
+
+
 def test_signal_map_names_a_missing_field_or_bad_entry(ds):
     with pytest.raises(KeyError, match=r"no field 'y'.*'vx'"):
         ds.with_signal_map({"pos_y": ("vehicle_local_position", "y")})

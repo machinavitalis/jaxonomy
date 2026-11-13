@@ -34,7 +34,8 @@ All timestamps, the header's start time included, come from the logger's
 one clock, so every topic and instance shares that time base. The format
 states no other unit: ``timestamp`` is in microseconds and dropout durations
 in milliseconds (returned here in nanoseconds). Field names carry no unit
-the format defines and none is inferred from naming conventions.
+the format defines and none is inferred from naming conventions; the user
+states one per mapped signal (``units=`` next to ``signal_map=``).
 """
 
 from __future__ import annotations
@@ -126,14 +127,19 @@ class ULogParameterChange(NamedTuple):
 
 
 class ULogSignal(NamedTuple):
-    """One mapped model signal: its samples and where they come from."""
+    """One mapped model signal: its samples and where they come from.
+
+    ``unit`` is the unit the format states for the field (``"us"`` for a
+    ``timestamp``), else the :class:`~jaxonomy.framework.units.Unit` stated
+    with the signal map, else ``None``.
+    """
 
     time_ns: np.ndarray
     values: np.ndarray
     topic: str
     field: str
     instance: int
-    unit: Optional[str]
+    unit: Optional[Any]
 
 
 class ULogTopic:
@@ -191,7 +197,10 @@ class ULogDataset:
             nanoseconds on the logger's clock.
         topics: ``{(name, instance): ULogTopic}``; see :meth:`topic`.
         units: ``{"<topic>.timestamp": "us"}`` for every topic, plus each
-            mapped signal whose field has a unit the format states.
+            mapped signal whose field has a unit the format states, or that
+            was stated with the signal map (a
+            :class:`~jaxonomy.framework.units.Unit`, as in
+            ``SimulationResults.units``).
         info: ``I`` messages by key (``char[n]`` as ``str``, numbers as
             Python scalars, arrays as NumPy arrays, other types as bytes).
         info_multiple: ``M`` messages by key, a list of values per message
@@ -253,7 +262,9 @@ class ULogDataset:
     # Signals the user maps from topic fields
     # ------------------------------------------------------------------
 
-    def with_signal_map(self, signal_map: dict) -> "ULogDataset":
+    def with_signal_map(
+        self, signal_map: dict, units: Optional[dict] = None
+    ) -> "ULogDataset":
         """A copy of this dataset (sharing its topics) with ``signal_map``.
 
         ``signal_map`` maps a model signal name to ``(topic, field)`` or
@@ -261,10 +272,23 @@ class ULogDataset:
         (``"x"``, ``"q[0]"``, ``"esc[1].rpm"``) and ``instance`` defaults
         to 0. Values become float64. Samples with equal timestamps keep the
         last one; a timestamp going backwards raises :class:`ULogError`.
+
+        ``units`` maps some of those signals to the unit their values are in
+        (``"m"``, ``"m/s^2"``, or a :class:`~jaxonomy.framework.units.Unit`),
+        which the log itself does not record; :attr:`units` then has it. A
+        field whose unit the format states keeps that one.
         """
+        signal_map = dict(signal_map)
+        units = dict(units or {})
+        unknown = [name for name in units if name not in signal_map]
+        if unknown:
+            raise KeyError(
+                f"units are given for {unknown}, which the signal map does not "
+                f"name; it maps {list(signal_map)}"
+            )
         signals = {}
         normalized = {}
-        for name, spec in dict(signal_map).items():
+        for name, spec in signal_map.items():
             if not isinstance(spec, (tuple, list)) or len(spec) not in (2, 3):
                 raise TypeError(
                     f"signal {name!r}: expected (topic, field) or (topic, field, "
@@ -272,7 +296,10 @@ class ULogDataset:
                 )
             topic_name, field = spec[0], spec[1]
             instance = int(spec[2]) if len(spec) == 3 else 0
-            signals[name] = self._extract_signal(name, topic_name, field, instance)
+            signal = self._extract_signal(name, topic_name, field, instance)
+            if name in units:
+                signal = signal._replace(unit=_stated_unit(signal, name, units[name]))
+            signals[name] = signal
             normalized[name] = (topic_name, field, instance)
         mapped = ULogDataset(**self.__dict__)
         mapped.signal_map = normalized
@@ -406,10 +433,29 @@ class ULogDataset:
         )
 
 
+def _stated_unit(signal, name, spec):
+    """The unit ``spec`` stated for mapped signal ``name``, as a ``Unit``."""
+    from ..framework.units import Unit, parse_unit
+
+    try:
+        unit = spec if isinstance(spec, Unit) else parse_unit(spec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"signal {name!r}: unit {spec!r} is not a unit: {exc}") from exc
+    if signal.unit is not None:
+        if unit != parse_unit(signal.unit):
+            raise ValueError(
+                f"signal {name!r}: the log states {signal.field!r} in "
+                f"{signal.unit!r}, not {spec!r}"
+            )
+        return signal.unit
+    return unit
+
+
 def read_ulog(
     source: Union[str, os.PathLike, bytes, bytearray, memoryview],
     signal_map: Optional[dict] = None,
     *,
+    units: Optional[dict] = None,
     allow_truncated: bool = False,
 ) -> ULogDataset:
     """Read a PX4 ULog file (a path, or its bytes) into a :class:`ULogDataset`.
@@ -417,6 +463,8 @@ def read_ulog(
     Args:
         source: path of a ``.ulg`` file, or its contents.
         signal_map: optional ``{signal: (topic, field[, instance])}``; see
+            :meth:`ULogDataset.with_signal_map`.
+        units: optional ``{signal: unit}`` for signals of ``signal_map``; see
             :meth:`ULogDataset.with_signal_map`.
         allow_truncated: a log cut short (power loss, a crash) raises
             :class:`ULogError` by default. With ``True`` the messages before
@@ -429,7 +477,9 @@ def read_ulog(
             data = f.read()
     ds = _Parser(data, allow_truncated).parse()
     if signal_map:
-        ds = ds.with_signal_map(signal_map)
+        ds = ds.with_signal_map(signal_map, units=units)
+    elif units:
+        raise ValueError("units= names signals of a signal_map; none was given")
     return ds
 
 
