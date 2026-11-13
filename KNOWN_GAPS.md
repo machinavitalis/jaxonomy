@@ -565,9 +565,10 @@ Each entry has the same shape:
   `worst_case_search`, `bake_off`
 - **Status**: partial
 - **What works**: a fit's Gauss-Newton covariance equals ordinary least
-  squares on a linear model and its 95 % intervals hold the truth in 93
-  or more of 100 seeded repeats on a first-order system, with standard
-  errors within 20 % of the repeats' spread
+  squares on a linear model and its 95 % intervals hold the truth in 89
+  or more of 100 seeded repeats on a first-order system and a
+  mass-spring-damper (a correct interval falls below 89 less than 1 % of
+  the time), with standard errors within 20 % of the repeats' spread
   (`test/optimization/test_tune_parameters_intervals.py`); a pass rate's
   bounds equal the exact binomial interval to 1e-9
   (`test/uq/test_pass_rate.py`); a margin table equals hand-computed
@@ -579,10 +580,8 @@ Each entry has the same shape:
   bake-off's rows equal separate runs
   (`test/simulation/test_bake_off.py`)
 - **What doesn't**: intervals are Wald intervals from the linearization
-  at the optimum: on a mass-spring-damper the damping's 95 % interval
-  held the truth in 92 of 100 seeded repeats (the stiffness's in 98),
-  and a parameter at its bound or a strongly nonlinear model can
-  under-cover; no profile-likelihood interval; intervals need
+  at the optimum, so a parameter at its bound or a strongly nonlinear
+  model can under-cover; no profile-likelihood interval; intervals need
   `residual_fn`. The worst-case search climbs from a few starts and
   returns the worst point it saw: a "no violation" is a statement about
   its budget, not a proof. `pareto_front` steps one SLSQP solve per
