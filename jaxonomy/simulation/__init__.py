@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 
+from .bake_off import BakeOff, bake_off
 from .batch import (
     attach_provenance_to_batch,
     BatchCostEstimate,
@@ -71,6 +72,8 @@ from .types import (
 )
 
 __all__ = [
+    "BakeOff",
+    "bake_off",
     "algebraic_row_mask",
     "attach_provenance_to_batch",
     "BatchCostEstimate",
