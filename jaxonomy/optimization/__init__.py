@@ -41,6 +41,7 @@ from .objectives import (
 from .pid_autotuning import AutoTuner
 from .training import Trainer
 from .parameter_tuning import tune_parameters, TuningResult
+from .pareto import ParetoFront, non_dominated, pareto_front
 from .implicit import implicit_solver
 
 # RLEnv requires optional heavy dependencies (flax, brax).
@@ -66,6 +67,9 @@ __all__ = [
     "AutoTuner",
     "tune_parameters",
     "TuningResult",
+    "ParetoFront",
+    "non_dominated",
+    "pareto_front",
     "implicit_solver",
     "MultiStart",
     "MultiStartResult",
