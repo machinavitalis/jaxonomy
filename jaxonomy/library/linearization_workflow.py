@@ -44,6 +44,8 @@ __all__ = [
     "bode_data",
     "findop",
     "estimate_frequency_response",
+    "FrequencyResponseComparison",
+    "compare_frequency_response",
     "pole_zero_map",
     "step_response",
     "impulse_response",
@@ -69,12 +71,19 @@ class FrequencyResponse:
         magnitudes: ``|G(jω)|``, shape ``(K, n_outputs, n_inputs)``.
         phases: Phase ``arg G(jω)`` in radians, shape
             ``(K, n_outputs, n_inputs)``.
+        coherence: For an estimate (:func:`estimate_frequency_response`),
+            the magnitude-squared coherence ``|Sxy|² / (Sxx Syy)`` at each
+            frequency, shape ``(K,)``: 1 where the output is a linear
+            response to the input, lower where noise or a nonlinearity adds
+            output the input does not explain.  ``None`` for a model's
+            response.
     """
 
     omegas: Any  # jax.Array, shape (K,)
     response: Any  # complex jax.Array, shape (K, p, m)
     magnitudes: Any  # real jax.Array, shape (K, p, m)
     phases: Any  # real jax.Array, shape (K, p, m)
+    coherence: Any = None  # real array, shape (K,), estimates only
 
 
 def _ensure_2d(M, n_rows, n_cols):
@@ -529,6 +538,7 @@ def estimate_frequency_response(
     coherence_floor: float = 1e-12,
     n_segments: int = 8,
     segment_overlap: float = 0.5,
+    sample_interval: Optional[float] = None,
 ) -> FrequencyResponse:
     """Empirically estimate the SISO transfer function of ``diagram``.
 
@@ -566,7 +576,9 @@ def estimate_frequency_response(
             caller should keep ``freq_grid`` inside that band.
         options: Optional :class:`SimulatorOptions`.  ``recorded_signals``
             is overridden internally; everything else (rtol, atol, solver,
-            etc.) is honoured.
+            etc.) is honoured.  ``buffer_length`` plays no part: the signals
+            are recorded on a fixed grid (``sample_interval``), whatever
+            steps the solver takes.
         recorded_signals_extra: Optional ``dict[str, OutputPort]`` of
             additional signals to record alongside the input/output
             (useful for debugging / plotting).  Not used by the estimator
@@ -585,12 +597,21 @@ def estimate_frequency_response(
             chirp/PRBS excitations.
         segment_overlap: Fractional overlap between consecutive segments
             (Welch's method), in ``[0, 1)``.  Default 0.5 (50%).
+        sample_interval: Spacing (s) of the uniform grid the input and
+            output are recorded on, from the solver's continuous extension
+            (``ResultsMode.fixed_interval``), rounded to whole nanoseconds.
+            Defaults to ``options.max_major_step_length`` when set, else to
+            ``1 / (20 · max(freq_grid))``.  Keep ``1/(2·sample_interval)``
+            above every frequency the excitation carries, or that content
+            aliases into the band.
 
     Returns:
         :class:`FrequencyResponse` with ``omegas = 2π·freq_grid``, complex
-        ``response`` of shape ``(K, 1, 1)``, and corresponding
-        ``magnitudes`` and ``phases``.  Drop-in compatible with
-        :func:`bode_data`.
+        ``response`` of shape ``(K, 1, 1)``, the corresponding
+        ``magnitudes`` and ``phases``, and the ``coherence`` at each
+        frequency.  Drop-in compatible with :func:`bode_data`; see
+        :func:`compare_frequency_response` to check it against a linear
+        model.
 
     Notes:
         * The implementation is intentionally pure-NumPy on the
@@ -609,40 +630,44 @@ def estimate_frequency_response(
     # Lazy import to avoid a top-level circular dependency between
     # ``jaxonomy.library`` and ``jaxonomy.simulation``.
     from jaxonomy.simulation import simulate
-    from jaxonomy.simulation.types import SimulatorOptions
+    from jaxonomy.simulation.types import ResultsMode, ResultsOptions
 
     recorded = {"_fre_in": input_port, "_fre_out": output_port}
     if recorded_signals_extra:
         # Rename collisions are caller-error; just merge.
         recorded.update(recorded_signals_extra)
 
-    # Auto-bump ``buffer_length`` when the user requests a fine
-    # ``max_major_step_length`` but supplies a fixed buffer too small
-    # for the recording — otherwise the recorded time series gets
-    # truncated to the buffer tail and the FFT sees almost no data.
-    # ``buffer_length=None`` (post-T-002b auto-size default) is honoured
-    # by ``_check_options`` downstream, so no bump is needed in that case.
-    if options is not None and options.max_major_step_length is not None:
-        t0, tf = float(t_span[0]), float(t_span[1])
-        needed = int(np.ceil((tf - t0) / float(options.max_major_step_length))) + 8
-        current = options.buffer_length
-        if current is not None and current < needed:
-            # Replace the dataclass with an updated copy so we don't
-            # mutate the caller's options object.
-            import dataclasses as _dc
-            options = _dc.replace(options, buffer_length=needed)
+    freq_grid = np.asarray(freq_grid, dtype=np.float64).ravel()
+    # A fixed recording grid: one row per instant, however many steps the
+    # adaptive solver takes, so no buffer can fill and decimate the record.
+    if sample_interval is None:
+        step = getattr(options, "max_major_step_length", None)
+        f_max = float(np.max(np.abs(freq_grid), initial=0.0))
+        if step is not None:
+            sample_interval = float(step)
+        elif f_max > 0.0:
+            sample_interval = 1.0 / (20.0 * f_max)
+        else:
+            sample_interval = (float(t_span[1]) - float(t_span[0])) / 1000.0
+    sample_interval = max(round(float(sample_interval) * 1e9), 1) / 1e9
 
     results = simulate(
         diagram,
         ctx,
         t_span=t_span,
         options=options,
+        results_options=ResultsOptions(
+            mode=ResultsMode.fixed_interval,
+            fixed_results_interval=sample_interval,
+        ),
         recorded_signals=recorded,
     )
 
     t = np.asarray(results.time)
-    u_raw = np.asarray(results.outputs["_fre_in"])
-    y_raw = np.asarray(results.outputs["_fre_out"])
+    reached = np.isfinite(t)  # instants after an early stop are never reached
+    t = t[reached]
+    u_raw = np.asarray(results.outputs["_fre_in"])[reached]
+    y_raw = np.asarray(results.outputs["_fre_out"])[reached]
 
     # Coerce vector-valued single-channel outputs to scalar-per-sample.
     if u_raw.ndim > 1:
@@ -667,7 +692,8 @@ def estimate_frequency_response(
     if t.size < 4:
         raise ValueError(
             "estimate_frequency_response(): need at least 4 samples; got "
-            f"{t.size}.  Lengthen ``t_span`` or relax ``max_major_step_length``."
+            f"{t.size} at sample_interval={sample_interval!r} s.  Lengthen "
+            "``t_span`` or pass a smaller ``sample_interval``."
         )
 
     # Resample to a uniform grid so np.fft.rfft is correct.
@@ -729,6 +755,7 @@ def estimate_frequency_response(
 
     n_freqs = seg_len // 2 + 1
     Sxx_acc = np.zeros(n_freqs, dtype=np.float64)
+    Syy_acc = np.zeros(n_freqs, dtype=np.float64)
     Sxy_acc = np.zeros(n_freqs, dtype=np.complex128)
 
     for s in starts:
@@ -737,9 +764,11 @@ def estimate_frequency_response(
         U = np.fft.rfft(u_seg)
         Y = np.fft.rfft(y_seg)
         Sxx_acc += (U.conj() * U).real
+        Syy_acc += (Y.conj() * Y).real
         Sxy_acc += U.conj() * Y
 
     Sxx_acc /= len(starts)
+    Syy_acc /= len(starts)
     Sxy_acc /= len(starts)
     freqs = np.fft.rfftfreq(seg_len, d=dt)
 
@@ -750,8 +779,6 @@ def estimate_frequency_response(
     # smooth Sxx and Sxy with a small box (or Hann) kernel along
     # frequency, then take the ratio.  This is the H1 estimator from
     # the system-ID literature.
-    freq_grid = np.asarray(freq_grid, dtype=np.float64).ravel()
-
     # Choose smoothing kernel half-width.  We want the smoothing window
     # to be much narrower than the spacing between user-requested target
     # frequencies (so we don't mush them together).  A safe heuristic:
@@ -769,6 +796,7 @@ def estimate_frequency_response(
 
     # Same convolution length via 'same' mode.
     Sxx_smooth = np.convolve(Sxx_acc, kernel, mode="same")
+    Syy_smooth = np.convolve(Syy_acc, kernel, mode="same")
     # Smooth real and imaginary of Sxy independently to keep it complex.
     Sxy_smooth = (
         np.convolve(Sxy_acc.real, kernel, mode="same")
@@ -778,6 +806,13 @@ def estimate_frequency_response(
     safe = Sxx_smooth > coherence_floor
     G_emp = np.zeros_like(Sxy_smooth, dtype=np.complex128)
     G_emp[safe] = Sxy_smooth[safe] / Sxx_smooth[safe]
+    # Magnitude-squared coherence over the same averages (segments, then
+    # the smoothing kernel): with one segment it is the smoothing that gives
+    # it meaning, as it would be 1 bin by bin.
+    gamma2 = np.zeros(Sxx_smooth.shape, dtype=np.float64)
+    ok = safe & (Syy_smooth > 0.0)
+    gamma2[ok] = np.abs(Sxy_smooth[ok]) ** 2 / (Sxx_smooth[ok] * Syy_smooth[ok])
+    coherence = np.clip(np.interp(freq_grid, freqs, gamma2), 0.0, 1.0)
 
     if not np.any(safe):
         G_grid = np.zeros(freq_grid.size, dtype=np.complex128)
@@ -802,6 +837,123 @@ def estimate_frequency_response(
         response=npa.asarray(response),
         magnitudes=npa.asarray(magnitudes),
         phases=npa.asarray(phases),
+        coherence=npa.asarray(coherence),
+    )
+
+
+@dataclass(frozen=True)
+class FrequencyResponseComparison:
+    """An estimated frequency response checked against a linear model; see
+    :func:`compare_frequency_response`.  Arrays have one entry per frequency.
+
+    Attributes:
+        omegas: Angular frequencies (rad/s).
+        gain_error_db: ``20 log10 |estimate / model|``.
+        phase_error_deg: ``angle(estimate / model)`` in degrees, in
+            ``[-180, 180]``.
+        coherence: The estimate's coherence (ones when it carries none).
+        flagged: The estimate and the model disagree by more than
+            ``gain_tol_db`` or ``phase_tol_deg`` while the coherence is at
+            least ``min_coherence``: the output there is a consistent
+            response to the input that the model does not describe (a
+            nonlinearity, such as a saturation the excitation reaches), not
+            noise.
+        low_coherence: The coherence is below ``min_coherence``: noise (or
+            output the input does not explain) leaves the estimate there
+            unfit to judge the model, so it is never flagged.
+        gain_tol_db, phase_tol_deg, min_coherence: The tolerances applied.
+    """
+
+    omegas: Any
+    gain_error_db: Any
+    phase_error_deg: Any
+    coherence: Any
+    flagged: Any
+    low_coherence: Any
+    gain_tol_db: float
+    phase_tol_deg: float
+    min_coherence: float
+
+
+def compare_frequency_response(
+    estimate: FrequencyResponse,
+    model,
+    *,
+    gain_tol_db: float = 1.0,
+    phase_tol_deg: float = 5.0,
+    min_coherence: float = 0.9,
+) -> FrequencyResponseComparison:
+    """Flag the frequencies where an estimated response departs from a model.
+
+    Typically ``estimate`` comes from :func:`estimate_frequency_response`
+    and ``model`` is the :func:`linearize` result at the operating point the
+    excitation is centred on.  Where the two agree, the linear model holds
+    for that excitation; where they disagree with high coherence, the plant
+    responds consistently but not as the model says (the excitation drives
+    a nonlinearity); where the coherence is low, the estimate is noise-bound
+    and no verdict is given.
+
+    Args:
+        estimate: A SISO :class:`FrequencyResponse`; its ``coherence`` is
+            used when present.
+        model: A SISO :class:`LinearizedSystem`, evaluated at
+            ``estimate.omegas`` with :func:`frequency_response`, or a SISO
+            :class:`FrequencyResponse` at those frequencies.
+        gain_tol_db: Largest gain difference (dB) still counted as agreement.
+        phase_tol_deg: Largest phase difference (degrees) still counted as
+            agreement.
+        min_coherence: Coherence from which a disagreement is flagged.
+
+    Returns:
+        :class:`FrequencyResponseComparison`.
+
+    Host-side (NumPy arrays out), like :func:`estimate_frequency_response`.
+    """
+    def _siso(fr, what):
+        g = np.asarray(fr.response)
+        if g.ndim == 3:
+            if g.shape[1:] != (1, 1):
+                raise ValueError(
+                    f"compare_frequency_response: the {what} must be SISO; got "
+                    f"a response of shape {g.shape}."
+                )
+            g = g[:, 0, 0]
+        return g.astype(complex)
+
+    omegas = np.asarray(estimate.omegas, dtype=float).ravel()
+    est = _siso(estimate, "estimate")
+    if isinstance(model, FrequencyResponse):
+        if not np.allclose(np.asarray(model.omegas, dtype=float).ravel(), omegas):
+            raise ValueError(
+                "compare_frequency_response: the model's response is at other "
+                "frequencies than the estimate; pass the LinearizedSystem, or "
+                "evaluate it at estimate.omegas."
+            )
+        ref = _siso(model, "model")
+    else:
+        ref = _siso(frequency_response(model, omegas), "model")
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = est / ref
+        gain_error_db = 20.0 * np.log10(np.abs(ratio))
+    phase_error_deg = np.degrees(np.angle(ratio))
+    if estimate.coherence is None:
+        coherence = np.ones(omegas.shape)
+    else:
+        coherence = np.asarray(estimate.coherence, dtype=float).ravel()
+    low = coherence < min_coherence
+    disagree = (np.abs(gain_error_db) > gain_tol_db) | (
+        np.abs(phase_error_deg) > phase_tol_deg
+    )
+    return FrequencyResponseComparison(
+        omegas=omegas,
+        gain_error_db=gain_error_db,
+        phase_error_deg=phase_error_deg,
+        coherence=coherence,
+        flagged=disagree & ~low,
+        low_coherence=low,
+        gain_tol_db=float(gain_tol_db),
+        phase_tol_deg=float(phase_tol_deg),
+        min_coherence=float(min_coherence),
     )
 
 

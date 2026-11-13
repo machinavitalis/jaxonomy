@@ -175,11 +175,13 @@ from .neural_dae import add_neural_correction, NeuralDAEBlock
 from .feedforward import ModelInverseFeedforward, SmoothTrajectory
 from .linearization_workflow import (
     FrequencyResponse,
+    FrequencyResponseComparison,
     LoopMargins,
     OperatingPoint,
     StepMetrics,
     bandwidth,
     bode_data,
+    compare_frequency_response,
     discretize,
     estimate_frequency_response,
     findop,
@@ -559,6 +561,8 @@ __all__ = [
     "OperatingPoint",
     "bode_data",
     "estimate_frequency_response",
+    "FrequencyResponseComparison",
+    "compare_frequency_response",
     "findop",
     "frequency_response",
     "impulse_response",
