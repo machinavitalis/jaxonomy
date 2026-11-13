@@ -1313,12 +1313,15 @@ class StateMachine(LeafSystem):
             else:
                 # TODO: implement jax.custom_jvp to raise useful error when trying
                 # to differentiate when accelerate_with_jax is False
+                # Guards and actions run on one member's concrete values, so
+                # a vmapped batch calls them member by member.
                 new_state, new_outputs = jax.pure_callback(
                     self._numpy_callback,
                     result_shape_dtypes,
                     actv_state,
                     inputs,
                     outputs,
+                    vmap_method="sequential",
                 )
 
         outputs_dict = {k: v for k, v in zip(self._output_names, new_outputs)}

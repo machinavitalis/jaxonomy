@@ -323,6 +323,48 @@ def test_chained_action_is_differentiable():
     assert float(jax.grad(final_y)(jnp.array(2.0))) == pytest.approx(3.0)
 
 
+@pytest.mark.parametrize("accelerate_with_jax", [False, True])
+def test_periodic_chart_in_a_vmapped_batch_matches_single_runs(accelerate_with_jax):
+    edges = [(0, 1, _u_high), (1, 2, lambda u, n, y: u > 1.5)]
+    chart = StateMachine(
+        sm_data=_registry_chart(3, edges)._sm,
+        inputs=["u"],
+        outputs=["n", "y"],
+        dt=0.1,
+        time_mode="discrete",
+        name="chart",
+        accelerate_with_jax=accelerate_with_jax,
+    )
+    b = jaxonomy.DiagramBuilder()
+    u = b.add(library.Step(start_value=0.0, end_value=2.0, step_time=1.0, name="u"))
+    b.add(chart)
+    b.connect(u.output_ports[0], chart.input_ports[0])
+    d = b.build()
+    values = [0.5, 1.0, 2.0]
+    batch = jaxonomy.simulate_batch(
+        d,
+        t_span=(0.0, 2.0),
+        param_batches={"u.end_value": jnp.array(values)},
+        options=SimulatorOptions(math_backend="jax", max_major_steps=100),
+        recorded_signals={"y": chart.output_ports[1]},
+        use_vmap=True,
+    )
+    assert batch.used_vmap
+    for i, value in enumerate(values):
+        copy = d.with_parameters({"u.end_value": value})
+        single = jaxonomy.simulate(
+            copy,
+            copy.create_context(),
+            (0.0, 2.0),
+            recorded_signals={"y": copy["chart"].output_ports[1]},
+        )
+        np.testing.assert_array_equal(np.asarray(batch.time), np.asarray(single.time))
+        np.testing.assert_array_equal(
+            np.asarray(batch.outputs["y"])[i], np.asarray(single.outputs["y"])
+        )
+    assert list(np.asarray(batch.outputs["y"])[:, -1]) == [0.0, 1.0, 2.0]
+
+
 def _chart_with_gain():
     b = jaxonomy.DiagramBuilder()
     ramp = b.add(library.Ramp(start_value=0.0, slope=1.0, start_time=0.0, name="u"))
