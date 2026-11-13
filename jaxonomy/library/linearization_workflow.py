@@ -13,9 +13,11 @@ This module ships small, decoupled helpers that sit on top of the existing
   inside ``jaxonomy``).
 * :func:`findop` — a Newton-iteration operating-point solver that finds a
   continuous state ``x*`` such that ``ẋ(x*, u₀) = 0`` for a fixed input ``u₀``
-  taken from the supplied ``base_context``.  Built on ``jax.jacrev`` and
+  taken from the supplied ``base_context``, or the state and free inputs
+  that hold outputs at targets.  Built on ``jax.jacrev`` and
   ``npa.linalg.solve`` so the residual remains differentiable through the
-  initial guess and through model parameters.
+  initial guess and through model parameters, and traceable, so
+  ``jax.vmap`` trims a grid of operating points.
 * :func:`estimate_frequency_response` (T-109 followup-fre) — empirical
   transfer-function estimation by simulating the diagram with an excitation
   signal (chirp / PRBS / band-limited noise) on a chosen input port and
@@ -260,16 +262,24 @@ def _residual_fn(system, base_context, input_port):
 class OperatingPoint:
     """Result of :func:`findop`.
 
+    A pytree: ``jax.vmap`` over :func:`findop` returns one OperatingPoint
+    whose fields carry the grid axis first.
+
     Attributes:
         x: Equilibrium continuous state.
-        u: Input value held fixed during the search (taken from
-            ``base_context`` at call time).
-        residual_norm: Final ``‖ẋ(x*, u)‖_∞`` after Newton iterations.
+        u: Value of ``input_port`` at the operating point: the value held
+            fixed during the search (taken from ``base_context`` at call
+            time), or the solved value when the port is one of the
+            ``free_inputs``.
+        residual_norm: Final ``‖ẋ(x*, u)‖_∞`` after Newton iterations (with
+            ``output_targets``, the output errors count too).
         converged: True if ``residual_norm`` met ``tol`` within
             ``max_iter`` steps.
         iterations: Number of Newton iterations actually executed.
         residual: The final residual vector (scaled like ``residual_norm``),
             every entry of it: what ``converged=False`` could not meet.
+        inputs: The solved value of each of ``free_inputs``, in their order
+            (empty without them).
     """
 
     x: Any
@@ -278,6 +288,18 @@ class OperatingPoint:
     converged: bool
     iterations: int
     residual: Any = None
+    inputs: tuple = ()
+
+
+jax.tree_util.register_pytree_node(
+    OperatingPoint,
+    lambda op: (
+        (op.x, op.u, op.residual_norm, op.converged, op.iterations,
+         op.residual, tuple(op.inputs)),
+        None,
+    ),
+    lambda _, children: OperatingPoint(*children),
+)
 
 
 def findop(
@@ -293,6 +315,8 @@ def findop(
     residual_fn=None,
     residual_scaling=None,
     scaling_eps: float = 1e-8,
+    output_targets=None,
+    free_inputs=None,
 ) -> OperatingPoint:
     """Find a continuous-state operating point ``x*`` such that ``ẋ(x*, u₀) ≈ 0``.
 
@@ -303,6 +327,20 @@ def findop(
     regularisation so singular Jacobians degrade to a least-squares step
     instead of NaN.
 
+    To trim to an output instead of at a fixed input, name the outputs to
+    hold (``output_targets``) and the inputs to solve for (``free_inputs``):
+    the unknowns are then the state and those inputs, and the residual is
+    ``ẋ`` followed by each output's error.  For example, the voltage that
+    holds a motor at 40 rad/s::
+
+        op = findop(motor, ctx, output_targets={motor.output_ports[0]: 40.0},
+                    free_inputs=motor.input_ports[0])
+        op.u, op.x   # the voltage, and the current and speed it holds
+
+    ``findop`` is traceable: ``jax.vmap`` over targets, initial guesses or
+    parameters trims a whole grid in one call (and ``linearize(...,
+    input_value=op.u)`` gives the family of linear models at those trims).
+
     Args:
         system: The system whose equilibrium is sought.
         base_context: A context that supplies the initial state, parameter
@@ -311,7 +349,8 @@ def findop(
             ``base_context.continuous_state``.
         input_port: Input port to read ``u₀`` from.  Defaults to
             ``system.input_ports[0]`` (errors if ``system`` has multiple
-            inputs and none is specified).
+            inputs and none is specified, unless ``free_inputs`` is given:
+            then the first of them).
         tol: Stop when ``max(|scaled residual|) < tol`` over the solved-for
             components (equals ``max(|ẋ|)`` when ``residual_scaling`` is off).
         max_iter: Hard cap on Newton iterations.
@@ -328,11 +367,12 @@ def findop(
             convergence.  ``None`` (default) solves the full state.
         residual_fn: Optional ``(x) -> residual_vector`` overriding the default
             ``ẋ(x, u₀)`` — e.g. to add a custom equilibrium condition or drop
-            terms.  Receives the full state ``x``.  An output with one entry
-            per state component is masked / scaled like the default residual;
-            any other length is used whole, solved in the least-squares sense
-            when it has more entries than unknowns, and ``converged`` then
-            requires every entry within ``tol``.
+            terms.  Receives the full state ``x``, and is evaluated with the
+            free inputs fixed at their current values.  An output with one
+            entry per state component is masked / scaled like the default
+            residual; any other length is used whole, solved in the
+            least-squares sense when it has more entries than unknowns, and
+            ``converged`` then requires every entry within ``tol``.
         residual_scaling: Optional per-component residual weighting to put
             disparate units on a common footing (cf. MATLAB ``findop``'s
             ``XScaling`` / ``YScaling``) — e.g. a chassis residual in ``m/s²``
@@ -340,10 +380,18 @@ def findop(
             ``None`` (no scaling), ``"auto"`` (component ``i`` scaled by
             ``1/max(|rᵢ(x₀)|, scaling_eps)`` so each starts at order 1), or an
             explicit array (full-state length, or solved-subset length when
-            ``axis_mask`` is given).  Applied to the Newton step *and* the
-            convergence test; ``residual_norm`` is then reported in scaled
-            units.
+            ``axis_mask`` is given, then one entry per output-target
+            element).  Applied to the Newton step *and* the convergence test;
+            ``residual_norm`` is then reported in scaled units.
         scaling_eps: Floor for the ``"auto"`` scaling denominator.
+        output_targets: Optional ``{output_port: target}``: hold each output
+            at its target (a scalar or an array of the port's shape).
+        free_inputs: Optional input port, sequence of ports, or
+            ``{input_port: initial_guess}``, solved for along with the state.
+            Without a guess a port starts from its value in
+            ``base_context``.  As many free input elements as output-target
+            elements make a square problem; otherwise it is solved in the
+            least-squares sense.
 
     Returns:
         :class:`OperatingPoint` carrying the equilibrium state and convergence
@@ -351,7 +399,12 @@ def findop(
         Diagram, the list of per-block states, so ``context.with_continuous_state
         (op.x)`` works (held components carry their initial values when
         ``axis_mask`` is used).  ``axis_mask`` indexes the flattened state, in
-        the order of ``jax.flatten_util.ravel_pytree``.
+        the order of ``jax.flatten_util.ravel_pytree``.  Called eagerly,
+        ``residual_norm``, ``converged`` and ``iterations`` are Python
+        scalars; under a JAX transformation they are arrays.
+
+    Every input port of ``system`` is left fixed (to the same value) or not
+    fixed, as it was on entry, also when the search raises.
 
     Notes:
         The returned ``x`` is a JAX array, so the residual function used here
@@ -367,33 +420,61 @@ def findop(
         take the final state (optionally asserting ``max(|ẋ|)`` is small
         there).  Use that when ``findop`` reports ``converged=False``.
     """
+    from .linear_system import _restore_input_ports
+
+    with _restore_input_ports(system):
+        return _findop(
+            system, base_context, initial_guess, input_port, tol, max_iter,
+            damping, axis_mask, residual_fn, residual_scaling, scaling_eps,
+            output_targets, free_inputs,
+        )
+
+
+def _findop(
+    system, base_context, initial_guess, input_port, tol, max_iter, damping,
+    axis_mask, residual_fn, residual_scaling, scaling_eps, output_targets,
+    free_inputs,
+):
+    from jax.flatten_util import ravel_pytree
+
+    # Free inputs and their starting values, read before any evaluation
+    # fixes (and then unfixes) a port.
+    if free_inputs is None:
+        free_inputs = {}
+    elif isinstance(free_inputs, dict):
+        free_inputs = dict(free_inputs)
+    elif isinstance(free_inputs, (list, tuple)):
+        free_inputs = {port: None for port in free_inputs}
+    else:
+        free_inputs = {free_inputs: None}
+    free_ports = list(free_inputs)
+    u_free0 = [
+        jnp.asarray(port.eval(base_context) if guess is None else guess, dtype=float)
+        for port, guess in free_inputs.items()
+    ]
+
     if input_port is None:
-        if len(system.input_ports) != 1:
+        if len(system.input_ports) == 1:
+            input_port = system.input_ports[0]
+        elif free_ports:
+            input_port = free_ports[0]
+        else:
             raise ValueError(
                 "findop(): system has multiple input ports — pass "
                 "input_port=... explicitly."
             )
-        input_port = system.input_ports[0]
-
-    # Snapshot the caller's fixed-port state *before* any residual
-    # evaluation: every residual call wraps eval_time_derivatives in
-    # ``with input_port.fixed(u0)``, whose exit unfixes the port, so reading
-    # ``is_fixed`` after the first evaluation always sees False and the
-    # restore at the end would never run.
-    restore_fixed_val = bool(getattr(input_port, "is_fixed", False))
-
-    default_residual, u0 = _residual_fn(system, base_context, input_port)
-    residual = residual_fn if residual_fn is not None else default_residual
+    input_is_free = any(port is input_port for port in free_ports)
+    u0 = None if input_is_free else input_port.eval(base_context)
+    targets = list((output_targets or {}).items())
 
     if initial_guess is None:
         initial_guess = base_context.continuous_state
     # A Diagram's state is a list of per-block arrays: solve on its flat form.
-    from jax.flatten_util import ravel_pytree
-
     x0_flat, unravel = ravel_pytree(
         jax.tree.map(jnp.asarray, initial_guess)
     )
     n_total = x0_flat.shape[0]
+    u0_flat, unravel_u = ravel_pytree(u_free0)
 
     # Resolve axis_mask -> integer indices of the components the Newton
     # iteration solves for.  ``None`` -> all components (legacy full solve).
@@ -414,18 +495,38 @@ def findop(
             raise ValueError("findop(): axis_mask selects no state components.")
 
     free_idx_j = jnp.asarray(free_idx)
+    n_x = free_idx.size
 
     def _full_from_z(z):
-        return unravel(x0_flat.at[free_idx_j].set(z))
+        return unravel(x0_flat.at[free_idx_j].set(z[:n_x]))
 
     def _masked_residual(z):
-        r = jnp.atleast_1d(ravel_pytree(residual(_full_from_z(z)))[0])
+        x = _full_from_z(z)
+        ctx = base_context.with_continuous_state(x)
+        held = [] if input_is_free else [(input_port, u0)]
+        values = held + list(zip(free_ports, unravel_u(z[n_x:])))
+        # Each evaluation fixes the ports it reads; findop restores them all.
+        for port, value in values:
+            port.fix_value(value)
+        try:
+            r = residual_fn(x) if residual_fn is not None else (
+                system.eval_time_derivatives(ctx)
+            )
+            errors = [
+                jnp.ravel(jnp.asarray(port.eval(ctx)) - jnp.asarray(target))
+                for port, target in targets
+            ]
+        finally:
+            for port, _ in values:
+                port.unfix()
+        r = jnp.atleast_1d(ravel_pytree(r)[0])
         # The state's own residual is masked to the solved components; a
         # residual of another length (extra equilibrium conditions) is kept
         # whole, every entry of it.
-        return r[free_idx_j] if r.shape[0] == n_total else r
+        r = r[free_idx_j] if r.shape[0] == n_total else r
+        return jnp.concatenate([r, *errors]) if errors else r
 
-    z = x0_flat[free_idx_j]
+    z = jnp.concatenate([x0_flat[free_idx_j], u0_flat])
 
     # Per-component residual scaling (applied to the solved-for subset).
     r0 = _masked_residual(z)
@@ -435,8 +536,9 @@ def findop(
         scale = 1.0 / jnp.maximum(jnp.abs(r0), scaling_eps)
     else:
         scale = jnp.asarray(residual_scaling).ravel()
-        if scale.shape[0] == n_total and free_idx.size != n_total:
-            scale = scale[free_idx_j]
+        n_extra = r0.shape[0] - n_x  # output-target entries after the state's
+        if scale.shape[0] == n_total + n_extra and n_x != n_total:
+            scale = jnp.concatenate([scale[:n_total][free_idx_j], scale[n_total:]])
         if scale.shape[0] != r0.shape[0]:
             raise ValueError(
                 f"findop(): residual_scaling has {scale.shape[0]} entries but "
@@ -446,47 +548,47 @@ def findop(
     def _scaled_residual(z):
         return _masked_residual(z) * scale
 
-    jac_fn = jax.jit(jax.jacrev(_scaled_residual))
-    res_fn = jax.jit(_scaled_residual)
+    jac_fn = jax.jacrev(_scaled_residual)
 
-    converged = False
-    iterations = 0
-    res_val = res_fn(z)
-    res_norm = float(jnp.max(jnp.abs(res_val)))
+    def _not_done(carry):
+        k, _, r = carry
+        return (k < max_iter) & ~(jnp.max(jnp.abs(r)) < tol)
 
-    for k in range(max_iter):
-        iterations = k
-        if res_norm < tol:
-            converged = True
-            break
+    def _newton_step(carry):
+        k, z, r = carry
         J = jnp.atleast_2d(jac_fn(z))
-        r = jnp.atleast_1d(res_val)
         # Damped normal-equation step: (JᵀJ + λI) Δ = Jᵀ r
         n = J.shape[1]
         JtJ = J.T @ J + damping * jnp.eye(n, dtype=J.dtype)
-        rhs = J.T @ r
-        delta = npa.linalg.solve(JtJ, rhs)
+        delta = npa.linalg.solve(JtJ, J.T @ jnp.atleast_1d(r))
         z = z - delta.reshape(z.shape)
-        res_val = res_fn(z)
-        res_norm = float(jnp.max(jnp.abs(res_val)))
-    else:
-        # Loop exhausted without break: record the post-loop iteration count.
-        iterations = max_iter
-        if res_norm < tol:
-            converged = True
+        return k + 1, z, _scaled_residual(z)
 
-    x = _full_from_z(z)
+    # A bounded while loop rather than a Python loop on ``float(residual)``:
+    # the search stays traceable, so ``jax.vmap`` trims a grid in one call.
+    iterations, z, res_val = jax.jit(
+        lambda z0: jax.lax.while_loop(
+            _not_done, _newton_step, (0, z0, _scaled_residual(z0))
+        )
+    )(z)
+    res_norm = jnp.max(jnp.abs(res_val))
+    converged = res_norm < tol
+    if not isinstance(res_norm, jax.core.Tracer):
+        res_norm, converged, iterations = (
+            float(res_norm), bool(converged), int(iterations)
+        )
 
-    if restore_fixed_val:
-        input_port.fix_value(u0)
+    u_free = tuple(unravel_u(z[n_x:]))
+    u = next((v for port, v in zip(free_ports, u_free) if port is input_port), u0)
 
     return OperatingPoint(
-        x=x,
-        u=u0,
+        x=_full_from_z(z),
+        u=u,
         residual_norm=res_norm,
         converged=converged,
         iterations=iterations,
         residual=res_val,
+        inputs=u_free,
     )
 
 

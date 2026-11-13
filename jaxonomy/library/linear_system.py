@@ -530,6 +530,56 @@ class LinearizedSystem:
             )
 
 
+# A pytree, so ``jax.vmap(lambda p: linearize(...))`` returns one
+# LinearizedSystem whose matrices carry the grid axis first (a family of
+# models; ``eigenvalues()`` then gives every member's poles).
+jax.tree_util.register_pytree_node(
+    LinearizedSystem,
+    lambda s: (
+        (s.A, s.B, s.C, s.D, s.operating_point),
+        (s.dt, tuple(sorted(s.delays.items()))),
+    ),
+    lambda aux, children: LinearizedSystem(
+        *children, dt=aux[0], delays=dict(aux[1])
+    ),
+)
+
+
+class _restore_input_ports:
+    """Put every input port of ``system`` (and of its subsystems) back as it
+    was on entry, on a normal exit or an exception: fixed to the same value,
+    or not fixed.  ``InputPort.fixed`` unfixes a port on exit whatever it was
+    before, and an exception inside a traced residual skips any restore that
+    follows it."""
+
+    def __init__(self, system):
+        self.ports = []
+        todo = [system]
+        while todo:
+            sys_ = todo.pop()
+            self.ports.extend(sys_.input_ports)
+            todo.extend(getattr(sys_, "nodes", ()))
+
+    def __enter__(self):
+        self.saved = [
+            (p, p.is_fixed, p._callback, p.default_value, p.prerequisites_of_calc)
+            for p in self.ports
+        ]
+        return self
+
+    def __exit__(self, *exc):
+        for port, was_fixed, callback, default, prereqs in self.saved:
+            if not was_fixed:
+                if port.is_fixed:
+                    port.unfix()
+                continue
+            port._callback = callback
+            port.default_value = default
+            port.prerequisites_of_calc = prereqs
+            port.is_fixed = True
+        return False
+
+
 def linearize(
     system,
     base_context,
@@ -539,8 +589,18 @@ def linearize(
     output_port = None,
     *,
     pade_order: int = 0,
+    input_value=None,
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
+
+    ``input_value`` is the input at the operating point; by default, what
+    ``input_port`` evaluates to in ``base_context``.  Passing it (e.g. the
+    ``u`` of a :func:`findop` result) linearizes at that input without
+    fixing the port, which is what lets ``jax.vmap`` sweep the input over a
+    grid: the result is then one LinearizedSystem whose matrices carry the
+    grid axis first, a family of models (``eigenvalues()`` gives each one's
+    poles).  Every input port is left fixed or not as it was on entry, also
+    when linearization fails.
 
     Blocks with no continuous-time linearization are never zeroed in silence.
     A ZeroOrderHold or a TransportDelay on the path from the input or a state
@@ -575,8 +635,17 @@ def linearize(
             output_index = 0
         output_port = system.output_ports[output_index]
 
+    with _restore_input_ports(system):
+        return _linearize(
+            system, base_context, input_port, output_port, pade_order, input_value
+        )
+
+
+def _linearize(system, base_context, input_port, output_port, pade_order, input_value):
     xc0 = base_context.continuous_state
-    u0 = jnp.asarray(input_port.eval(base_context))
+    u0 = jnp.asarray(
+        input_port.eval(base_context) if input_value is None else input_value
+    )
     if not jnp.issubdtype(u0.dtype, jnp.inexact):
         port_name = ".".join([*input_port.system.name_path, input_port.name])
         raise TypeError(
@@ -620,8 +689,6 @@ def linearize(
             f"({xc0_flat}). Ensure the base_context has a valid continuous state."
         )
 
-    restore_fixed_val = input_port.is_fixed
-
     passed, held = _blocks_without_continuous_linearization(
         system, input_port, output_port
     )
@@ -633,7 +700,7 @@ def linearize(
             + ". Linearize a discrete-time model, or replace them with a "
             "continuous equivalent, for their dynamics.",
             UserWarning,
-            stacklevel=2,
+            stacklevel=3,
         )
     delays = {
         _block_label(b): _delay_of(b, base_context) for b in passed
@@ -678,7 +745,7 @@ def linearize(
                 f"physically meaningful linearization requires ẋ(x₀, u₀) ≈ 0. "
                 f"Consider finding an equilibrium first (e.g. by simulating to steady state).",
                 UserWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
 
     @jax.jit
@@ -688,9 +755,6 @@ def linearize(
 
     A, B, C, D = _jvp_to_ss(jac, xc0, u0)
     operating_point = {"x": xc0[0] if pade else xc0, "u": u0}
-
-    if restore_fixed_val:
-        input_port.fix_value(u0)
 
     return LinearizedSystem(
         A=A, B=B, C=C, D=D, operating_point=operating_point,
