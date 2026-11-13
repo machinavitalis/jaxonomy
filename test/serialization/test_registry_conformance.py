@@ -64,14 +64,6 @@ CANNOT_ROUND_TRIP: dict[str, str] = {
         "load-only alias: loads as an IntegratedMotor, which exports as "
         "acausal.electrical.IntegratedMotor"
     ),
-    "core.ExtendedKalmanFilter": (
-        "built from Python callables (forward/observation); the JSON form "
-        "needs a registered plant submodel"
-    ),
-    "core.UnscentedKalmanFilter": (
-        "built from Python callables (forward/observation); the JSON form "
-        "needs a registered plant submodel"
-    ),
     "core.ModelicaFMU": (
         "an FMU built with pythonfmu allows one instance per process, and the "
         "round trip holds three; no other FMU is shipped to test with"
@@ -198,6 +190,53 @@ def _stateless_submodel():
     b.export_input(gain.input_ports[0], name="u_0")
     b.export_output(gain.output_ports[0], name="y")
     return b.build(name="sub")
+
+
+def _pendulum(name="pendulum"):
+    """``θ'' = -9.81 sin θ - 0.2 θ' + u`` in library blocks, one vector
+    state ``[θ, θ']``; the output is ``[θ]``. Its ports are IOPort blocks,
+    so a group of it keeps their names through a document."""
+    b = DiagramBuilder()
+    u = b.add(library.IOPort(name="u"))
+    out = b.add(library.IOPort(name="y"))
+    x = b.add(library.Integrator(np.array([0.5, 0.0]), name="x"))
+    angle = b.add(library.Demultiplexer(2, name="angle"))
+    sin = b.add(library.Trigonometric(function="sin", name="sin"))
+    gravity = b.add(library.Gain(9.81, name="gravity"))
+    damping = b.add(library.Gain(0.2, name="damping"))
+    accel = b.add(library.Adder(3, operators="--+", name="accel"))
+    xdot = b.add(library.Multiplexer(2, name="xdot"))
+    y = b.add(library.Slice(slice_="[0:1]", name="theta"))
+    b.connect(x.output_ports[0], angle.input_ports[0])
+    b.connect(angle.output_ports[0], sin.input_ports[0])
+    b.connect(sin.output_ports[0], gravity.input_ports[0])
+    b.connect(angle.output_ports[1], damping.input_ports[0])
+    b.connect(gravity.output_ports[0], accel.input_ports[0])
+    b.connect(damping.output_ports[0], accel.input_ports[1])
+    b.connect(angle.output_ports[1], xdot.input_ports[0])
+    b.connect(accel.output_ports[0], xdot.input_ports[1])
+    b.connect(xdot.output_ports[0], x.input_ports[0])
+    b.connect(x.output_ports[0], y.input_ports[0])
+    b.connect(u.output_ports[0], accel.input_ports[2])
+    b.connect(y.output_ports[0], out.input_ports[0])
+    b.export_input(u.input_ports[0], name="u")
+    b.export_output(out.output_ports[0], name="y")
+    return b.build(name=name)
+
+
+def _pendulum_filter(cls, **kwargs):
+    """A nonlinear Kalman filter on the pendulum, its noise given as arrays."""
+    return cls.for_continuous_plant(
+        _pendulum(),
+        dt=0.05,
+        G_func=np.array([[0.0], [1.0]]),
+        Q_func=np.array([[0.1]]),
+        R_func=np.array([[0.01]]),
+        x_hat_0=np.array([0.3, 0.0]),
+        P_hat_0=0.5 * np.eye(2),
+        name="blk",
+        **kwargs,
+    )
 
 
 def _python_script(tmp_path):
@@ -579,6 +618,11 @@ FACTORIES = _single_kinds({
         )
     ),
     "core.Exponent": (lambda: library.Exponent(base="exp", name="blk")),
+    "core.ExtendedKalmanFilter": (
+        lambda: _pendulum_filter(
+            library.ExtendedKalmanFilter, discretization_method="zoh"
+        )
+    ),
     "core.FilterDiscrete": (
         lambda: library.FilterDiscrete(dt=0.05, b_coefficients=[0.5, 0.5], name="blk")
     ),
@@ -712,6 +756,9 @@ FACTORIES = _single_kinds({
     ),
     "core.Trigonometric": (lambda: library.Trigonometric(function="sin", name="blk")),
     "core.UnitDelay": (lambda: library.UnitDelay(dt=0.05, initial_state=0.0, name="blk")),
+    "core.UnscentedKalmanFilter": (
+        lambda: _pendulum_filter(library.UnscentedKalmanFilter, alpha=0.5, beta=2.0)
+    ),
     "core.WhiteNoise": (
         lambda: library.WhiteNoise(correlation_time=0.05, seed=3, name="blk")
     ),
@@ -908,7 +955,12 @@ def _exported_kinds(document: dict) -> dict[str, str]:
 
 
 def _parameter_values(block) -> dict:
-    params = {**block.dynamic_parameters, **block.static_parameters}
+    """The block's parameters; for a filter built on a plant sub-diagram,
+    the literal arguments it was built from (its parameters are the
+    functions derived from them)."""
+    params = getattr(block, "plant_arguments", None)
+    if params is None:
+        params = {**block.dynamic_parameters, **block.static_parameters}
     return {name: Parameter.unwrap(p) for name, p in params.items()}
 
 

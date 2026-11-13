@@ -28,13 +28,17 @@ from jaxonomy.simulation import SimulatorOptions
 from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.dashboard.serialization.from_model_json import (
+    StrictLoadError,
     load_model,
     load_model_strict,
 )
 from jaxonomy.dashboard.serialization.to_model_json import (
     ContainerExportError,
+    PlantExportError,
     convert,
 )
+
+from .test_registry_conformance import _pendulum, _pendulum_filter
 
 pytestmark = pytest.mark.minimal
 
@@ -126,6 +130,18 @@ def _transport_delay():
         )
     )
     b.connect(u.output_ports[0], delay.input_ports[0])
+    return b.build(name="root")
+
+
+def _pendulum_estimate(cls, **kwargs):
+    """A filter estimating the pendulum's state from its torque and angle."""
+    b = DiagramBuilder()
+    u = b.add(library.Sine(amplitude=0.5, frequency=2.0, name="u"))
+    truth = b.add(_pendulum("truth"))
+    blk = b.add(_pendulum_filter(cls, **kwargs))
+    b.connect(u.output_ports[0], truth.input_ports[0])
+    b.connect(u.output_ports[0], blk.input_ports[0])
+    b.connect(truth.output_ports[0], blk.input_ports[1])
     return b.build(name="root")
 
 
@@ -290,6 +306,12 @@ CASES = {
     "core.LinearDiscreteTimeMPC-bounded": lambda: _mpc(
         lbu=-0.5, ubu=0.5, soft_terminal_weight=10.0
     )(),
+    "core.ExtendedKalmanFilter": lambda: _pendulum_estimate(
+        library.ExtendedKalmanFilter, discretization_method="zoh"
+    ),
+    "core.UnscentedKalmanFilter": lambda: _pendulum_estimate(
+        library.UnscentedKalmanFilter, alpha=0.5, beta=2.0
+    ),
     "core.LinearQuadraticGaussian": _lqg,
     "core.Luenberger": _luenberger,
     "core.TransportDelay": _transport_delay,
@@ -328,6 +350,8 @@ def _trajectory(diagram, t_end=2.0):
         library.LinearQuadraticRegulator,
         library.DiscreteTimeLinearQuadraticRegulator,
         library.LinearDiscreteTimeMPC,
+        library.ExtendedKalmanFilter,
+        library.UnscentedKalmanFilter,
         library.LinearQuadraticGaussian,
         library.Luenberger,
         library.TransportDelay,
@@ -577,6 +601,37 @@ def test_enabled_subsystem_with_a_stateful_submodel_takes_no_state_dynamics():
             _integrating_submodel(), n_inputs=2,
             state_dynamics=lambda t, x, u0, u1: -x, initial_state=0.0, name="blk",
         )
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: library.ExtendedKalmanFilter.from_operators(
+            0.1, lambda x, u: x, lambda x, u: x[:1],
+            lambda t: np.eye(2), lambda t: np.eye(2), lambda t: np.eye(1),
+            np.zeros(2), np.eye(2), name="blk",
+        ),
+        lambda: library.UnscentedKalmanFilter.for_continuous_plant(
+            _pendulum(), dt=0.05, G_func=lambda t: np.array([[0.0], [1.0]]),
+            Q_func=lambda t: np.array([[0.1]]), R_func=lambda t: np.array([[0.01]]),
+            x_hat_0=np.zeros(2), P_hat_0=None, name="blk",
+        ),
+    ],
+    ids=["from_operators", "noise_functions"],
+)
+def test_filter_from_python_functions_refuses_export(make):
+    diagram = _container(make(), library.Constant(jnp.array(0.0), name="gate"))
+    with pytest.raises(PlantExportError, match="'blk'"):
+        convert(diagram)
+
+
+def test_strict_loader_refuses_a_filter_without_its_plant():
+    document = json.loads(_dumps(CASES["core.ExtendedKalmanFilter"]()))
+    blk = next(n for n in document["diagram"]["nodes"] if n["name"] == "blk")
+    del document["submodels"]["references"][blk["uuid"]]
+    blk["parameters"]["plant_submodel_uuid"] = {"value": "registered", "is_string": True}
+    with pytest.raises(StrictLoadError, match="'blk'.*plant"):
+        load_model_strict(document)
 
 
 def test_container_refuses_a_submodel_diagram_with_other_ports():

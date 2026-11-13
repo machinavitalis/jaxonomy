@@ -303,7 +303,10 @@ def test_source_unit_given_as_text_loads(kind, parameters):
 def _parameters(diagram) -> dict[str, dict]:
     out = {}
     for block in diagram.nodes:
-        params = {**block.dynamic_parameters, **block.static_parameters}
+        # a filter built on a plant sub-diagram: the literals it was built from
+        params = getattr(block, "plant_arguments", None)
+        if params is None:
+            params = {**block.dynamic_parameters, **block.static_parameters}
         out[block.name] = {k: Parameter.unwrap(p) for k, p in params.items()}
     return out
 

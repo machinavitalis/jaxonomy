@@ -9,7 +9,11 @@ import jax.scipy as jsp
 from jaxonomy.framework.parameter import with_resolved_parameters
 
 from ...framework import parameters
-from .utils import prepare_continuous_plant_for_nonlinear_kalman_filter
+from .utils import (
+    noise_as_functions,
+    prepare_continuous_plant_for_nonlinear_kalman_filter,
+    record_plant_form,
+)
 
 from .kalman_filter_base import KalmanFilterBase
 
@@ -106,6 +110,9 @@ class UnscentedKalmanFilter(KalmanFilterBase):
         **kwargs,
     ):
         super().__init__(dt, x_hat_0, P_hat_0, is_feedthrough, name, **kwargs)
+        # set by for_continuous_plant when the filter has a document form
+        self.plant_diagram = None
+        self.plant_arguments = None
 
     def initialize(
         self,
@@ -342,15 +349,18 @@ class UnscentedKalmanFilter(KalmanFilterBase):
             plant : a `Plant` object which can be a LeafSystem or a Diagram.
             dt: float
                 Time step for the discretization.
-            G_func: Callable
+            G_func: Callable or ndarray
                 A function with signature G(t) -> G that represents `G` in
-                the continuous-time equations (C1) and (C2).
-            Q_func: Callable
+                the continuous-time equations (C1) and (C2), or the array
+                `G` at every time.
+            Q_func: Callable or ndarray
                 A function with signature Q(t) -> Q that represents `Q` in
-                the continuous-time equations (C1) and (C2).
-            R_func: Callable
+                the continuous-time equations (C1) and (C2), or the array
+                `Q` at every time.
+            R_func: Callable or ndarray
                 A function with signature R(t) -> R that represents `R` in
-                the continuous-time equations (C1) and (C2).
+                the continuous-time equations (C1) and (C2), or the array
+                `R` at every time.
             x_hat_0: ndarray
                 Initial state estimate
             P_hat_0: ndarray
@@ -371,7 +381,29 @@ class UnscentedKalmanFilter(KalmanFilterBase):
             kappa: float
                 Relatively non-critical parameter to control the kurtosis of sigma
                 point distribution. Default is 0.0.
+
+        A filter built on a `Diagram` plant with `G_func`, `Q_func` and `R_func`
+        given as arrays has a model document form: the plant is written as a
+        sub-diagram of the filter node and the arguments as literals
+        (`plant_diagram`, `plant_arguments`).
         """
+
+        arguments = dict(
+            dt=dt,
+            G=G_func,
+            Q=Q_func,
+            R=R_func,
+            x_hat_0=x_hat_0,
+            P_hat_0=P_hat_0,
+            discretization_method=discretization_method,
+            discretized_noise=discretized_noise,
+            alpha=alpha,
+            beta=beta,
+            kappa=kappa,
+        )
+        G_func, Q_func, R_func, constant_noise = noise_as_functions(
+            G_func, Q_func, R_func
+        )
 
         (
             forward,
@@ -411,6 +443,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
             name=name,
             ui_id=ui_id,
         )
+        record_plant_form(ukf, plant, constant_noise, arguments)
 
         return ukf
 

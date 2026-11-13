@@ -10,6 +10,7 @@ from jax.flatten_util import ravel_pytree
 
 from .. import linearize
 from ..utils import make_ode_rhs
+from ...framework import Diagram
 
 
 def check_shape_compatibilities(A, B, C, D, G, Q, R):
@@ -274,6 +275,33 @@ def linearize_and_discretize_continuous_plant(
         )
 
     return (y_eq, Ad, Bd, Cd, Dd, Gd, Qd, Rd)
+
+
+def noise_as_functions(G, Q, R):
+    """``for_continuous_plant``'s noise terms as functions of time.
+
+    Each of ``G``, ``Q`` and ``R`` is a function of time, or an array that
+    is the term at every time. Returns the three functions and whether all
+    three were arrays, which is the form a model document holds.
+    """
+
+    def _function(term):
+        return term if callable(term) else (lambda t: term)
+
+    constant = not any(callable(term) for term in (G, Q, R))
+    return _function(G), _function(Q), _function(R), constant
+
+
+def record_plant_form(estimator, plant, constant_noise, arguments):
+    """Keep on ``estimator`` what a model document holds for a filter built
+    on ``plant``: the plant ``Diagram`` (``plant_diagram``, an inline
+    sub-diagram of the document) and the literal arguments it was built
+    from (``plant_arguments``). Nothing is kept when the plant is not a
+    ``Diagram`` or a noise term is a function: such a filter has no
+    document form."""
+    if constant_noise and isinstance(plant, Diagram):
+        estimator.plant_diagram = plant
+        estimator.plant_arguments = dict(arguments)
 
 
 @staticmethod

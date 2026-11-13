@@ -21,7 +21,10 @@ the leaf the diagram holds:
 A container block (`EnabledSubsystem`, `TriggeredSubsystem`,
 `ZeroCrossingTriggeredSubsystem`) is written as its node plus its submodel
 diagram, held under `submodels` and referenced by the node's uuid as a
-`core.Group`'s sub-diagram is.
+`core.Group`'s sub-diagram is. A nonlinear Kalman filter built with
+`for_continuous_plant` (`ExtendedKalmanFilter`, `UnscentedKalmanFilter`) is
+written the same way, its plant as the sub-diagram and the arguments it was
+built from as the node's parameters.
 """
 
 import dataclasses
@@ -120,6 +123,11 @@ class Ros2ExportError(Exception):
 
 class ContainerExportError(Exception):
     """A container block's submodel or dynamics are Python callables."""
+
+
+class PlantExportError(Exception):
+    """A nonlinear Kalman filter was built from Python functions, not from a
+    plant diagram and literal noise arrays."""
 
 
 def _derive_uuid(*path: str) -> str:
@@ -231,6 +239,9 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
             # the port it adds is linked to in the document
             params["enable_external_initial_state"] = Parameter(value="True")
         return params
+    elif block_interface.kind_for_class(type(block)) in block_interface.PLANT_KINDS:
+        # its parameters are the functions derived from these literals
+        return {k: _api_parameter(v) for k, v in block.plant_arguments.items()}
     elif isinstance(block, TransferFunction) or isinstance(
         block, TransferFunctionDiscrete
     ):
@@ -299,8 +310,20 @@ def _jaxonomy_to_model_oports(node: SystemBase) -> list[dict]:
 
 
 def _container_submodel(node: SystemBase) -> JaxonomyDiagram | None:
-    """The submodel diagram of a container block, ``None`` for other blocks."""
-    if block_interface.kind_for_class(type(node)) not in block_interface.CONTAINER_KINDS:
+    """The sub-diagram a node owns: a container block's submodel or a
+    nonlinear Kalman filter's plant; ``None`` for other blocks."""
+    kind = block_interface.kind_for_class(type(node))
+    if kind in block_interface.PLANT_KINDS:
+        if node.plant_diagram is None:
+            raise PlantExportError(
+                f"{type(node).__name__} {node.name_path_str!r} was built from "
+                f"Python functions (operators, or G, Q or R given as functions "
+                f"of time), which have no document form; build it with "
+                f"for_continuous_plant on a Diagram plant with G, Q and R as "
+                f"arrays to export it"
+            )
+        return node.plant_diagram
+    if kind not in block_interface.CONTAINER_KINDS:
         return None
     if node.submodel_diagram is None:
         raise ContainerExportError(
@@ -869,9 +892,10 @@ def convert(
 
     Raises :class:`StateMachineExportError` for a ``StateMachine`` block
     without a definition, :class:`AcausalExportError` for an acausal
-    network the component kinds cannot describe and
+    network the component kinds cannot describe,
     :class:`ContainerExportError` for a container block whose submodel is a
-    Python callable.
+    Python callable and :class:`PlantExportError` for a nonlinear Kalman
+    filter built from Python functions.
     """
     model, reference_submodels = _jaxonomy_to_model_diagram(wc_diagram)
     if configuration is not None:

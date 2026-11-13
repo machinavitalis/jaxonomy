@@ -169,7 +169,9 @@ def load_model_strict(model_json_obj: dict) -> SimulationContext:
       ROS 2) are refused with the reason from
       ``block_interface.STRICT_EXCLUDED``; so is a
       ``core.ReferenceSubmodel`` node, since registered submodels come from
-      the permissive path.
+      the permissive path, and a ``core.ExtendedKalmanFilter`` or
+      ``core.UnscentedKalmanFilter`` node that names a registered plant
+      instead of holding its plant as a sub-diagram.
     - a ``core.StateMachine`` loads when every guard and action is inside
       the literal-only grammar of ``strict_state_machine`` (comparisons of
       the machine's ports with numbers, ``and`` / ``or`` / ``not``, and
@@ -1177,6 +1179,42 @@ def make_subdiagram(
                         **common_kwargs,
                         **parameters,
                     )
+                elif block_spec.type in block_interface.PLANT_KINDS:
+                    plant = None
+                    if block_spec.uuid in subdiagrams.references:
+                        # The plant is evaluated inside the filter, not part
+                        # of this diagram, so none of its signals is recorded.
+                        plant = GroupBlock(
+                            block_spec,
+                            global_discrete_interval,
+                            subdiagrams,
+                            state_machines,
+                            acausal_networks,
+                            parent_path=block_name_path,
+                            parent_ui_id_path=block_ui_id_path,
+                            namespace_params=namespace_params,
+                            record_mode=record_mode,
+                            recorded_signals=None,
+                            start_time=start_time,
+                            strict=strict,
+                        )
+                    elif strict:
+                        raise StrictLoadError(
+                            f"block {'.'.join(block_name_path)!r} "
+                            f"({block_spec.type}) holds no plant sub-diagram; "
+                            "load_model_strict does not use a registered "
+                            "reference submodel as its plant. Give the node "
+                            "its plant as a sub-diagram.",
+                            name_path=block_name_path,
+                            ui_id_path=block_ui_id_path,
+                        )
+                    block = block_fcn(
+                        plant=plant,
+                        block_spec=block_spec,
+                        discrete_interval=global_discrete_interval,
+                        **common_kwargs,
+                        **parameters,
+                    )
                 elif block_spec.type in block_interface.CONTAINER_KINDS:
                     if block_spec.uuid not in subdiagrams.references:
                         message = (
@@ -1482,6 +1520,9 @@ def identify_acausal_networks(
             "core.Group",
             "core.Submodel",
             *block_interface.CONTAINER_KINDS,
+        ) or (
+            block_spec.type in block_interface.PLANT_KINDS
+            and block_spec.uuid in subdiagrams.references
         ):
             acausal_networks = identify_acausal_networks(
                 name=block_name,

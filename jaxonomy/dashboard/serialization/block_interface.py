@@ -516,8 +516,28 @@ def KalmanFilterBlock(discrete_interval, **kwargs):
         return kf
 
 
+def _filter_on_plant(
+    filter_cls, plant, discrete_interval, dt=None, G=None, Q=None, R=None, **kwargs
+):
+    """A nonlinear Kalman filter whose plant is the node's own sub-diagram
+    (``PLANT_KINDS``) and whose noise terms G, Q and R are literal arrays."""
+    return _wrap(filter_cls.for_continuous_plant)(
+        plant=plant,
+        dt=dt if dt is not None else discrete_interval,
+        G_func=G,
+        Q_func=Q,
+        R_func=R,
+        **kwargs,
+    )
+
+
 @_loads(library.UnscentedKalmanFilter)
-def UnscentedKalmanFilterBlock(discrete_interval, **kwargs):
+def UnscentedKalmanFilterBlock(discrete_interval, plant=None, **kwargs):
+    if plant is not None:
+        return _filter_on_plant(
+            library.UnscentedKalmanFilter, plant, discrete_interval, **kwargs
+        )
+
     # Custom wrapper for some deserialization and type conversions
 
     dt = kwargs.pop("dt", None)  # needed for all
@@ -564,7 +584,12 @@ def UnscentedKalmanFilterBlock(discrete_interval, **kwargs):
 
 
 @_loads(library.ExtendedKalmanFilter)
-def ExtendedKalmanFilterBlock(discrete_interval, **kwargs):
+def ExtendedKalmanFilterBlock(discrete_interval, plant=None, **kwargs):
+    if plant is not None:
+        return _filter_on_plant(
+            library.ExtendedKalmanFilter, plant, discrete_interval, **kwargs
+        )
+
     # Custom wrapper for some deserialization and type conversions
 
     dt = kwargs.pop("dt", None)  # needed for all
@@ -1504,8 +1529,6 @@ STRICT_EXCLUDED = MappingProxyType(
         "core.Ros2Publisher": "imports a module named by the document and talks to ROS 2",
         "core.Ros2Subscriber": "imports a module named by the document and talks to ROS 2",
         "core.SINDy": "reads a data file or a pretrained model named by the document",
-        "core.ExtendedKalmanFilter": "needs a registered reference submodel",
-        "core.UnscentedKalmanFilter": "needs a registered reference submodel",
         "quanser.QuanserHAL": "hardware I/O",
     }
 )
@@ -1521,3 +1544,10 @@ CONTAINER_KINDS = frozenset(
         "core.ZeroCrossingTriggeredSubsystem",
     }
 )
+
+# Nonlinear Kalman filters whose node owns its continuous plant the same way:
+# a sub-diagram under `submodels` referenced by the node's uuid, built with
+# for_continuous_plant from the node's literal parameters (G, Q, R arrays and
+# the method's other arguments). A node naming a registered reference
+# submodel instead (`plant_submodel_uuid`) loads on the permissive path only.
+PLANT_KINDS = frozenset({"core.ExtendedKalmanFilter", "core.UnscentedKalmanFilter"})
