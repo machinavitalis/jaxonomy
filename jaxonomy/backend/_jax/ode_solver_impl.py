@@ -142,7 +142,8 @@ def track_steps(prev, new, recorder=None, track_forced=False):
     s = prev.steps
     if recorder is not None:
         jax.debug.callback(recorder.update, prev.t, new.t, jnp.asarray(getattr(new, "limit", -1)))
-    if track_forced:
+    # Only Dopri5 force-accepts a step at its minimum step size.
+    if track_forced and getattr(new, "forced", None) is not None:
         f, i, y = s.f, s.i, s.y
         forced = jnp.asarray(new.forced, dtype=bool)
         first = forced & (i[N_FORCED] == 0)
