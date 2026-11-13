@@ -590,6 +590,7 @@ def linearize(
     *,
     pade_order: int = 0,
     input_value=None,
+    discrete_blocks: str = "hold",
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
 
@@ -613,6 +614,21 @@ def linearize(
     Relay, ...) is held at its operating-point output, i.e. zero gain, and
     named in one warning.
 
+    ``discrete_blocks="tustin"`` instead carries each single-rate discrete
+    block on the path (one input, one output, a float discrete state updated
+    at one period, no mode: a ``Notch``, a discrete filter or transfer
+    function, a UnitDelay) through its continuous equivalent at its sample
+    period: the Tustin (bilinear) transform of its linearization, prewarped
+    at the frequency of its pole nearest the unit circle when that pole is
+    complex (so a notch or resonant filter keeps its centre frequency), plain
+    otherwise.  Its states are appended after the system's own (and after
+    any Padé states); one warning names the blocks and the method.  The
+    equivalent reproduces the block's own response ``G(e^{jωΔt})`` (exactly
+    at the prewarp frequency, through the bilinear frequency warping away
+    from it), not the hold of its sampled output, whose average delay of
+    ``Δt/2`` it leaves out.  Blocks that are not single-rate filters stay
+    held.
+
     Note: Deprecated return type. Previously returned LTISystem directly, now returns 
     a LinearizedSystem object. Use `.to_lti()` on the result if you need an LTISystem block.
     """
@@ -635,13 +651,22 @@ def linearize(
             output_index = 0
         output_port = system.output_ports[output_index]
 
+    if discrete_blocks not in ("hold", "tustin"):
+        raise ValueError(
+            "linearize(): discrete_blocks must be 'hold' or 'tustin'; got "
+            f"{discrete_blocks!r}."
+        )
     with _restore_input_ports(system):
         return _linearize(
-            system, base_context, input_port, output_port, pade_order, input_value
+            system, base_context, input_port, output_port, pade_order,
+            input_value, discrete_blocks,
         )
 
 
-def _linearize(system, base_context, input_port, output_port, pade_order, input_value):
+def _linearize(
+    system, base_context, input_port, output_port, pade_order, input_value,
+    discrete_blocks,
+):
     xc0 = base_context.continuous_state
     u0 = jnp.asarray(
         input_port.eval(base_context) if input_value is None else input_value
@@ -692,13 +717,47 @@ def _linearize(system, base_context, input_port, output_port, pade_order, input_
     passed, held = _blocks_without_continuous_linearization(
         system, input_port, output_port
     )
+    converted = []
+    if discrete_blocks == "tustin" and held:
+        with input_port.fixed(u0), _pass_through(passed):
+            for b in held:
+                eq = _tustin_equivalent(b, base_context)
+                if eq is not None:
+                    converted.append((b, eq))
+        done = {id(b) for b, _ in converted}
+        held = [b for b in held if id(b) not in done]
     if held:
         warnings.warn(
             "linearize(): these blocks have no continuous-time linearization "
             "and were held at their operating-point output (zero gain): "
             + ", ".join(f"{_block_label(b)} ({type(b).__name__})" for b in held)
             + ". Linearize a discrete-time model, or replace them with a "
-            "continuous equivalent, for their dynamics.",
+            "continuous equivalent, for their dynamics"
+            + (
+                "." if discrete_blocks == "tustin" else
+                " (discrete_blocks='tustin' does so for a discrete filter)."
+            ),
+            UserWarning,
+            stacklevel=3,
+        )
+    if converted:
+        warnings.warn(
+            "linearize(): these discrete blocks were linearized through their "
+            "continuous equivalent at their sample period, by the Tustin "
+            "(bilinear) transform, prewarped at the frequency of the pole "
+            "nearest the unit circle when it is complex: "
+            + ", ".join(
+                f"{_block_label(b)} ({type(b).__name__}, dt={eq.dt:g} s, "
+                + (
+                    f"prewarped at {eq.prewarp:.6g} rad/s)"
+                    if isinstance(eq.prewarp, float) and eq.prewarp > 0
+                    else "not prewarped)" if isinstance(eq.prewarp, float)
+                    else "prewarp traced)"
+                )
+                for b, eq in converted
+            )
+            + ". Their states follow the system's own; the half-sample "
+            "delay of each block's held output is not included.",
             UserWarning,
             stacklevel=3,
         )
@@ -717,19 +776,32 @@ def _linearize(system, base_context, input_port, output_port, pade_order, input_
             jnp.kron(jnp.ravel(u), jnp.asarray(np.linalg.solve(-Ap, Bp))[:, 0])
             for (Ap, Bp, _, _), u in zip(pade, u_in0)
         )
-        xc0 = (xc0, z0)
+    else:
+        z0 = ()
+    extra = bool(pade) or bool(converted)
+    if extra:
+        # Discrete equivalents in deviation form: their states are 0 at the
+        # operating point.
+        q0 = tuple(jnp.zeros(eq.Ac.shape[0], dtype=eq.Ac.dtype) for _, eq in converted)
+        xc0 = (xc0, z0, q0)
 
     # Map from (state, inputs) to (state derivatives, outputs)
     @jax.jit
     def f(xc, u):
-        if pade:
-            xc, z = xc
+        if extra:
+            xc, z, q = xc
         context = base_context.with_continuous_state(xc)
-        with input_port.fixed(u), _pass_through(passed, pade, z if pade else None) as zdot:
+        with input_port.fixed(u), _pass_through(
+            passed, pade, z if pade else None
+        ) as zdot, _discrete_equivalents(converted, q if extra else ()) as qdot:
             xdot = system.eval_time_derivatives(context)
             y = output_port.eval(context)
-            if pade:
-                xdot = (xdot, tuple(zd(context) for zd in zdot))
+            if extra:
+                xdot = (
+                    xdot,
+                    tuple(zd(context) for zd in zdot),
+                    tuple(qd(context) for qd in qdot),
+                )
         return xdot, y
 
     # --- equilibrium check: warn if ẋ(x0, u0) is not near zero ---
@@ -754,7 +826,7 @@ def _linearize(system, base_context, input_port, output_port, pade_order, input_
         return tangents
 
     A, B, C, D = _jvp_to_ss(jac, xc0, u0)
-    operating_point = {"x": xc0[0] if pade else xc0, "u": u0}
+    operating_point = {"x": xc0[0] if extra else xc0, "u": u0}
 
     return LinearizedSystem(
         A=A, B=B, C=C, D=D, operating_point=operating_point,
@@ -901,6 +973,145 @@ class _pass_through:
 
     def __exit__(self, *exc):
         for block, cb in zip(self.passed, self.saved):
+            block.output_ports[0]._callback = cb
+        return False
+
+
+@dataclass(frozen=True)
+class _DiscreteEquivalent:
+    """Continuous equivalent of a discrete block, in deviation form about
+    its operating-point input ``u0`` and output ``y0``."""
+
+    Ac: Any
+    Bc: Any
+    Cc: Any
+    Dc: Any
+    u0: Any
+    y0: Any
+    dt: float
+    prewarp: Any  # rad/s; 0.0 for plain Tustin
+
+
+def _concrete_float(value):
+    try:
+        return float(np.asarray(getattr(value, "get", lambda: value)()))
+    except Exception:  # a traced or symbolic period
+        return None
+
+
+def _tustin_equivalent(block, context):
+    """The Tustin continuous equivalent of a single-rate discrete block at
+    the operating point in ``context``, or ``None`` when ``block`` is not one
+    (several ports, a mode, zero crossings, several rates, a non-float state).
+    Called with the system's input fixed, so the block's input evaluates."""
+    from jax.flatten_util import ravel_pytree
+    from ..framework import LeafSystem
+
+    if not isinstance(block, LeafSystem):
+        return None
+    if len(block.input_ports) != 1 or len(block.output_ports) != 1:
+        return None
+    if getattr(block, "_default_mode", None) is not None or block.has_zero_crossing_events:
+        return None
+    updates = [ev for ev in block._state_update_events if ev is not None]
+    out = block.output_ports[0]
+    periods = [ev.event_data.period for ev in updates]
+    if out.event is not None:
+        periods.append(out.event.event_data.period)
+    periods = [_concrete_float(p) for p in periods]
+    if len(updates) > 1 or not periods or None in periods or len(set(periods)) != 1:
+        return None
+    dt = periods[0]
+    if not dt > 0:
+        return None
+
+    sub = context[block.system_id]
+    xd0 = sub.discrete_state if updates else ()
+    leaves = jax.tree_util.tree_leaves(xd0)
+    if not all(jnp.issubdtype(jnp.asarray(x).dtype, jnp.inexact) for x in leaves):
+        return None
+    port_in = block.input_ports[0]
+    u0 = jnp.asarray(port_in.eval(context))
+    if not jnp.issubdtype(u0.dtype, jnp.inexact):
+        return None
+    xd_flat, unravel_xd = ravel_pytree(xd0)
+    u_shape = u0.shape
+
+    def _step(xd, u):
+        ctx = context
+        if updates:
+            ctx = context.with_subcontext(
+                block.system_id, sub.with_discrete_state(unravel_xd(xd))
+            )
+        with port_in.fixed(u.reshape(u_shape)):
+            xd_next = updates[0].callback(ctx).discrete_state if updates else ()
+            if out.event is not None:
+                y = out.event.callback(ctx).cache[out.cache_index]
+            else:
+                y = out.eval(ctx)
+        return ravel_pytree(xd_next)[0], jnp.asarray(y)
+
+    def F(xd, u):
+        xd_next, y = _step(xd, u)
+        return xd_next, jnp.ravel(y)
+
+    u_flat = jnp.ravel(u0)
+    _, y0 = _step(xd_flat, u_flat)
+    (Ad, Bd), (Cd, Dd) = jax.jacfwd(F, argnums=(0, 1))(xd_flat, u_flat)
+    n = Ad.shape[0]
+    eye = jnp.eye(n, dtype=Ad.dtype)
+    prewarp = jnp.asarray(0.0)
+    if n:
+        # Prewarp at the pole nearest the unit circle, when it is complex.
+        z = jnp.linalg.eigvals(Ad)
+        angle = jnp.abs(jnp.angle(z))
+        ok = (angle > 1e-6) & (angle < 0.9 * jnp.pi) & (jnp.abs(z) > 0)
+        score = jnp.where(ok, -jnp.abs(1.0 - jnp.abs(z)), -jnp.inf)
+        best = jnp.argmax(score)
+        prewarp = jnp.where(jnp.isfinite(score[best]), angle[best] / dt, 0.0)
+        if not isinstance(Ad, jax.core.Tracer) and np.linalg.cond(np.asarray(eye + Ad)) > 1e12:
+            return None  # a pole at z = -1 has no bilinear equivalent
+    k = jnp.where(prewarp > 0, prewarp / jnp.tan(prewarp * dt / 2.0), 2.0 / dt)
+    M = jnp.linalg.inv(eye + Ad) if n else eye
+    Ac = k * M @ (Ad - eye)
+    Bc = M @ Bd
+    Cc = 2.0 * k * Cd @ M
+    Dc = Dd - Cd @ M @ Bd
+    if not isinstance(prewarp, jax.core.Tracer):
+        prewarp = float(prewarp)
+    return _DiscreteEquivalent(Ac, Bc, Cc, Dc, u_flat, y0, dt, prewarp)
+
+
+class _discrete_equivalents:
+    """Within the block, each converted block's output is its continuous
+    equivalent driven by its input, with states ``q``; yields their state
+    derivative callbacks."""
+
+    def __init__(self, converted, q):
+        self.converted, self.q = converted, q
+
+    def __enter__(self):
+        self.saved = [b.output_ports[0]._callback for b, _ in self.converted]
+        qdots = []
+        for (block, eq), q in zip(self.converted, self.q):
+            port_in = block.input_ports[0]
+
+            def _du(ctx, port_in=port_in, eq=eq):
+                return jnp.ravel(jnp.asarray(port_in.eval(ctx))) - eq.u0
+
+            def _out(ctx, q=q, eq=eq, _du=_du):
+                y = jnp.ravel(eq.y0) + eq.Cc @ q + eq.Dc @ _du(ctx)
+                return y.reshape(jnp.shape(eq.y0)).astype(jnp.asarray(eq.y0).dtype)
+
+            def _qdot(ctx, q=q, eq=eq, _du=_du):
+                return eq.Ac @ q + eq.Bc @ _du(ctx)
+
+            block.output_ports[0]._callback = _out
+            qdots.append(_qdot)
+        return qdots
+
+    def __exit__(self, *exc):
+        for (block, _), cb in zip(self.converted, self.saved):
             block.output_ports[0]._callback = cb
         return False
 
