@@ -554,3 +554,91 @@ class TestConfigRoundTrip:
         assert len(pid2.input_ports) == 4
         assert pid2.u_ext_index == 2
         assert pid2.mode_flag_index == 3
+
+
+# --------------------------------------------------------------------- #
+# Wiring in a diagram
+# --------------------------------------------------------------------- #
+
+
+def test_bumpless_wiring_builds_without_a_unit_delay():
+    """The applied command, selected between manual and PID by the mode
+    flag, feeds back into ``u_ext`` directly: ``u_ext`` and ``mode_flag``
+    feed the integrator update, not the output, so this is no loop."""
+    import numpy as np
+
+    import jaxonomy
+    from jaxonomy import library
+
+    builder = jaxonomy.DiagramBuilder()
+    r = builder.add(library.Constant(1.0, name="r"))
+    manual = builder.add(library.Constant(0.4, name="manual"))
+    # manual on [0, 1), auto afterwards
+    mode = builder.add(
+        library.Step(start_value=1.0, end_value=0.0, step_time=1.0, name="mode")
+    )
+    half = builder.add(library.Constant(0.5, name="half"))
+    is_manual = builder.add(library.Comparator(operator=">", name="is_manual"))
+    pid = builder.add(
+        PIDController2DOF(
+            dt=0.01, kp=1.0, ki=2.0, kd=0.0,
+            tracking_enabled=True, tracking_gain=0.02,
+            tracking_enabled_dynamic=True, name="pid",
+        )
+    )
+    applied = builder.add(library.IfThenElse(name="applied"))
+    plant = builder.add(
+        library.LTISystem(
+            [[-1.0]], [[1.0]], [[1.0]], [[0.0]], initialize_states=[0.0],
+            name="plant",
+        )
+    )
+    builder.connect(mode.output_ports[0], is_manual.input_ports[0])
+    builder.connect(half.output_ports[0], is_manual.input_ports[1])
+    builder.connect(is_manual.output_ports[0], applied.input_ports[0])
+    builder.connect(manual.output_ports[0], applied.input_ports[1])
+    builder.connect(pid.output_ports[0], applied.input_ports[2])
+    builder.connect(applied.output_ports[0], plant.input_ports[0])
+    builder.connect(r.output_ports[0], pid.get_input_port("r")[0])
+    builder.connect(plant.output_ports[0], pid.get_input_port("y")[0])
+    builder.connect(applied.output_ports[0], pid.get_input_port("u_ext")[0])
+    builder.connect(mode.output_ports[0], pid.get_input_port("mode_flag")[0])
+    diagram = builder.build()
+
+    results = jaxonomy.simulate(
+        diagram,
+        diagram.create_context(),
+        (0.0, 1.5),
+        recorded_signals={
+            "pid": pid.output_ports[0],
+            "applied": applied.output_ports[0],
+        },
+    )
+    t = np.asarray(results.time)
+    u_pid = np.asarray(results.outputs["pid"])
+    u_applied = np.asarray(results.outputs["applied"])
+    # while manual, the PID's own command is pulled onto the manual one
+    # (to within tracking_gain * error) ...
+    np.testing.assert_allclose(u_pid[(t > 0.8) & (t < 1.0)], 0.4, atol=2e-2)
+    # ... so the handoff to auto does not jump
+    after = np.argmax(t >= 1.0)
+    assert abs(u_applied[after] - 0.4) < 3e-2
+
+
+def test_ports_are_named_as_documented():
+    pid = PIDController2DOF(
+        dt=0.05,
+        b_dynamic=True, c_dynamic=True,
+        kp_dynamic=True, ki_dynamic=True, kd_dynamic=True, kff_dynamic=True,
+        tracking_enabled=True, tracking_enabled_dynamic=True,
+        name="pid",
+    )
+    names = ["r", "y", "b", "c", "kp", "ki", "kd", "kff", "u_ext", "mode_flag"]
+    assert [port.name for port in pid.input_ports] == names
+    for name in names[2:]:
+        assert pid.get_input_port(name)[1] == getattr(pid, f"{name}_index")
+    # the order shifts with the flags; the names do not
+    pid = PIDController2DOF(
+        dt=0.05, kp_dynamic=True, tracking_enabled=True, name="pid"
+    )
+    assert [port.name for port in pid.input_ports] == ["r", "y", "kp", "u_ext"]

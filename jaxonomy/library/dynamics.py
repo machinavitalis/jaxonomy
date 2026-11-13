@@ -2705,7 +2705,13 @@ class PIDController2DOF(LeafSystem):
         Port indices skip any flag set to False, so e.g. with only
         ``kp_dynamic=True`` the ``kp`` port is at index 2; with
         ``b_dynamic=True`` + ``kp_dynamic=True`` the ``b`` port is at
-        index 2 and ``kp`` is at index 3.  The instance attributes
+        index 2 and ``kp`` is at index 3.  Each port carries the name
+        listed above (``r``, ``y``, ``b``, ``c``, ``kp``, ``ki``,
+        ``kd``, ``kff``, ``u_ext``, ``mode_flag``), so
+        ``get_input_port("u_ext")`` finds it whatever the flags.
+        ``u_ext`` and ``mode_flag`` feed the integrator update only, not
+        the output, so the applied command may be wired back into
+        ``u_ext`` directly.  The instance attributes
         ``self.b_index`` / ``self.c_index`` / ``self.kp_index`` /
         ``self.ki_index`` / ``self.kd_index`` / ``self.kff_index`` /
         ``self.u_ext_index`` / ``self.mode_flag_index`` expose the
@@ -3182,8 +3188,8 @@ class PIDController2DOF(LeafSystem):
 
         super().__init__(**kwargs)
         self.dt = dt
-        self.setpoint_index = self.declare_input_port()  # r
-        self.measurement_index = self.declare_input_port()  # y
+        self.setpoint_index = self.declare_input_port("r")
+        self.measurement_index = self.declare_input_port("y")
 
         # T-127-followup-external-weights — optional runtime input ports
         # for the setpoint weights ``b`` (proportional) and ``c``
@@ -3193,9 +3199,9 @@ class PIDController2DOF(LeafSystem):
         self.b_dynamic = bool(b_dynamic)
         self.c_dynamic = bool(c_dynamic)
         if self.b_dynamic:
-            self.b_index = self.declare_input_port()
+            self.b_index = self.declare_input_port("b")
         if self.c_dynamic:
-            self.c_index = self.declare_input_port()
+            self.c_index = self.declare_input_port("c")
 
         # T-127-followup-gain-scheduling — optional runtime input ports
         # for the four scalar gains (Kp, Ki, Kd, Kff).  Appended after
@@ -3209,13 +3215,13 @@ class PIDController2DOF(LeafSystem):
         self.kd_dynamic = bool(kd_dynamic)
         self.kff_dynamic = bool(kff_dynamic)
         if self.kp_dynamic:
-            self.kp_index = self.declare_input_port()
+            self.kp_index = self.declare_input_port("kp")
         if self.ki_dynamic:
-            self.ki_index = self.declare_input_port()
+            self.ki_index = self.declare_input_port("ki")
         if self.kd_dynamic:
-            self.kd_index = self.declare_input_port()
+            self.kd_index = self.declare_input_port("kd")
         if self.kff_dynamic:
-            self.kff_index = self.declare_input_port()
+            self.kff_index = self.declare_input_port("kff")
 
         # T-127-followup-tracking-mode — optional ``u_ext`` input port for
         # bumpless-transfer / manual-override.  Appended last so older
@@ -3223,7 +3229,7 @@ class PIDController2DOF(LeafSystem):
         # port when ``tracking_enabled=True``.
         self.tracking_enabled = bool(tracking_enabled)
         if self.tracking_enabled:
-            self.u_ext_index = self.declare_input_port()
+            self.u_ext_index = self.declare_input_port("u_ext")
 
         # T-127-followup-bumpless-mode-switch — optional runtime
         # ``mode_flag`` input port that gates the tracking-pull branch on
@@ -3239,7 +3245,7 @@ class PIDController2DOF(LeafSystem):
                 "runtime mode flag to gate)."
             )
         if self.tracking_enabled_dynamic:
-            self.mode_flag_index = self.declare_input_port()
+            self.mode_flag_index = self.declare_input_port("mode_flag")
 
         # T-127-followup-i-on-error-only — controls whether the
         # tracking-error term ``(u_ext - u_unsat)/Tt * dt`` is folded
@@ -3454,21 +3460,12 @@ class PIDController2DOF(LeafSystem):
             prereqs.append(self.input_ports[self.kd_index].ticket)
         if self.kff_dynamic:
             prereqs.append(self.input_ports[self.kff_index].ticket)
-        # T-127-followup-tracking-mode — ``u_ext`` only feeds the
-        # integrator update (``_update``), not the output value, so we
-        # only need it in the update path's prerequisite set.  The
-        # scheduler resolves prerequisites of the periodic update via
-        # its own input-port tickets — we list it here for parity with
-        # the other dynamic ports so a tracer always sees the same
-        # signature.
-        if self.tracking_enabled:
-            prereqs.append(self.input_ports[self.u_ext_index].ticket)
-        # T-127-followup-bumpless-mode-switch — runtime mode-flag port
-        # only feeds ``_update`` (gates the tracking-pull correction),
-        # but list it in the prereq set for tracer parity with the
-        # other dynamic ports.
-        if self.tracking_enabled_dynamic:
-            prereqs.append(self.input_ports[self.mode_flag_index].ticket)
+        # ``u_ext`` and ``mode_flag`` feed the integrator update
+        # (``_update``) only, never ``_output``, so they are not
+        # prerequisites of the output: the applied command can be fed
+        # back into ``u_ext`` (bumpless transfer) without an algebraic
+        # loop. The output's refresh event still collects every input,
+        # so the callback's input indices are unchanged.
 
         self.configure_output_port(
             self.control_output,
