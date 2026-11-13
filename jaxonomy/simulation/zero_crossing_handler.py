@@ -353,8 +353,11 @@ def _bisection_step_fun(step_sol, i, carry: GuardIsolationData):
         carry.context,
     )
 
+    # The bracket's left end is untriggered by construction; a guard within
+    # rounding of zero may read otherwise there, which must not collapse the
+    # bracket onto it (a crossing at the step's start: no progress).
     return cond(
-        guards_mid.has_triggered,
+        guards_mid.has_triggered & (int_time_mid > carry.zc_before_time),
         lambda: carry_first_half,
         lambda: carry_second_half,
     )

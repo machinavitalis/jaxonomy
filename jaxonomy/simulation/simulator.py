@@ -2509,7 +2509,14 @@ class Simulator:
         ):
             # Use the ZeroCrossingHandler to localize via bisection
             int_t1 = IntegerTime.from_decimal(context_tf.time)
-            int_t0 = IntegerTime.from_decimal(context_t0.time)
+            # Rounded, not truncated (``from_decimal``): a step that starts on
+            # tick k, where a crossing was just localized, can otherwise read
+            # as k - 1 and find that crossing again at its own start, a
+            # zero-length step repeated without end.
+            int_t0 = npa.asarray(
+                npa.round(context_t0.time * IntegerTime.inv_time_scale),
+                dtype=IntegerTime.dtype,
+            )
             context_tf, zc_events = self.zc_handler.localize(
                 solver_state, context_tf, zc_events, int_t0, int_t1
             )
