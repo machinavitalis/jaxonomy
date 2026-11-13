@@ -172,6 +172,7 @@ from .lookup_table_fitting import (
 
 from .neural_dae import add_neural_correction, NeuralDAEBlock
 
+from .feedforward import ModelInverseFeedforward, SmoothTrajectory
 from .linearization_workflow import (
     FrequencyResponse,
     LoopMargins,
@@ -571,6 +572,8 @@ __all__ = [
     "loop_margins",
     "bandwidth",
     "StepMetrics",
+    "ModelInverseFeedforward",
+    "SmoothTrajectory",
     "step_metrics",
     "LinearDiscreteTimeMPC",
     "LinearDiscreteTimeMPC_OSQP",
