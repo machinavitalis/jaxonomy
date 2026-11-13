@@ -45,7 +45,11 @@ def test_FMU_Thermal(show_plot=False):
 
     # blocks
     ctrl = builder.add(Constant(8e4, name="ctrl"))
-    fmu_block = builder.add(ModelicaFMU(fmu_file, 1.0, name="fmu_block"))
+    # The comparison below shifts the reference by one sample: it pins the
+    # first step at t=dt, which records one communication step behind it.
+    fmu_block = builder.add(
+        ModelicaFMU(fmu_file, 1.0, name="fmu_block", first_step_at_zero=False)
+    )
 
     # connections
     builder.connect(ctrl.output_ports[0], fmu_block.input_ports[0])
@@ -116,9 +120,9 @@ def test_FMU_StartTime(start_time, show_plot=False):
     input_val = 2.0
     two = builder.add(Constant(input_val, name="two"))
     # The expectations below are phrased against outputs that leave their
-    # initial value at t=0, so fire the first step there. The block default
-    # offsets the first step to t=dt (Modelica clocked-block convention),
-    # which shifts every sample by one.
+    # initial value at t=0, so fire the first step there (the block
+    # default, stated explicitly); firing it at t=dt shifts every sample
+    # by one.
     fmu_block = builder.add(
         ModelicaFMU(
             fmu_file,

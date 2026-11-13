@@ -367,7 +367,7 @@ class ModelicaFMU(LeafSystem):
         output_names: list[str] = None,
         parameters: dict = None,
         start_time: float = 0.0,
-        first_step_at_zero: bool = False,
+        first_step_at_zero: bool = True,
         **kwargs,
     ):
         """Load and execute an FMU for Co-Simulation.
@@ -407,19 +407,16 @@ class ModelicaFMU(LeafSystem):
             output_names (list[str], optional): if set, only expose these outputs
             parameters (dict, optional): dictionary of parameter overrides
             start_time (float, optional): FMU experiment start time.
-            first_step_at_zero (bool, optional): Default ``False``. The
-                first FMU step fires at ``t=dt`` (Modelica clocked-block
-                convention: the periodic update is offset by one sample),
-                so the block's outputs at ``t=0`` reflect the FMU's
-                initial state (post-``setupExperiment``, pre-step) and
-                only switch to "post-first-step" values from ``t=dt``
-                onward. This introduces a one-sample phase lag versus an
-                FMU exported with ``offset=0`` semantics, which weakens
-                FMU round-trip byte-equivalence. Pass
-                ``first_step_at_zero=True`` to fire the first step at
-                ``t=0`` so the outputs leave their initial value as soon
-                as the simulation begins. Surfaced as the FMU offset
-                asymmetry in a follow-up finding.
+            first_step_at_zero (bool, optional): Default ``True``. The
+                first FMU step fires at ``t=0``: each update reads the
+                FMU's outputs at the current communication point, sets
+                the inputs, then steps to the next point, so the output
+                at ``t = k dt`` is the FMU's output at ``k dt`` — the
+                trace an FMI master such as ``fmusim`` records. Pass
+                ``False`` to fire the first step at ``t=dt`` instead
+                (offset by one sample), which holds the initial outputs
+                through ``t=dt`` and records one communication step
+                behind that trace.
             kwargs: ignored
         """
         try:
@@ -450,7 +447,7 @@ class ModelicaFMU(LeafSystem):
         output_names: list[str] = None,
         parameters: dict = None,
         start_time: float = 0.0,
-        first_step_at_zero: bool = False,
+        first_step_at_zero: bool = True,
     ):
         self.dt = dt
 
@@ -696,12 +693,10 @@ class ModelicaFMU(LeafSystem):
             # we can call the untraceable FMU object.
             return _fmu_step(time, state, tuple(inputs))
 
-        # ``offset=dt`` (default) honors the Modelica clocked-block
-        # convention so the block's outputs at ``t=0`` reflect the FMU's
-        # ``setupExperiment`` state. ``first_step_at_zero=True`` fires
-        # the first step at ``t=0``, eliminating the one-sample phase
-        # lag for users who exported the FMU with that semantics. See
-        # the constructor docstring.
+        # ``first_step_at_zero`` (default) fires at 0, dt, ... so the
+        # output at ``k dt`` is the FMU's output there, as an FMI master
+        # records it; ``offset=dt`` records one communication step behind.
+        # See the constructor docstring.
         self._first_step_at_zero = first_step_at_zero
         self.declare_periodic_update(
             _step,
