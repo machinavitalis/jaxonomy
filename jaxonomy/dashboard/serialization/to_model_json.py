@@ -220,13 +220,17 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
         kd = str(block.parameters["kd"])
         n = str(block.parameters["n"])
         initial_state = str(block.parameters["initial_state"])
-        return {
+        params = {
             "Kp": Parameter(value=kp),
             "Ki": Parameter(value=ki),
             "Kd": Parameter(value=kd),
             "N": Parameter(value=n),
             "initial_state": Parameter(value=initial_state),
         }
+        if block.initial_state_index is not None:
+            # the port it adds is linked to in the document
+            params["enable_external_initial_state"] = Parameter(value="True")
+        return params
     elif isinstance(block, TransferFunction) or isinstance(
         block, TransferFunctionDiscrete
     ):

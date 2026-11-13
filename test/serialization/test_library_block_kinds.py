@@ -119,6 +119,26 @@ def _pid_2dof():
     return b.build(name="root")
 
 
+def _pid_external_initial_state():
+    b = DiagramBuilder()
+    r = b.add(library.Step(start_value=0.0, end_value=1.0, step_time=0.3, name="r"))
+    err = b.add(library.Adder(2, operators="+-", name="err"))
+    pid = b.add(
+        library.PID(
+            kp=2.0, ki=1.0, kd=0.1, n=10.0,
+            enable_external_initial_state=True, name="blk",
+        )
+    )
+    x0 = b.add(library.Constant(0.3, name="x0"))
+    plant = b.add(library.Integrator(initial_state=0.0, name="plant"))
+    b.connect(r.output_ports[0], err.input_ports[0])
+    b.connect(plant.output_ports[0], err.input_ports[1])
+    b.connect(err.output_ports[0], pid.input_ports[0])
+    b.connect(x0.output_ports[0], pid.input_ports[1])
+    b.connect(pid.output_ports[0], plant.input_ports[0])
+    return b.build(name="root")
+
+
 def _band_limited_noise():
     b = DiagramBuilder()
     b.add(
@@ -202,6 +222,7 @@ CASES = {
         lbu=-0.5, ubu=0.5, soft_terminal_weight=10.0
     )(),
     "core.PIDController2DOF": _pid_2dof,
+    "core.PID-external-initial-state": _pid_external_initial_state,
     "core.BandLimitedNoise": _band_limited_noise,
     "core.EnabledSubsystem-reset": lambda: _enabled("reset", initial_value=-1.0)(),
     "core.EnabledSubsystem-hold": lambda: _enabled("hold", hold_period=0.05)(),

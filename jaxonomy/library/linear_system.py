@@ -12,7 +12,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..framework import LeafSystem, parameters
+from ..framework import DependencyTicket, LeafSystem, parameters
+from ..framework.system_base import UpstreamEvalError
 from ..logging import logger
 from jaxonomy.lazy_loader import LazyLoader
 from jaxonomy.framework.error import StaticError, ErrorCollector
@@ -283,6 +284,9 @@ class PID(LTISystem):
 
     Input ports:
         (0) e: Error signal (scalar)
+        (1) The initial state, when ``enable_external_initial_state`` is
+            True. It is read once, when the context is created, and does
+            not feed through to the output.
 
     Output ports:
         (0) u: Control signal (scalar)
@@ -293,6 +297,9 @@ class PID(LTISystem):
         kd: Derivative gain
         n: Derivative filter coefficient
         initial_state: Initial state of the integral term (default: 0)
+        enable_external_initial_state: Take the initial state from input
+            port 1 instead of the ``initial_state`` parameter (default:
+            False).
     """
 
     @parameters(
@@ -309,14 +316,12 @@ class PID(LTISystem):
         enable_external_initial_state=False,
         **kwargs,
     ):
-        if enable_external_initial_state:
-            raise NotImplementedError(
-                "External initial state not yet implemented for PID"
-            )
-
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         initialize_states = npa.array([initial_state, 0.0])
         super().__init__(A, B, C, D, initialize_states=initialize_states, **kwargs)
+        self.initial_state_index = None
+        if enable_external_initial_state:
+            self.initial_state_index = self.declare_input_port()
 
     def _get_abcd(self, kp, ki, kd, n):
         A = npa.array([[0.0, 1.0], [0.0, -n]])
@@ -331,9 +336,10 @@ class PID(LTISystem):
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         A, B, C, D, _, _, _ = _reshape(A, B, C, D)
 
-        return self._eval_output_base(C, D, state, *inputs)
+        # the error only; an initial-state port is not read here
+        return self._eval_output_base(C, D, state, *inputs[:1])
 
-    def ode(self, time, state, u, **params):
+    def ode(self, time, state, u, *_initial_state, **params):
         kp, ki, kd, n = params["kp"], params["ki"], params["kd"], params["n"]
 
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
@@ -345,6 +351,42 @@ class PID(LTISystem):
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         initialize_states = npa.array([initial_state, 0.0])
         self._init_state(A, B, C, D, initialize_states)
+        if self.initial_state_index is not None:
+            # The output reads the error only: the initial-state port
+            # must not count as feedthrough.
+            self.configure_output_port(
+                self._output_port_idx,
+                self._eval_output,
+                default_value=0.0,
+                requires_inputs=[0] if self.is_feedthrough else False,
+                prerequisites_of_calc=(
+                    [self.input_ports[0].ticket]
+                    if self.is_feedthrough
+                    else [DependencyTicket.nothing]
+                ),
+            )
+
+    def initialize_static_data(self, context):
+        """Set the initial state from the input port, if specified via config"""
+        if self.initial_state_index is not None:
+            try:
+                initial_state = self.eval_input(context, self.initial_state_index)
+                self.configure_continuous_state_default_value(
+                    self._continuous_state_id,
+                    npa.array([npa.reshape(initial_state, ()), 0.0]),
+                )
+                local_context = context[self.system_id].with_continuous_state(
+                    self._default_continuous_state
+                )
+                context = context.with_subcontext(self.system_id, local_context)
+            except UpstreamEvalError:
+                # The diagram has only been partially created; the port is
+                # read again when the root context is created.
+                logger.debug(
+                    "PID.initialize_static_data: UpstreamEvalError. "
+                    "Continuing without default value initialization."
+                )
+        return super().initialize_static_data(context)
 
 
 #: Alias for :class:`PID` — continuous-time PID controller.

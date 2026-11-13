@@ -636,6 +636,61 @@ class TestPID:
         out = pid.output_ports[0].eval(context)
         assert out == 3.0
 
+    def test_external_initial_state_runs_as_the_parameter(self):
+        """The initial-state port sets the state the ``initial_state``
+        parameter sets; the output does not feed through from it."""
+
+        def run(external):
+            builder = jaxonomy.DiagramBuilder()
+            error = builder.add(library.Sine(frequency=2.0, name="e"))
+            if external:
+                pid = builder.add(
+                    library.PID(
+                        kp=1.0, ki=2.0, kd=0.1, n=10.0,
+                        enable_external_initial_state=True, name="pid",
+                    )
+                )
+                x0 = builder.add(library.Constant(0.5, name="x0"))
+                builder.connect(x0.output_ports[0], pid.input_ports[1])
+            else:
+                pid = builder.add(
+                    library.PID(
+                        kp=1.0, ki=2.0, kd=0.1, n=10.0, initial_state=0.5, name="pid"
+                    )
+                )
+            builder.connect(error.output_ports[0], pid.input_ports[0])
+            diagram = builder.build()
+            context = diagram.create_context()
+            np.testing.assert_array_equal(
+                context[pid.system_id].continuous_state, [0.5, 0.0]
+            )
+            results = jaxonomy.simulate(
+                diagram, context, (0.0, 2.0),
+                recorded_signals={"u": pid.output_ports[0]},
+            )
+            return pid, np.asarray(results.time), np.asarray(results.outputs["u"])
+
+        _, t0, u0 = run(external=False)
+        _, t1, u1 = run(external=True)
+        np.testing.assert_array_equal(t1, t0)
+        np.testing.assert_array_equal(u1, u0)
+
+        # the command fed back into the initial-state port is not a loop
+        builder = jaxonomy.DiagramBuilder()
+        error = builder.add(library.Sine(name="e"))
+        pid = builder.add(
+            library.PID(
+                kp=1.0, ki=2.0, kd=0.1, n=10.0,
+                enable_external_initial_state=True, name="pid",
+            )
+        )
+        gain = builder.add(library.Gain(0.5, name="g"))
+        builder.connect(error.output_ports[0], pid.input_ports[0])
+        builder.connect(pid.output_ports[0], gain.input_ports[0])
+        builder.connect(gain.output_ports[0], pid.input_ports[1])
+        diagram = builder.build()
+        jaxonomy.simulate(diagram, diagram.create_context(), (0.0, 0.5))
+
 
 class TestLTISystem:
     def test_feedthrough(self):
