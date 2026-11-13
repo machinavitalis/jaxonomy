@@ -44,3 +44,17 @@ def test_bdf_runs_with_a_minimum_step_size():
     assert float(res.context.time) == 1.0
     assert not stops and res.early_stop is None
     np.testing.assert_allclose(res.context.continuous_state, np.exp(-1.0), rtol=1e-4)
+
+
+def test_a_run_that_succeeds_is_not_diagnosed(monkeypatch):
+    # The record shows no collapse and no forced step, so the report builds
+    # no labels or right-hand side for the run.
+    import jaxonomy.simulation.step_sizes as step_sizes
+
+    diagnosed = []
+    monkeypatch.setattr(
+        step_sizes, "state_labels", lambda *a: diagnosed.append(a) or []
+    )
+    res, stops = _simulate(Decay(), (0.0, 10.0), ode_solver_method="dopri5")
+    assert not stops and res.early_stop is None
+    assert diagnosed == []

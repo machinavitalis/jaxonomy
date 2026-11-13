@@ -394,6 +394,8 @@ def diagnose_steps(system, options, context, stats) -> tuple:
     if stats is None or context is None or not _concrete(stats):
         return None, None
     s = stats.view()
+    if int(s.n_forced) == 0 and max(int(s.best.n), int(s.run.n)) * WINDOW_STEPS < COLLAPSE_STEPS:
+        return None, None  # nothing to report: a run that succeeds stops here
     labels = state_labels(system, context)
     f = _flat_rhs(system, context)
 

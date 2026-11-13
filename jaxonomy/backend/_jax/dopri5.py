@@ -127,11 +127,12 @@ class Dopri5State(ODESolverState):
     t_window: float = None  # Time at the start of the current progress window
     # Index of the state whose error estimate was largest relative to its
     # tolerance on the last accepted step (kept only when the solver's
-    # ``track_limit`` is set, for a step-size profile; else -1), and whether
-    # that step was accepted at ``min_step_size`` with its error above
-    # tolerance.
+    # ``track_limit`` is set, for a step-size profile), and whether that step
+    # was accepted at ``min_step_size`` with its error above tolerance (kept
+    # only with a minimum step size). ``None`` otherwise, so the step loop
+    # does not carry them.
     limit: int = None
-    forced: bool = False
+    forced: bool = None
     # ``StepStats`` record of the run's steps for the early-stop report;
     # ``None`` when tracking is off (the reverse-mode adjoint).
     steps: object = None
@@ -145,8 +146,6 @@ class Dopri5State(ODESolverState):
             self.t_prev = self.t
         if self.t_window is None:
             self.t_window = self.t
-        if self.limit is None:
-            self.limit = jnp.full((), -1, dtype=int)
 
     # Inherits docstring from `ODESolverState`
     def eval_interpolant(self, t_eval: float) -> Array:
@@ -276,7 +275,14 @@ class Dopri5Solver(ODESolverImpl):
         # numerically identical (still f64 throughout) — only the weak→strong
         # bit changes.
         t0 = jnp.asarray(t0, dtype=xc0.dtype)
-        return Dopri5State(xc0, t0, f0, dt, unravel=unravel)
+        return Dopri5State(
+            xc0, t0, f0, dt, unravel=unravel,
+            limit=(
+                jnp.full((), -1, dtype=int)
+                if getattr(self, "track_limit", False) else None
+            ),
+            forced=jnp.zeros((), dtype=bool) if self.hmin > 0.0 else None,
+        )
 
     def mean_error_ratio(self, error_estimate, y0, y1):
         err_tol = self.atol + self.rtol * jnp.maximum(jnp.abs(y0), jnp.abs(y1))
