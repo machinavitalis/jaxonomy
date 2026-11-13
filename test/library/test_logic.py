@@ -202,6 +202,38 @@ class TestLogicalReducer:
         )
 
 
+class TestComparator:
+    @pytest.mark.parametrize("with_state", [False, True])
+    @pytest.mark.parametrize("operator", [">", "<=", "=="])
+    def test_output_switches_at_the_crossing_with_nothing_continuous_downstream(
+        self, operator, with_state
+    ):
+        # The comparison is only recorded: no ODE reads it, so only an event
+        # of its own puts a step at the crossing.
+        b = jaxonomy.DiagramBuilder()
+        clock = b.add(library.Clock(name="clock"))
+        two = b.add(library.Constant(2.0, name="two"))
+        cmp = b.add(library.Comparator(operator=operator, atol=0.0, name="cmp"))
+        b.connect(clock.output_ports[0], cmp.input_ports[0])
+        b.connect(two.output_ports[0], cmp.input_ports[1])
+        if with_state:
+            one = b.add(library.Constant(1.0, name="one"))
+            x = b.add(library.Integrator(0.0, name="x"))
+            b.connect(one.output_ports[0], x.input_ports[0])
+        d = b.build()
+        tf = 6.0
+        options = jaxonomy.SimulatorOptions()
+        r = jaxonomy.simulate(
+            d, d.create_context(), (0.0, tf), options=options,
+            recorded_signals={"y": cmp.output_ports[0]},
+        )
+        t, y = np.asarray(r.time), np.asarray(r.outputs["y"])
+        switched = np.flatnonzero(y != y[0])
+        assert switched.size, "the output never switched"
+        tol = tf / 2**options.zc_bisection_loop_count + 1e-12
+        assert abs(t[switched[0]] - 2.0) <= tol, t[switched[0] - 1 : switched[0] + 1]
+
+
 if __name__ == "__main__":
     TestLogicalOperator().test_scalar()
     TestLogicalOperator().test_array()

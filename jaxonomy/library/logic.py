@@ -75,7 +75,12 @@ class Comparator(LeafSystem):
         (0) The result of the comparison (boolean signal)
 
     Events:
-        An event is triggered when the output changes from true to false or vice versa.
+        An event is triggered when the output changes from true to false or vice
+        versa, so the output switches at that instant, whenever the inputs vary
+        with time or continuous state and the output feeds an ODE or no other
+        block (it is only recorded or exported).  An output that feeds other
+        blocks and no ODE, such as one sampled by a discrete block, declares
+        none.
     """
 
     @parameters(static=["operator", "atol", "rtol"])
@@ -109,6 +114,8 @@ class Comparator(LeafSystem):
         self.atol = atol
 
         compare = func_lookup[operator]
+        self._compare = compare
+        self._ordering = operator not in ("==", "!=")
 
         def _compute_output(_time, _state, *inputs, **_params):
             return compare(*inputs)
@@ -118,7 +125,6 @@ class Comparator(LeafSystem):
             _compute_output,
             prerequisites_of_calc=[port.ticket for port in self.input_ports],
         )
-        self.evt_direction = self._process_operator(operator)
 
     def _equal(self, x, y):
         if npa.issubdtype(x.dtype, npa.floating):
@@ -131,22 +137,53 @@ class Comparator(LeafSystem):
         return x != y
 
     def _zero_crossing(self, _time, _state, *inputs, **_params):
+        if not self._ordering:
+            # Equal within tolerances holds on a narrow window around the
+            # zero of the difference; its sign change is what finds it.
+            return self._residual(_time, _state, *inputs)
+        # +1 where the comparison holds, -1 where it does not: the event is
+        # located at the first instant the output has changed, either way, so
+        # a strict comparison is already switched there.
+        return npa.where(self._compare(*inputs), 1.0, -1.0)
+
+    def _residual(self, _time, _state, *inputs, **_params):
         return inputs[0] - inputs[1]
 
-    def _process_operator(self, operator):
-        if operator in ["<", "<="]:
-            return "positive_then_non_positive"
-        if operator in [">", ">="]:
-            return "negative_then_non_negative"
-        return "crosses_zero"
+    def _feeds_a_block(self):
+        """Whether the output reaches an input of another leaf block, through
+        the ports of the diagrams that export it."""
+        stack, seen = list(self.output_ports[0].tracker.subscribers), set()
+        while stack:
+            tracker = stack.pop()
+            if id(tracker) in seen:
+                continue
+            seen.add(id(tracker))
+            owner = tracker.owning_system
+            if isinstance(owner, LeafSystem):
+                if owner is not self:
+                    return True
+            else:
+                stack.extend(tracker.subscribers)
+        return False
 
     def initialize_static_data(self, context):
-        # Add a zero-crossing event so ODE solvers can't try to integrate
-        # through a discontinuity. For efficiency, only do this if the output is
-        # fed to an ODE.
-        if not self.has_zero_crossing_events and is_discontinuity(self.output_ports[0]):
+        # The event the class promises, at every change of the output, when
+        # the inputs vary continuously (with time or continuous state) and
+        # the instant shows: an ODE reads the output (and must not integrate
+        # through the step), or no other block does, so the output is only
+        # recorded or exported.  Blocks that sample it periodically do not
+        # need it, and an event would only add samples.
+        tracker = self.output_ports[0].tracker
+        varies = tracker.depends_on([DependencyTicket.time, DependencyTicket.xc])
+        shows = (
+            tracker.is_prerequisite_of([DependencyTicket.xcdot])
+            or not self._feeds_a_block()
+        )
+        if not self.has_zero_crossing_events and varies and shows:
             self.declare_zero_crossing(
-                self._zero_crossing, direction=self.evt_direction
+                self._zero_crossing,
+                direction="crosses_zero",
+                grad_guard=self._residual if self._ordering else None,
             )
 
         return super().initialize_static_data(context)
