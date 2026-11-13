@@ -306,7 +306,7 @@ def _container_submodel(node: SystemBase) -> JaxonomyDiagram | None:
         raise ContainerExportError(
             f"{type(node).__name__} {node.name_path_str!r} runs a Python "
             f"callable as its submodel, which has no document form; give it a "
-            f"stateless Diagram as its submodel to export it"
+            f"Diagram as its submodel to export it"
         )
     if getattr(node, "_state_dynamics", None) is not None:
         raise ContainerExportError(

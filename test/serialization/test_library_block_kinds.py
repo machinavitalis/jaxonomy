@@ -235,6 +235,29 @@ def _enabled(mode, **kwargs):
     )
 
 
+def _integrating_submodel():
+    """A sub-diagram with continuous state: ``y = x``, ``x' = u_0 - u_1``."""
+    b = DiagramBuilder()
+    diff = b.add(library.Adder(2, operators="+-", name="diff"))
+    integral = b.add(library.Integrator(0.25, name="integral"))
+    b.connect(diff.output_ports[0], integral.input_ports[0])
+    b.export_input(diff.input_ports[0], name="u_0")
+    b.export_input(diff.input_ports[1], name="u_1")
+    b.export_output(integral.output_ports[0], name="y")
+    return b.build(name="sub")
+
+
+def _enabled_integrator(state_mode, mode="reset", **kwargs):
+    pulse = library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.8, name="gate")
+    return lambda: _container(
+        library.EnabledSubsystem(
+            _integrating_submodel(), n_inputs=2, mode=mode,
+            state_mode=state_mode, name="blk", **kwargs,
+        ),
+        pulse,
+    )
+
+
 def _triggered():
     pulse = library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.4, name="gate")
     return _container(
@@ -276,6 +299,13 @@ CASES = {
     "core.EnabledSubsystem-reset": lambda: _enabled("reset", initial_value=-1.0)(),
     "core.EnabledSubsystem-hold": lambda: _enabled("hold", hold_period=0.05)(),
     "core.EnabledSubsystem-passthrough": lambda: _enabled("passthrough")(),
+    "core.EnabledSubsystem-state-hold": lambda: _enabled_integrator("hold")(),
+    "core.EnabledSubsystem-state-reset": lambda: _enabled_integrator(
+        "reset", mode="hold", hold_period=0.05
+    )(),
+    "core.EnabledSubsystem-state-free": lambda: _enabled_integrator(
+        "free", mode="passthrough"
+    )(),
     "core.TriggeredSubsystem": _triggered,
     "core.ZeroCrossingTriggeredSubsystem": _zero_crossing_triggered,
 }
@@ -389,6 +419,66 @@ def test_container_submodel_diagram_behaves_as_the_callable():
         np.testing.assert_allclose(y1, y0, rtol=0.0, atol=1e-12)
 
 
+@pytest.mark.parametrize("state_mode", ["hold", "reset", "free"])
+def test_enabled_subsystem_advances_a_submodel_with_continuous_state(state_mode):
+    """An Integrator inside the submodel integrates under ``state_mode``:
+    held while disabled, reset to its initial value on enable edges, or
+    free-running; the output is the submodel's, gated by ``mode``."""
+    b = DiagramBuilder()
+    blk = b.add(
+        library.EnabledSubsystem(
+            _integrating_submodel(), n_inputs=2, mode="reset",
+            initial_value=-1.0, state_mode=state_mode, name="blk",
+        )
+    )
+    gate = b.add(library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.8, name="gate"))
+    one = b.add(library.Constant(1.0, name="one"))
+    zero = b.add(library.Constant(0.0, name="zero"))
+    b.connect(gate.output_ports[0], blk.input_ports[0])
+    b.connect(one.output_ports[0], blk.input_ports[1])
+    b.connect(zero.output_ports[0], blk.input_ports[2])
+    t, y = _trajectory(b.build(name="root"))
+
+    phase = np.mod(t, 0.8)
+    enabled = phase < 0.4
+    on_time = 0.4 * np.floor(t / 0.8) + np.minimum(phase, 0.4)
+    x = 0.25 + {
+        "hold": on_time,
+        "reset": np.where(enabled, phase, 0.0),
+        "free": t,
+    }[state_mode]
+    away_from_edges = np.minimum(np.abs(phase - 0.4), np.minimum(phase, 0.8 - phase)) > 1e-6
+    expected = np.where(enabled, x, -1.0)
+    # A Pulse's edges are not located by the solver (in "hold" no event
+    # stops the step there), so the integral is off by what an
+    # Integrator fed by the gated input in a plain diagram is (~1.5e-4).
+    np.testing.assert_allclose(y[away_from_edges], expected[away_from_edges], atol=1e-3)
+
+
+def test_enabled_subsystem_state_differentiates():
+    """d/dc of the held integral of ``2 c`` over [0, 1], gated on for 0.6 s."""
+    options = SimulatorOptions(enable_autodiff=True)
+
+    def final_state(c):
+        b = DiagramBuilder()
+        blk = b.add(
+            library.EnabledSubsystem(
+                _integrating_submodel(), n_inputs=2, state_mode="hold", name="blk"
+            )
+        )
+        gate = b.add(library.Pulse(amplitude=1.0, pulse_width=0.5, period=0.8, name="gate"))
+        u_0 = b.add(library.Constant(1.0, name="u_0"))
+        u_1 = b.add(library.Constant(-1.0, name="u_1"))
+        b.connect(gate.output_ports[0], blk.input_ports[0])
+        b.connect(u_0.output_ports[0], blk.input_ports[1])
+        b.connect(u_1.output_ports[0], blk.input_ports[2])
+        diagram = b.build(name="root").with_parameters({"u_0.value": c})
+        results = simulate(diagram, diagram.create_context(), (0.0, 1.0), options=options)
+        return results.context[diagram["blk"].system_id].continuous_state[0]
+
+    np.testing.assert_allclose(float(jax.grad(final_state)(1.0)), 0.6, rtol=1e-3)
+
+
 def test_container_submodel_diagram_differentiates_as_the_callable():
     options = SimulatorOptions(enable_autodiff=True)
 
@@ -449,22 +539,44 @@ def test_container_with_python_code_refuses_export(make):
 
 
 @pytest.mark.parametrize(
-    "inner, offender",
+    "inner, offender, container",
     [
-        (lambda: library.Integrator(0.0, name="state"), "continuous state"),
-        (lambda: library.UnitDelay(0.1, initial_state=0.0, name="state"), "discrete state"),
-        (lambda: library.ZeroOrderHold(0.1, name="state"), "periodic"),
+        (
+            lambda: library.Integrator(0.0, name="state"),
+            "continuous state",
+            lambda sub: library.TriggeredSubsystem(
+                sub, n_inputs=1, sample_period=0.1, name="blk"
+            ),
+        ),
+        (
+            lambda: library.UnitDelay(0.1, initial_state=0.0, name="state"),
+            "discrete state",
+            lambda sub: library.EnabledSubsystem(sub, n_inputs=1, name="blk"),
+        ),
+        (
+            lambda: library.ZeroOrderHold(0.1, name="state"),
+            "periodic",
+            lambda sub: library.EnabledSubsystem(sub, n_inputs=1, name="blk"),
+        ),
     ],
     ids=["integrator", "unit_delay", "zero_order_hold"],
 )
-def test_container_refuses_a_submodel_diagram_with_state(inner, offender):
+def test_container_refuses_a_submodel_diagram_with_state(inner, offender, container):
     b = DiagramBuilder()
     blk = b.add(inner())
     b.export_input(blk.input_ports[0], name="u_0")
     b.export_output(blk.output_ports[0], name="y")
     sub = b.build(name="sub")
     with pytest.raises(ValueError, match=f"'state'.*{offender}"):
-        library.EnabledSubsystem(sub, n_inputs=1, name="blk")
+        container(sub)
+
+
+def test_enabled_subsystem_with_a_stateful_submodel_takes_no_state_dynamics():
+    with pytest.raises(ValueError, match="state_dynamics"):
+        library.EnabledSubsystem(
+            _integrating_submodel(), n_inputs=2,
+            state_dynamics=lambda t, x, u0, u1: -x, initial_state=0.0, name="blk",
+        )
 
 
 def test_container_refuses_a_submodel_diagram_with_other_ports():
