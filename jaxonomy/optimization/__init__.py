@@ -41,6 +41,7 @@ from .objectives import (
 from .pid_autotuning import AutoTuner
 from .training import Trainer
 from .parameter_tuning import tune_parameters, TuningResult
+from .worst_case import WorstCase, worst_case_search
 from .pareto import ParetoFront, non_dominated, pareto_front
 from .implicit import implicit_solver
 
@@ -67,6 +68,8 @@ __all__ = [
     "AutoTuner",
     "tune_parameters",
     "TuningResult",
+    "WorstCase",
+    "worst_case_search",
     "ParetoFront",
     "non_dominated",
     "pareto_front",
