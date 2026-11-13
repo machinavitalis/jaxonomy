@@ -105,6 +105,29 @@ class Requirement:
             return (self.bound - value) / scale
         return (value - self.bound) / scale
 
+    def constraint(self, run):
+        """A constraint value for an optimizer: >= 0 exactly when the
+        requirement holds on ``run``.
+
+        The margin of the metric, except for an upper bound on a named
+        ``"settling_time"``: there it is ``1 - excursion / band``, with
+        ``excursion`` the response's largest distance from its final value
+        after the bound (:func:`~jaxonomy.library.trajectory_metrics.band_excursion`).
+        The settling time jumps as the parameters move the last excursion
+        from one oscillation peak to another, and is infinite for a response
+        that has not settled by the end of the record; the excursion is
+        continuous and finite, and has the same sign."""
+        if self.metric == "settling_time" and self.sense == "<=":
+            from ..library.trajectory_metrics import band_excursion
+
+            opts = dict(self.options)
+            band = opts.pop("band", 0.02)
+            excursion = band_excursion(
+                run.time, run.outputs[self.signal], after=self.bound, **opts
+            )
+            return 1.0 - excursion / band
+        return self.margin(self.value(run))
+
 
 class _Row:
     """One member of a batch, read as a run."""

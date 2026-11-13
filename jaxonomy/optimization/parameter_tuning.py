@@ -101,6 +101,11 @@ class TuningResult:
         message: Human-readable status from the underlying optimizer.
         raw: Underlying `OptimizationResult` from the optimizer framework
             (for inspection of optimizer-specific fields).
+        trace: One row per iteration: ``{"iteration", "objective", <each
+            parameter>}``.
+        params_0, bounds: The starting values and bounds, for the change table.
+        margins: ``{requirement name: margin}`` at the result, when
+            ``requirements`` were given (each >= 0 when it holds).
         param_names: Flat parameter names (``"theta[1]"`` for an entry of an
             array parameter), the order of ``covariance``.
         covariance: Parameter covariance at the optimum, ``sigma^2 (J^T J)^-1``
@@ -128,6 +133,10 @@ class TuningResult:
     success: bool = True
     message: str = ""
     raw: Optional[OptimizationResult] = None
+    trace: list = field(default_factory=list)
+    params_0: dict = field(default_factory=dict)
+    bounds: Optional[dict] = None
+    margins: dict = field(default_factory=dict)
     param_names: list = field(default_factory=list)
     covariance: Optional[np.ndarray] = None
     standard_errors: Optional[dict] = None
@@ -150,6 +159,26 @@ class TuningResult:
                 "no confidence intervals: pass residual_fn to tune_parameters"
             )
         return self.confidence_intervals[name]
+
+    def change_table(self) -> list:
+        """One row per tuned parameter: ``{"name", "before", "after",
+        "lower", "upper"}``, then one per requirement: ``{"requirement",
+        "margin"}`` at the result."""
+        rows = []
+        for name in sorted(self.params):
+            lo, hi = (None, None) if not self.bounds or name not in self.bounds else self.bounds[name]
+            rows.append(
+                {
+                    "name": name,
+                    "before": np.asarray(self.params_0.get(name)).tolist(),
+                    "after": np.asarray(self.params[name]).tolist(),
+                    "lower": lo,
+                    "upper": hi,
+                }
+            )
+        rows.extend({"requirement": r, "margin": m} for r, m in self.margins.items())
+        return rows
+
 
 # ---------------------------------------------------------------------------
 # Internal Optimizable subclass — constructed dynamically per call
@@ -176,12 +205,17 @@ class _CallableOptimizable(Optimizable):
         set_params_fn,
         objective_fn,
         sim_options,
+        requirements=None,
         recorded_signals=None,
         record_interval=None,
+        requirement_guard=0.0,
     ):
+        self._guard = float(requirement_guard)
         self._set_params_fn = set_params_fn
         self._objective_fn = objective_fn
         self._params_init = dict(params_0)
+        # Set after the base class has probed the constraints on a context.
+        self._requirements = []
         super().__init__(
             diagram=diagram,
             base_context=base_context,
@@ -192,12 +226,21 @@ class _CallableOptimizable(Optimizable):
             recorded_signals=recorded_signals,
             record_interval=record_interval,
         )
+        self._requirements = list(requirements or [])
+        self.has_constraints = bool(self._requirements)
 
     def prepare_context(self, context, params: dict):
         return self._set_params_fn(context, params)
 
     def objective_from_context(self, context):
         return self._objective_fn(context)
+
+    def constraints_from_context(self, context):
+        if not self._requirements:
+            return None
+        return jnp.stack(
+            [jnp.asarray(r.constraint(context), dtype=float) for r in self._requirements]
+        ) - self._guard
 
     def optimizable_params(self, context) -> dict:
         # The framework calls this when params_0 was not supplied; in our
@@ -265,6 +308,8 @@ def tune_parameters(
     residual_fn: Optional[Callable[[Any], jax.Array]] = None,
     recorded_signals: Optional[Dict[str, Any]] = None,
     record_interval: Optional[float] = None,
+    requirements: Optional[list] = None,
+    requirement_guard: float = 1e-6,
     confidence_level: float = 0.95,
 ) -> TuningResult:
     """Tune scalar parameters of a jaxonomy diagram to minimize an objective.
@@ -317,12 +362,19 @@ def tune_parameters(
             ``context``) instead of the final context, so an objective or a
             residual can be any function of the recorded signals.
         record_interval: Grid spacing for `recorded_signals`, in seconds.
+        requirements: :class:`jaxonomy.uq.Requirement` list, each kept with a
+            margin >= 0 as a constraint of the fit (SLSQP is used, as
+            L-BFGS-B takes bounds only). Their margins at the result are in
+            ``TuningResult.margins``.
+        requirement_guard: Each requirement is held at a margin of at least
+            this (relative), so that a result on a constraint's boundary,
+            which an optimizer meets only to its tolerance, still meets it.
         confidence_level: Level of the confidence intervals (default 0.95).
 
     Returns:
         A `TuningResult` with optimal parameter values, the final objective,
-        and a reference to the raw optimizer result; with `residual_fn`, the
-        covariance and intervals.
+        the iteration trace, the change table, and a reference to the raw
+        optimizer result; with `residual_fn`, the covariance and intervals.
 
     Example (a fit with intervals)::
 
@@ -365,6 +417,13 @@ def tune_parameters(
             r = jnp.ravel(residual_fn(results))
             return jnp.sum(r * r)
 
+    if requirements and recorded_signals is None:
+        if any(isinstance(getattr(r, "metric", None), str) for r in requirements):
+            raise ValueError(
+                "a requirement on a named metric reads a recorded signal: pass "
+                "recorded_signals and record_interval"
+            )
+
     if sim_options is None:
         sim_options = SimulatorOptions(enable_autodiff=True)
 
@@ -386,12 +445,20 @@ def tune_parameters(
         set_params_fn=set_params,
         objective_fn=objective_fn,
         sim_options=sim_options,
+        requirements=requirements,
         recorded_signals=recorded_signals,
         record_interval=record_interval,
+        requirement_guard=requirement_guard,
     )
 
     # Resolve optimizer choice
     opt_kind, opt_method = _resolve_optimizer(optimizer)
+    if requirements and opt_kind == "scipy" and opt_method not in ("SLSQP", "trust-constr", "COBYLA"):
+        logger.info(
+            f"tune_parameters: {opt_method} takes no constraints; using SLSQP "
+            "to keep the requirements"
+        )
+        opt_method = "SLSQP"
 
     if verbose:
         logger.info(
@@ -443,7 +510,17 @@ def tune_parameters(
         success=success,
         message=message,
         raw=raw_result,
+        trace=list(getattr(raw_result, "trace", []) or []),
+        params_0={k: np.asarray(v) for k, v in params_0.items()},
+        bounds=None if bounds is None else dict(bounds),
     )
+    if requirements:
+        at_result = jax.jit(optimizable.run_simulation)(
+            {k: jnp.asarray(v) for k, v in optimal_params.items()}
+        )
+        result.margins = {
+            r.name: float(r.margin(r.value(at_result))) for r in requirements
+        }
     if residual_fn is not None:
         _attach_uncertainty(
             result, optimizable, residual_fn, optimal_params, confidence_level

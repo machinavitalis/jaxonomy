@@ -233,13 +233,18 @@ class OptimizableBase(ABC):
                 self.constraints_from_context(base_context) is not None
             )
 
-    @abstractmethod
     def optimizable_params(self, context) -> dict:
         """
         Extract optimizable model-specific parameters from the context.
         These should be in the form of a dict of Pytrees.
+
+        Only called when ``params_0`` is not given; override it, or pass
+        ``params_0``.
         """
-        pass
+        raise TypeError(
+            f"{type(self).__name__}: pass params_0 (the initial parameter values) "
+            "or override optimizable_params(context)"
+        )
 
     @abstractmethod
     def objective_from_context(self, context):

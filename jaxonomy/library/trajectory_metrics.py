@@ -27,6 +27,7 @@ from __future__ import annotations
 import jax.numpy as jnp
 
 __all__ = [
+    "band_excursion",
     "iae",
     "ise",
     "overshoot",
@@ -79,6 +80,24 @@ def settling_time(t, y, final_value, band=0.02, initial_value=None):
     t_cross = t[k_safe] + (edge - d0) / step * (t[k_safe + 1] - t[k_safe])
     t_in = jnp.where(k < 0, t[0], jnp.where(k >= n - 1, jnp.inf, t_cross))
     return t_in - t[0]
+
+
+def band_excursion(t, y, final_value, after, initial_value=None):
+    """Largest ``|y - final_value|``, in step amplitudes, from ``after``
+    seconds past the first sample to the end (the response interpolated
+    linearly, as :func:`settling_time` does).
+
+    ``settling_time(...) <= after`` exactly when this is at most ``band``.
+    Unlike the settling time, which jumps when the last excursion moves from
+    one oscillation peak to the previous one, this is continuous in the
+    parameters and finite for a response that never settles: the form an
+    optimizer can hold a settling requirement in."""
+    t = jnp.asarray(t)
+    d = _normalized(y, final_value, initial_value)
+    t_after = t[0] + after
+    at = jnp.interp(t_after, t, d)
+    late = jnp.where(t >= t_after, jnp.abs(d - 1.0), 0.0)
+    return jnp.maximum(jnp.max(late), jnp.abs(at - 1.0))
 
 
 def peak(t, y, reference=0.0):

@@ -19,6 +19,7 @@ from .framework import (
     NegativeNegativeLogTransform,
     NormalizeTransform,
 )
+from .framework.base.metrics import MetricsWriter
 from .multi_start import MultiStart, MultiStartResult
 from .sensitivity import compute_sensitivity, SensitivityResult
 from .confidence import compute_confidence_intervals, ConfidenceIntervalResult
@@ -61,6 +62,7 @@ __all__ = [
     "NLopt",
     "IPOPT",
     "DistributionConfig",
+    "MetricsWriter",
     "AutoTuner",
     "tune_parameters",
     "TuningResult",

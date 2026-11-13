@@ -31,6 +31,9 @@ class OptimizationResult:
             individual values are arbitrary. Checked, for up to 100
             parameters, by `Scipy`, `IPOPT`, `NLopt` and `Optax`, which also
             warn; empty otherwise (`Evosax`, `OptaxWithStochasticVars`).
+        trace: One row per iteration, ``{"iteration", "objective", <each
+            parameter>}``, kept by `Scipy` whether or not a ``MetricsWriter``
+            is passed. Empty for the other optimizers.
     """
 
     params: dict[str, Any]
@@ -41,6 +44,7 @@ class OptimizationResult:
     final_loss: float | None = None
     loss_history: list[float] = field(default_factory=list)
     unidentifiable_directions: list = field(default_factory=list)
+    trace: list[dict] = field(default_factory=list)
 
     # ------------------------------------------------------------------
     # Backward-compatible dict-like interface

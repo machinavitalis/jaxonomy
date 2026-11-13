@@ -114,6 +114,7 @@ class Scipy(Optimizer):
         self.optimal_params = None
         self.metrics_writer = metrics_writer
         self._loss_history: list[float] = []
+        self._trace: list[dict] = []
 
     def optimize(self):
         """Run optimization"""
@@ -200,17 +201,21 @@ class Scipy(Optimizer):
             else:
                 constraints = None
 
-            if self.metrics_writer is not None:
-                cb = (
-                    self._scipy_callback_new
-                    if self.opt_method in MINIMIZE_METHODS_NEW_CB
-                    else partial(self._scipy_callback_legacy, objective)
-                )
-            else:
-                cb = None
+            # The trace (one row per iteration) is always kept; a
+            # MetricsWriter also streams it to a CSV.
+            cb = (
+                self._scipy_callback_new
+                if self.opt_method.lower() in MINIMIZE_METHODS_NEW_CB
+                else partial(self._scipy_callback_legacy, objective)
+            )
+
+            def tracked(x):
+                f = objective(x)
+                self._last_eval = (np.array(x, copy=True), f)
+                return f
 
             opt_res: "sciopt.OptimizeResult" = sciopt.minimize(
-                objective,
+                tracked,
                 params,
                 method=self.opt_method,
                 jac=jac if use_jac else None,
@@ -251,32 +256,42 @@ class Scipy(Optimizer):
             final_loss=_final_loss,
             loss_history=list(self._loss_history),
             unidentifiable_directions=directions,
+            trace=list(self._trace),
         )
 
     # NOTE: if this turns out to be too expensive, we can throttle writes in the
     # MetricsWriter and only compute metrics when we need them.
     def _write_metrics(self, fun, x):
+        """Keep one trace row (iteration, objective, parameters) and stream it
+        to the MetricsWriter when there is one."""
         metrics = {}
+        row = {"iteration": len(self._trace) + 1}
         if fun is not None:
             metrics["fun"] = fun
+            row["objective"] = float(fun)
             self._loss_history.append(float(fun))
         if x is not None:
-            params: dict = self.optimizable.unflatten_params(x)
+            params: dict = self.optimizable.unflatten_params(jnp.asarray(x))
+            if self.optimizable.transformation is not None:
+                params = self.optimizable.transformation.inverse_transform(params)
             for k, v in params.items():
+                row[k] = np.asarray(v).tolist()
                 if np.asarray(v).shape == ():
                     metrics[k] = v
-        if len(metrics) > 0:
+        self._trace.append(row)
+        if self.metrics_writer is not None and len(metrics) > 0:
             self.metrics_writer.write_metrics(**metrics)
 
     def _scipy_callback_new(self, intermediate_result: "sciopt.OptimizeResult"):
-        fun = intermediate_result.get("fun")
-        if fun is not None:
-            self._loss_history.append(float(fun))
         self._write_metrics(
             intermediate_result.get("fun"), intermediate_result.get("x")
         )
 
     def _scipy_callback_legacy(self, objective, intermediate_results: np.ndarray):
-        fun = objective(intermediate_results)
-        self._loss_history.append(float(fun))
+        # The method evaluated the objective at this point already: reuse it.
+        last = getattr(self, "_last_eval", None)
+        if last is not None and np.array_equal(last[0], intermediate_results):
+            fun = last[1]
+        else:
+            fun = objective(intermediate_results)
         self._write_metrics(fun, intermediate_results)
