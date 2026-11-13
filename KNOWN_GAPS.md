@@ -161,10 +161,12 @@ Each entry has the same shape:
   Padé approximants with `pade_order=n`
   (`test/library/test_linear_analysis_on_diagrams.py`)
 - **What doesn't**: a sampled-data (discrete-time or multirate)
-  linearization. Other discrete or discontinuous blocks on the path
-  (`UnitDelay`, discrete filters, `Quantizer`, `Relay`) are held at
-  their operating-point output, so their dynamics are absent; `linearize`
-  names them in a warning
+  linearization. A single-rate discrete block on the path (`UnitDelay`,
+  a discrete filter, `Notch`) enters through its Tustin equivalent with
+  `discrete_blocks="tustin"`, which leaves out the held output's
+  half-sample delay; by default, and always for `Quantizer`, `Relay` and
+  multirate blocks, they are held at their operating-point output, so
+  their dynamics are absent; `linearize` names them in a warning
 - **Workaround**: linearize the continuous plant alone and discretize it
   with `discretize`, or replace a discrete block with its continuous
   equivalent for the analysis
@@ -196,7 +198,9 @@ Each entry has the same shape:
   collapsed (`test/simulation/test_early_stop_report.py`,
   `test/simulation/test_step_collapse_report.py`)
 - **What doesn't**: inside an outer `jax.jit`, `jax.vmap` or `jax.grad`
-  the run's facts are traced values, so no report is made; neither do
+  the run's facts are traced values, so no report is made; a recording
+  decimated because its buffer filled can put the first non-finite row
+  up to one stride after the reported time; neither do
   the vectorized paths of `simulate_batch` (its per-element loop, which
   calls `simulate`, does)
 - **Workaround**: check `results.context.time` against the horizon and
@@ -221,18 +225,28 @@ Each entry has the same shape:
   (`EXPOSE_INITIAL_STATES`), and the default-on cached-kernel
   `doStep` path is bit-identical to a fresh `simulate`
   (`test/library/test_fmu_slave.py`,
-  `test/library/test_fmu_export_binary.py`).
+  `test/library/test_fmu_export_binary.py`). An imported FMU with no
+  binary for the host but with C sources is compiled on load, and one
+  with neither is refused naming the platforms it ships
+  (`test/library/test_fmu_import_host_binary.py`); its first step fires
+  at t = 0, as an FMI master's does
+  (`test/library/test_fmu_import_first_step.py`).
 - **What doesn't**: no model-exchange import; no FMI 3
   scheduledExecution; validator coverage is FMI 2.0 export only
-  (imports are exercised by round-trip tests, not the static checkers)
+  (imports are exercised by round-trip tests, not the static checkers).
+  A build from sources compiles the files the model description
+  declares, with the system C compiler, and not on Windows; C++, FMI 3.0
+  and OpenModelica source FMUs are untested
 - **Exported FMUs are tool-coupled**: the slave runs as Python, so the
   importing side needs a Python environment with jaxonomy importable.
   There is no self-contained binary export.
 - **The bundled wrapper limits where an export can run.** `build_fmu`
   compiles nothing; it bundles the pre-built wrapper from the installed
   pythonfmu wheel, and that wrapper is x86-64 and links no libpython.
-  So a stock install produces FMUs that load only on x86-64, and only
-  under a Python FMI master (FMPy, jaxonomy) — a C/C++ master fails at
+  So a stock install produces FMUs that load only on x86-64 (the
+  pythonfmu 0.7.0 wheel ships no `darwin64` wrapper, so on a stock Mac
+  an export cannot load, nor can a pythonfmu FMU exported elsewhere),
+  and only under a Python FMI master (FMPy, jaxonomy) — a C/C++ master fails at
   `dlopen` with `undefined symbol: _Py_NoneStruct`. Neither shows up as
   a validator finding, because `fmpy.validate_fmu` and VDMCheck read
   `modelDescription.xml` and never load the binary.
@@ -243,31 +257,29 @@ Each entry has the same shape:
   `fmi2FreeInstance`. With it, a pure-C master runs an exported FMU on
   both x86-64 and aarch64 Linux. `wrapper_diagnostics()` reports which
   wrapper is installed, and `build_fmu` warns when it would produce an
-  FMU that cannot load.
+  FMU that cannot load. With a host wrapper installed, a pythonfmu FMU
+  exported on another OS loads too, given that wrapper.
 - **OpenModelica cannot import our FMUs, for its own reasons**:
   `importFMU` in OpenModelica 1.27.0 accepts FMI 2.0 model exchange
   only and rejects every co-simulation FMU, including ones OpenModelica
   itself exported. Our export is co-simulation only, so that pairing
   needs ME export (not implemented) rather than a fix on this side.
 
-### Nonlinear MPC — bounds at the nodes, and two transcriptions behind
+### Nonlinear MPC — bounds at the nodes
 
 - **Area**: `DirectTranscriptionNMPC`, `HermiteSimpsonNMPC`, `DirectShootingNMPC`
 - **Status**: known limitation
-- **What works**: `DirectTranscriptionNMPC` starts from its initial guesses,
-  warm-starts from the previous plan shifted one step, leaves the measured
-  first node unbounded and names the block, the time and the Ipopt status
-  when a solve fails.
+- **What works**: the three blocks start from their initial guesses and
+  warm-start from the previous plan shifted one step; the two
+  transcriptions leave the measured first node unbounded;
+  `DirectTranscriptionNMPC` names the block, the time and the Ipopt status
+  when a solve fails (`test/library/test_nmpc.py`).
 - **What doesn't**: state bounds hold at the transcription nodes only, so
   the plant can pass a bound between samples (on the planar quadrotor with
   a 0.35 rad tilt bound and 0.1 s nodes, the tilt reached 0.352 rad between
   them).
-  `HermiteSimpsonNMPC` still bounds its first node, so a measured state just
-  past a bound makes its problem infeasible, and it and `DirectShootingNMPC`
-  ignore `x_optvars_0` / `u_optvars_0` and warm-start from the unshifted plan.
 - **Workaround**: tighten the state bounds by the margin the plant needs
-  between samples; use `DirectTranscriptionNMPC` where a start may sit on a
-  bound.
+  between samples.
 
 ### State machines
 
@@ -290,9 +302,11 @@ Each entry has the same shape:
   events or messages between state machines (they communicate through
   signals only); a periodic chart (`time_mode="discrete"`) takes one
   transition per update; a zero-crossing chart's chain is traced as a
-  1000-step loop for every event when the run is differentiated, and
-  its loop check is a host callback, so `with_parameters` copies of a
-  diagram holding one compile their own kernel
+  1000-step loop for every event when the run is differentiated; a
+  loop that never settles is raised from the run's record by `simulate`,
+  `simulate_batch` and `FastRestartSimulator` only: in the optimization
+  runners and `simulate_distributed` the chart stops transitioning
+  without an error
 
 ### JSON model documents — what does not round-trip or load strictly
 
@@ -300,14 +314,14 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 145 of the 153 registered kinds round-trip through
+  registry, and 150 of the 156 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 136 kinds (a `StateMachine` whose guards and
-  actions fit the literal-only grammar among them) and refuses the 17
+  deterministic; the strict loader accepts 141 kinds (a `StateMachine` whose guards and
+  actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`)
 - **What doesn't**:
@@ -329,15 +343,23 @@ Each entry has the same shape:
     diagram was built exports as the parameter's own name (`"gain"`)
     rather than its value; an acausal component's replaced value does
     export
-  - eight registered kinds do not round-trip, each with its reason in the
+  - six registered kinds do not round-trip, each with its reason in the
     conformance test: two legacy aliases (`core.CosineWave`,
-    `acausal.electrical.BLDC`), the `core.CustomLeafSystem` fallback, the
-    Kalman filters built from Python callables, a `ModelicaFMU` built with
-    pythonfmu (one instance per process), `PyTwin` and `QuanserHAL`
-  - a container block (`EnabledSubsystem`, `TriggeredSubsystem`,
-    `ZeroCrossingTriggeredSubsystem`) exports only with a stateless
-    `Diagram` as its submodel; one built from a Python callable or with
-    `state_dynamics` raises `ContainerExportError`.
+    `acausal.electrical.BLDC`), the `core.CustomLeafSystem` fallback, a
+    `ModelicaFMU` built with pythonfmu (one instance per process),
+    `PyTwin` and `QuanserHAL`
+  - an extended or unscented Kalman filter exports only when built with
+    `for_continuous_plant` on a `Diagram` plant with constant `G`, `Q`
+    and `R`; one built from Python functions raises `PlantExportError`,
+    and a document naming a registered plant submodel loads permissively
+    only
+  - an `EnabledSubsystem` exports with a submodel `Diagram` whose blocks
+    hold continuous state; discrete state, periodic updates and zero
+    crossings inside a submodel are refused, `TriggeredSubsystem` and
+    `ZeroCrossingTriggeredSubsystem` take a stateless one, and a container
+    built from a Python callable or with `state_dynamics` raises
+    `ContainerExportError`. A stateful submodel is still declared
+    feedthrough from every input.
     `FiniteHorizonLinearQuadraticRegulator`, built from a plant and cost
     callables, has no kind
   - the MCP tools (`validate_model`, `run_simulation`, ...) load
@@ -373,8 +395,10 @@ Each entry has the same shape:
   seed of its own (`RandomNumber`, `WhiteNoise`, `UniformRandomNumber`,
   `PRBS`, `BandLimitedNoise`, `RandomSource`); the same seed gives
   bit-identical outputs and `require_seed=True` refuses a run that would
-  draw from `numpy.random`
-  (`test/simulation/test_job_seed.py`, `test/determinism/`)
+  draw from `numpy.random`; each manifest names every random block's seed
+  and where it came from (`ProvenanceManifest.random_seeds`)
+  (`test/simulation/test_job_seed.py`, `test/determinism/`,
+  `test/simulation/test_batch_members.py`)
 - **What doesn't**:
   - `simulate_distributed` and `Simulator.advance_to` take no `seed`;
     `seed_context(system, context, seed)` seeds a context for them.
@@ -481,7 +505,8 @@ Each entry has the same shape:
 - **What doesn't**: no real flight log is in the tests; a corrupt message
   inside a log is not skipped by searching for the next sync message, so
   the read stops with `ULogError`; the whole log is read into memory; the
-  format gives units only for timestamps, so field units are not reported
+  format gives units only for timestamps, so a field's unit is reported
+  only when the signal map states it (`read_ulog(..., units=)`)
 - **Workaround**: cut a log at the corrupt message with
   `allow_truncated=True`
 
@@ -492,8 +517,8 @@ Each entry has the same shape:
 - **Status**: known limitation
 - **What works**: every other registered block kind
   (`test/framework/test_with_parameters_copies.py`)
-- **What doesn't**: a diagram holding a `LinearDiscreteTimeMPC` (its OSQP
-  solver) or a `VideoSource` (its OpenCV capture) cannot be copied
+- **What doesn't**: a diagram holding a `VideoSource` (its OpenCV
+  capture) cannot be copied
 - **Workaround**: build the diagram again with the new value
 
 ### Sliding mode — one switch at a time
@@ -526,9 +551,89 @@ Each entry has the same shape:
   the major step (the Robertson problem on Dopri5) are slow but not
   reported; the cause is judged at one snapshot, with the run's
   final discrete state and modes, and the Jacobian only up to 200 states;
-  under BDF the limiting state comes from a Dopri5 trial step
+  under BDF the limiting state comes from a Dopri5 trial step; the step
+  loop runs a window at a time, which costs a warm run that succeeds
+  about 2 % on BDF, 4 % on an unrecorded and 7 % on a recorded Dopri5
+  run (two and 30 states)
 - **Workaround**: `step_size_profile(system, context, t_span)` shows every
   step
+
+### Studies — bounded by their budget and their model
+
+- **Area**: `record_trajectory`, `tune_parameters(residual_fn=,
+  requirements=)`, `pass_rate`, `margin_table`, `pareto_front`,
+  `worst_case_search`, `bake_off`
+- **Status**: partial
+- **What works**: a fit's Gauss-Newton covariance equals ordinary least
+  squares on a linear model and its 95 % intervals hold the truth in 93
+  or more of 100 seeded repeats on a first-order system, with standard
+  errors within 20 % of the repeats' spread
+  (`test/optimization/test_tune_parameters_intervals.py`); a pass rate's
+  bounds equal the exact binomial interval to 1e-9
+  (`test/uq/test_pass_rate.py`); a margin table equals hand-computed
+  margins exactly (`test/uq/test_margin_table.py`); a traced front lies
+  on an analytic one within 1e-3
+  (`test/optimization/test_pareto_front.py`); the worst-case search
+  finds a known worst corner within 1 % of its margin and a known worst
+  disturbance (`test/optimization/test_worst_case_search.py`); a
+  bake-off's rows equal separate runs
+  (`test/simulation/test_bake_off.py`)
+- **What doesn't**: intervals are Wald intervals from the linearization
+  at the optimum: on a mass-spring-damper the damping's 95 % interval
+  held the truth in 92 of 100 seeded repeats (the stiffness's in 98),
+  and a parameter at its bound or a strongly nonlinear model can
+  under-cover; no profile-likelihood interval; intervals need
+  `residual_fn`. The worst-case search climbs from a few starts and
+  returns the worst point it saw: a "no violation" is a statement about
+  its budget, not a proof. `pareto_front` steps one SLSQP solve per
+  level from the previous point, so a non-convex or disconnected front
+  can lose points, and its design variables must be dynamic parameters
+  reachable by dot path. `record_trajectory` makes every grid interval a
+  major step and bounds each interval's major steps
+  (`max_major_steps_per_interval`); under `jit` or `grad` an interval
+  that runs out of steps is reported only on `Trajectory.shortfall`. A
+  `bake_off` needs every design to carry the scenario parameters at the
+  same dot paths
+- **Workaround**: profile a doubtful parameter by refitting with it
+  fixed on a grid; add starts (`n_starts`, `n_refine`) where the metric
+  has several peaks
+
+### Linear MPC — bounds at the samples
+
+- **Area**: `LinearDiscreteTimeMPC(lbx=, ubx=, lby=, uby=, slack_weight=)`
+- **Status**: partial
+- **What works**: per-channel input bounds, state and output bounds on
+  the predicted samples and soft constraints, held in closed loop on a
+  model that is the plant (`test/library/test_linear_mpc_bounds.py`)
+- **What doesn't**: the bounds hold at the predicted samples only: a
+  continuous plant, or a plant the model does not match, can pass a
+  bound between samples; OSQP meets constraints to its `eps_abs` (1e-3
+  unless `osqp_settings` tightens it); the solve log's times are
+  wall-clock, kept on the host and not in the results; the stage cost
+  penalizes the input itself, not its distance from a steady-state
+  input, so a plant that needs a nonzero steady input settles short of a
+  reference unless the input weight is small
+- **Workaround**: tighten a state bound by the margin the plant needs
+  between samples; discretize the model by zero-order hold at the MPC
+  rate
+
+### Model-based feedforward — a linear model's inverse
+
+- **Area**: `ModelInverseFeedforward`, `SmoothTrajectory`
+- **Status**: partial
+- **What works**: the exact inverse of a SISO linear model with stable
+  zeros tracks a smooth move without feedback to 1e-6; feedforward
+  leaves the loop margins unchanged to 1e-9; a non-minimum-phase zero is
+  refused and named (`test/library/test_model_feedforward.py`)
+- **What doesn't**: SISO linear models only: a nonlinearity outside the
+  model is left to the feedback (on a motor with quadratic drag, a model
+  linearized at the move's mean speed cuts the tracking error 5.6 times,
+  where the motor's exact nonlinear inverse cut it 7.3 times); the
+  non-minimum-phase part of a model is not split off and inverted
+  approximately; `SmoothTrajectory` is a point-to-point polynomial move
+  only
+- **Workaround**: write the plant's nonlinear inverse as a
+  `FeedthroughBlock` fed by `SmoothTrajectory`'s derivatives
 
 ### Precision is process-wide while `simulate` runs
 
