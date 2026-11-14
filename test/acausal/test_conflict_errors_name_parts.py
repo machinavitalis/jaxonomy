@@ -14,6 +14,7 @@ import pytest
 import jaxonomy
 from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
 from jaxonomy.acausal import electrical as elec
+from jaxonomy.acausal import translational as trans
 from jaxonomy.acausal.error import AcausalModelError
 from jaxonomy.testing.markers import skip_if_not_jax
 
@@ -85,6 +86,37 @@ def _parallel_sources(series_resistor):
         ad.connect(a, "p", b, "p")
     ad.connect(b, "n", a, "n")
     return ev, ad
+
+
+def _joined_masses(x1, x2):
+    """A mass-spring-damper with a force, and a second mass on its node."""
+    ev, ad = EqnEnv(), AcausalDiagram()
+    force = trans.ForceSource(ev, name="push", f=1.0, enable_flange_b=True)
+    m1 = trans.Mass(ev, name="m1", M=2.0, initial_position=x1, initial_position_fixed=True)
+    m2 = trans.Mass(ev, name="m2", M=1.0, initial_position=x2, initial_position_fixed=True)
+    spring = trans.Spring(ev, name="spring", K=2.0)
+    damper = trans.Damper(ev, name="damper", D=0.4)
+    wall = trans.FixedPosition(ev, name="wall", initial_position=0.0)
+    for part in (spring, damper):
+        ad.connect(force, "flange_b", part, "flange_a")
+        ad.connect(force, "flange_a", part, "flange_b")
+    ad.connect(force, "flange_b", wall, "flange")
+    ad.connect(force, "flange_a", m1, "flange")
+    ad.connect(m2, "flange", m1, "flange")
+    return ev, ad
+
+
+def test_conflicting_fixed_positions_name_both_masses():
+    ev, ad = _joined_masses(0.1, 0.5)
+    with pytest.raises(AcausalModelError) as exc:
+        AcausalCompiler(ev, ad)()
+    msg = str(exc.value)
+    assert "m1_flange_x = 0.1" in msg and "m2_flange_x = 0.5" in msg, msg
+    assert sorted(c.name for c in exc.value.components) == ["m1", "m2"]
+
+
+def test_agreeing_fixed_mass_positions_compile_and_run():
+    _run(*_joined_masses(0.1, 0.1))
 
 
 def test_conflicting_fixed_currents_name_both_inductors_and_declared_values():
