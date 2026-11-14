@@ -1180,6 +1180,8 @@ class PIDDiscrete(LeafSystem):
 
     Output ports:
         (0) The control signal computed by the PID algorithm.
+        (1) integrator, when ``enable_output_integrator`` is True: the
+            running error integral ``e_int`` (the block's integrator state).
 
     Parameters:
         kp:
@@ -1202,6 +1204,9 @@ class PIDDiscrete(LeafSystem):
         filter_coefficient:
             The filter coefficient for the derivative filter.  Default is 1.0.  See
             DerivativeDiscrete documentation for details.
+        enable_output_integrator:
+            Add output port 1, the integrator state, so a run can record it.
+            Default False.
     """
 
     class DiscreteStateType(NamedTuple):
@@ -1225,6 +1230,7 @@ class PIDDiscrete(LeafSystem):
         filter_type="none",
         filter_coefficient=1.0,
         dtype=None,
+        enable_output_integrator=False,
         **kwargs,
     ):
         # T-038a-followup-other-blocks: per-block dtype override; stored
@@ -1252,6 +1258,9 @@ class PIDDiscrete(LeafSystem):
 
         # Declare an output port for the control signal
         self.control_output = self.declare_output_port()
+        self.integrator_output_index = _declare_integrator_output(
+            self, enable_output_integrator
+        )
 
         # NOTE:
         # An extra output port for the derivative value is not strictly necessary,
@@ -1339,6 +1348,7 @@ class PIDDiscrete(LeafSystem):
             default_value=initial_state,
             prerequisites_of_calc=[DependencyTicket.xd],
         )
+        _configure_integrator_output(self, initial_state)
 
     def reset_default_values(self, **dynamic_parameters):
         # T-038a-followup-other-blocks: keep the per-block dtype contract
@@ -1360,6 +1370,10 @@ class PIDDiscrete(LeafSystem):
         self.configure_output_port_default_value(
             self.control_output, initial_state
         )
+        if self.integrator_output_index is not None:
+            self.configure_output_port_default_value(
+                self.integrator_output_index, initial_state
+            )
 
     def _eval_derivative(self, _time, state, *inputs, **_params):
         # Filtered derivative estimate
@@ -2657,6 +2671,38 @@ def RateTransition(
 # ===========================================================================
 
 
+def _declare_integrator_output(block, enabled):
+    """Declare a PID block's optional ``integrator`` output, or ``None``;
+    :func:`_configure_integrator_output` configures it."""
+    if not enabled:
+        return None
+    return block.declare_output_port(None, name="integrator")
+
+
+def _configure_integrator_output(block, initial_state):
+    """The integrator state, sampled and held on the control output's tick:
+    at each tick, the ``e_int`` the control signal of that tick uses."""
+    if block.integrator_output_index is None:
+        return
+    block.configure_output_port(
+        block.integrator_output_index,
+        lambda _time, state, *_inputs, **_params: state.discrete_state.integral,
+        period=block.dt,
+        offset=0.0,
+        default_value=initial_state,
+        requires_inputs=False,
+        prerequisites_of_calc=[DependencyTicket.xd],
+    )
+
+
+def _per_ki(correction, ki):
+    """``correction`` to the integral term ``ki * e_int``, as a change of
+    ``e_int``: divided by ``ki`` (no change where ``ki`` is 0, which has no
+    integral term to wind up)."""
+    safe = npa.where(ki == 0, npa.ones_like(ki), ki)
+    return npa.where(ki == 0, npa.zeros_like(correction), correction / safe)
+
+
 class PIDController2DOF(LeafSystem):
     """Two-degree-of-freedom discrete-time PID controller.
 
@@ -2719,6 +2765,9 @@ class PIDController2DOF(LeafSystem):
 
     Output ports:
         (0) The control signal ``u`` computed by the 2-DOF PID law.
+        (1) integrator, when ``enable_output_integrator`` is True: the
+            integral ``e_int`` of ``r - y`` (the block's integrator state,
+            anti-windup and tracking corrections included).
 
     Parameters:
         kp:
@@ -2798,8 +2847,8 @@ class PIDController2DOF(LeafSystem):
 
             * ``"none"`` — no anti-windup; integrator update unchanged.
             * ``"back_calc"`` — back-calculation: subtract
-              ``(u_unsat - u_sat) / anti_windup_gain * dt`` from the
-              integrator each tick.  Smooth, fully differentiable.
+              ``(u_unsat - u_sat) / (Ki * anti_windup_gain) * dt`` from
+              the integrator each tick.  Smooth, fully differentiable.
             * ``"clamping"`` — integrator-tracking: only update the
               integral when the controller is *not* pushing further into
               saturation (``u_unsat == u_sat`` OR the error sign points
@@ -2808,9 +2857,12 @@ class PIDController2DOF(LeafSystem):
             Anti-windup is a no-op unless ``output_min`` or ``output_max``
             is also set.
         anti_windup_gain:
-            Tracking time constant ``Tt`` used by ``"back_calc"``.  Smaller
-            values pull the integrator back faster.  Default 1.0.
-            Differentiable through ``jax.grad``.
+            Tracking time constant ``Tt`` used by ``"back_calc"``, in
+            seconds: while saturated, the integral term ``Ki * e_int``
+            approaches the value that produces the saturated output with
+            this time constant, whatever ``Ki``.  Smaller values pull the
+            integrator back faster.  Default 1.0.  Differentiable through
+            ``jax.grad``.
         integrator_method:
             One of ``"forward_euler"`` (default), ``"backward_euler"``, or
             ``"trapezoidal"`` — selects the discretisation used to advance
@@ -2889,7 +2941,7 @@ class PIDController2DOF(LeafSystem):
             update::
 
                 e_track = u_ext - u_unsat
-                I[k+1] += (e_track / tracking_gain) * dt
+                I[k+1] += (e_track / (Ki * tracking_gain)) * dt
 
             This is the standard "tracking mode" / "manual mode"
             mechanism: while another controller (or an operator) drives
@@ -2903,8 +2955,10 @@ class PIDController2DOF(LeafSystem):
             Default False (byte-equivalent to phase 1).
         tracking_gain:
             Tracking time constant ``Tt`` for the tracking-mode back-
-            calculation kernel (T-127-followup-tracking-mode).  Smaller
-            values pull the integrator toward ``u_ext`` faster.
+            calculation kernel (T-127-followup-tracking-mode), in seconds:
+            the integral term ``Ki * e_int`` follows ``u_ext`` with this
+            time constant, whatever ``Ki``.  Smaller values pull the
+            integrator toward ``u_ext`` faster.
             Differentiable through ``jax.grad``.  Default 1.0.
         integrate_tracking_error:
             T-127-followup-i-on-error-only.  Selects whether the
@@ -2912,7 +2966,7 @@ class PIDController2DOF(LeafSystem):
             into the integrator each tick.  When ``True`` (default) the
             integrator update is::
 
-                I[k+1] = I[k] + Ki*(r-y)*dt + (u_ext - u_unsat)/Tt * dt
+                I[k+1] = I[k] + Ki*(r-y)*dt + (u_ext - u_unsat)/Tt * dt   (I = Ki * e_int)
 
             preserving the T-127-followup-tracking-mode kernel exactly.
             When ``False`` the integrator only accumulates the
@@ -3079,6 +3133,7 @@ class PIDController2DOF(LeafSystem):
         integrate_tracking_error=True,
         tracking_enabled_dynamic=False,
         dtype=None,
+        enable_output_integrator=False,
         **kwargs,
     ):
         # T-127-followup-derivative-on-measurement note: the
@@ -3264,6 +3319,9 @@ class PIDController2DOF(LeafSystem):
 
         # Declare an output port for the control signal.
         self.control_output = self.declare_output_port()
+        self.integrator_output_index = _declare_integrator_output(
+            self, enable_output_integrator
+        )
 
     # T-127-followup-discrete-integrator-derivative -----------------------
     def _make_state(self, *, integral, e_d_prev, e_dot_prev,
@@ -3475,6 +3533,7 @@ class PIDController2DOF(LeafSystem):
             default_value=initial_state,
             prerequisites_of_calc=prereqs,
         )
+        _configure_integrator_output(self, initial_state)
 
     def reset_default_values(self, **dynamic_parameters):
         initial_state = dynamic_parameters["initial_state"]
@@ -3495,6 +3554,10 @@ class PIDController2DOF(LeafSystem):
         self.configure_output_port_default_value(
             self.control_output, initial_state
         )
+        if self.integrator_output_index is not None:
+            self.configure_output_port_default_value(
+                self.integrator_output_index, initial_state
+            )
 
     # T-127-followup-external-weights ------------------------------------
     def _resolve_b(self, inputs, params):
@@ -3753,11 +3816,14 @@ class PIDController2DOF(LeafSystem):
             if aw_on:
                 u_sat = self._saturate(u_unsat, **params)
                 if self._anti_windup_method == "back_calc":
-                    # Back-calculation: pull the integrator toward the
-                    # value that would have produced u_sat, with time
-                    # constant Tt = anti_windup_gain.
+                    # Back-calculation: pull the integral term ki * e_int
+                    # toward the value that would have produced u_sat, with
+                    # time constant Tt = anti_windup_gain (Astrom &
+                    # Hagglund): e_int moves by the excess over ki Tt.
                     tt = params["anti_windup_gain"]
-                    integral_next = integral_next - (u_unsat - u_sat) / tt * self.dt
+                    integral_next = integral_next - _per_ki(
+                        (u_unsat - u_sat) / tt * self.dt, ki_aw
+                    )
                 elif self._anti_windup_method == "clamping":
                     # Integrator-tracking: only update when the controller
                     # is not pushing further into saturation.  ``saturating``
@@ -3793,7 +3859,8 @@ class PIDController2DOF(LeafSystem):
                 u_ext = self._resolve_u_ext(inputs)
                 tt_tr = params.get("tracking_gain", 1.0)
                 e_track = u_ext - u_unsat
-                correction = (e_track / tt_tr) * self.dt
+                # Tt = tracking_gain on the integral term ki * e_int.
+                correction = _per_ki((e_track / tt_tr) * self.dt, ki_aw)
                 # T-127-followup-bumpless-mode-switch — when the runtime
                 # mode-flag port is declared, multiply the correction by
                 # the gate so the user can flip auto/manual mid-sim.

@@ -582,7 +582,9 @@ def test_bumpless_wiring_builds_without_a_unit_delay():
     pid = builder.add(
         PIDController2DOF(
             dt=0.01, kp=1.0, ki=2.0, kd=0.0,
-            tracking_enabled=True, tracking_gain=0.02,
+            # Tt of the integral term ki * e_int: 0.01 s, as 0.02 acted
+            # before it was the textbook time constant (0.02 / ki).
+            tracking_enabled=True, tracking_gain=0.01,
             tracking_enabled_dynamic=True, name="pid",
         )
     )
@@ -618,7 +620,7 @@ def test_bumpless_wiring_builds_without_a_unit_delay():
     u_pid = np.asarray(results.outputs["pid"])
     u_applied = np.asarray(results.outputs["applied"])
     # while manual, the PID's own command is pulled onto the manual one
-    # (to within tracking_gain * error) ...
+    # (to within ki * tracking_gain * error) ...
     np.testing.assert_allclose(u_pid[(t > 0.8) & (t < 1.0)], 0.4, atol=2e-2)
     # ... so the handoff to auto does not jump
     after = np.argmax(t >= 1.0)

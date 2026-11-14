@@ -291,6 +291,10 @@ class PID(LTISystem):
 
     Output ports:
         (0) u: Control signal (scalar)
+        (1) integrator, when ``enable_output_integrator`` is True: the
+            integral of the error that ``ki`` multiplies (``u = kp e +
+            ki * integrator + kd * filtered de/dt``), ``n x[0] + x[1]`` of
+            the realization above; it starts at ``n * initial_state``.
 
     Parameters:
         kp: Proportional gain
@@ -301,6 +305,8 @@ class PID(LTISystem):
         enable_external_initial_state: Take the initial state from input
             port 1 instead of the ``initial_state`` parameter (default:
             False).
+        enable_output_integrator: Add output port 1, the integrator, so a
+            run can record it (default: False).
     """
 
     @parameters(
@@ -315,6 +321,7 @@ class PID(LTISystem):
         n,
         initial_state=0.0,
         enable_external_initial_state=False,
+        enable_output_integrator=False,
         **kwargs,
     ):
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
@@ -323,6 +330,18 @@ class PID(LTISystem):
         self.initial_state_index = None
         if enable_external_initial_state:
             self.initial_state_index = self.declare_input_port()
+        self.integrator_output_index = None
+        if enable_output_integrator:
+            self.integrator_output_index = self.declare_output_port(
+                self._eval_integrator,
+                name="integrator",
+                requires_inputs=False,
+                prerequisites_of_calc=[DependencyTicket.xc],
+            )
+
+    def _eval_integrator(self, time, state, *inputs, **params):
+        x = state.continuous_state
+        return params["n"] * x[0] + x[1]
 
     def _get_abcd(self, kp, ki, kd, n):
         A = npa.array([[0.0, 1.0], [0.0, -n]])
