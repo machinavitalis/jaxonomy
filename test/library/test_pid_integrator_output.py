@@ -90,3 +90,31 @@ def test_tracking_follows_the_external_command_with_the_stated_time_constant():
     t, u, i = _run(block, [0.0, 0.0, u_ext], 0.3)
     gap = u_ext - ki * i
     assert _efold_time(t, gap) == pytest.approx(tt, rel=0.03)
+
+
+def test_back_calculation_without_an_integral_term_leaves_the_integrator_alone():
+    """With ki = 0 there is no integral term to wind up: the integrator
+    moves only with the error, and the saturated output stays finite."""
+    block = lib.PIDController2DOF(
+        DT, kp=4.0, ki=0.0, kd=0.0, output_max=1.0, anti_windup_method="back_calc",
+        anti_windup_gain=0.1, enable_output_integrator=True, name="pid",
+    )
+    t, u, i = _run(block, [1.0, 0.0], 0.1)
+    assert np.all(np.isfinite(u)) and np.all(np.isfinite(i))
+    np.testing.assert_allclose(u, 1.0)
+    np.testing.assert_allclose(i, np.round(t / DT) * DT, atol=1e-9)
+
+
+def test_the_time_constant_division_lowers_without_a_comparison():
+    """The ki = 0 guard is written with min and max, so the update is made of
+    the smooth operations code generators take, and is exactly correction / ki."""
+    import jax
+    import jax.numpy as jnp
+    from jaxonomy.library.dynamics import _per_ki
+
+    jaxpr = jax.make_jaxpr(_per_ki)(jnp.asarray(0.3), jnp.asarray(2.0))
+    prims = {e.primitive.name for e in jaxpr.jaxpr.eqns}
+    assert not prims & {"eq", "ne", "lt", "le", "gt", "ge", "select_n"}, prims
+    for ki in (2.0, -0.7, 1e-9, 3e5):
+        assert float(_per_ki(jnp.asarray(0.3), jnp.asarray(ki))) == 0.3 / ki
+    assert float(_per_ki(jnp.asarray(0.3), jnp.asarray(0.0))) == 0.0

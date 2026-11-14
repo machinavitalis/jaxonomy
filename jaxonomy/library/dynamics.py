@@ -2698,9 +2698,12 @@ def _configure_integrator_output(block, initial_state):
 def _per_ki(correction, ki):
     """``correction`` to the integral term ``ki * e_int``, as a change of
     ``e_int``: divided by ``ki`` (no change where ``ki`` is 0, which has no
-    integral term to wind up)."""
-    safe = npa.where(ki == 0, npa.ones_like(ki), ki)
-    return npa.where(ki == 0, npa.zeros_like(correction), correction / safe)
+    integral term to wind up). Written with ``min`` and ``max`` and no
+    comparison, so the update stays within the smooth operations code
+    generators take: ``m`` is exactly 1 for ``|ki| >= 1e-12``, where the
+    result is exactly ``correction / ki``, and 0 at ``ki = 0``."""
+    m = npa.minimum(1.0, npa.maximum(ki, -ki) * 1e12)
+    return m * correction / (ki + (1.0 - m))
 
 
 class PIDController2DOF(LeafSystem):
