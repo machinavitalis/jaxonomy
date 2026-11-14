@@ -199,9 +199,10 @@ class AutoTuner:
     Post initialization the `tune` method should be called to obtain the optimal PID
     gains. See `notebooks/opt_framework/pid_autotuning.ipynb` for an example.
 
-    `tune` checks the design it returns: the realised peaks, taken on a dense
-    grid that also spans the closed-loop poles, are in `res.Ms_realized` and
-    `res.Mt_realized` (infinite when the closed loop is unstable). When either
+    `tune` checks the design it returns: the realised peaks, those
+    `loop_margins` finds on the loop with the PID block it designs, are in
+    `res.Ms_realized` and `res.Mt_realized` (infinite when the closed loop is
+    unstable). When either
     exceeds the request, or the closed loop is unstable, `res.success` is False
     and a warning names the peaks.
 
@@ -430,33 +431,41 @@ class AutoTuner:
         )
         return np.linalg.eigvals(A_cl)
 
+    def _loop(self, pid_params):
+        """The loop ``L = P C`` with the PID block the tuner designs, as a
+        :class:`LinearizedSystem` (PID states first, then the plant's)."""
+        from ..library import LinearizedSystem
+
+        kp, ki, kd = (float(g) for g in np.asarray(pid_params, dtype=float))
+        n = float(self.n)
+        Ac = np.array([[0.0, 1.0], [0.0, -n]])
+        Bc = np.array([[0.0], [1.0]])
+        Cc = np.array([[ki * n, (kp * n + ki) - (kp + kd * n) * n]])
+        Dc = np.array([[kp + kd * n]])
+        Ap, Bp, Cp, Dp = self._plant_matrices()
+        Bp, Cp, Dp = Bp.reshape(-1, 1), Cp.reshape(1, -1), Dp.reshape(1, 1)
+        npl = Ap.shape[0]
+        A = np.block([[Ac, np.zeros((2, npl))], [Bp @ Cc, Ap]])
+        B = np.vstack([Bc, Bp @ Dc])
+        C = np.hstack([Dp @ Cc, Cp])
+        return LinearizedSystem(A, B, C, Dp @ Dc, {})
+
     def _realized_peaks(self, pid_params):
-        """Verified (Ms, w_Ms, Mt, w_Mt) of a design; Ms = Mt = inf if the
+        """Verified (Ms, w_Ms, Mt, w_Mt) of a design, from
+        :func:`~jaxonomy.library.loop_margins` on the loop it builds (which
+        samples every open- and closed-loop pole and zero frequency, so a
+        lightly damped peak is not stepped over); Ms = Mt = inf if the
         closed loop is unstable."""
-        gains = np.asarray(pid_params, dtype=float)
-        poles = self._closed_loop_poles(gains)
-        if not np.all(poles.real < 0.0):
+        from ..library import loop_margins
+
+        m = loop_margins(self._loop(pid_params))
+        if not m.closed_loop_stable:
             return np.inf, np.nan, np.inf, np.nan
-        freqs = np.concatenate(
-            [self._characteristic_frequencies([gains]), np.abs(poles)]
+        return (
+            float(m.sensitivity_peak), float(m.sensitivity_peak_frequency),
+            float(m.complementary_sensitivity_peak),
+            float(m.complementary_sensitivity_peak_frequency),
         )
-        freqs = freqs[np.isfinite(freqs) & (freqs > 0)]
-        # Three decades beyond every open- and closed-loop frequency at 200
-        # points per decade, then a fine pass around each maximum.
-        omega = self._log_grid(freqs, decades_beyond=3, points_per_decade=200)
-        peaks = []
-        for transfer in (lambda L: 1.0 / (1.0 + L), lambda L: L / (1.0 + L)):
-            mag = np.abs(transfer(self._loop_response(gains, omega)))
-            i = int(np.argmax(mag))
-            fine = np.logspace(
-                np.log10(omega[max(i - 1, 0)]),
-                np.log10(omega[min(i + 1, omega.size - 1)]),
-                401,
-            )
-            fine_mag = np.abs(transfer(self._loop_response(gains, fine)))
-            j = int(np.argmax(fine_mag))
-            peaks += [float(fine_mag[j]), float(fine[j])]
-        return tuple(peaks)
 
     def tune(self):
         x0 = jnp.array(self.pid_gains_0)
@@ -765,3 +774,159 @@ class AutoTuner:
         )
         fig3 = self.plot_time_response(pid_params)
         return fig1, fig2, fig3
+
+
+@dataclass
+class GainSchedule:
+    """PID gains tuned at each operating point of a schedule; see
+    :func:`tune_gain_schedule`.
+
+    Attributes:
+        points: The scheduling variable at each point, increasing.
+        gains: ``(P, 3)`` array of ``kp, ki, kd`` at each point.
+        trims: The :class:`~jaxonomy.library.OperatingPoint` of each point
+            (``findop`` vmapped over the points: fields carry the point axis
+            first).
+        plants: The plant linearized at each trim, a
+            :class:`~jaxonomy.library.LinearizedSystem` family (matrices
+            carry the point axis first).
+        results: The tuner's result at each point (``success``,
+            ``Ms_realized``, ``Mt_realized``, ...).
+        margins: :func:`~jaxonomy.library.loop_margins` of each point's loop,
+            the PID block's design on that point's plant.
+        Ms, Mt: The peaks asked at every point.
+    """
+
+    points: np.ndarray
+    gains: np.ndarray
+    trims: object
+    plants: object
+    results: tuple
+    margins: tuple
+    Ms: float
+    Mt: float
+
+    @property
+    def passed(self) -> np.ndarray:
+        """Per point: the trim converged, the tuner succeeded and its loop is
+        stable with both peaks within the request."""
+        conv = np.atleast_1d(np.asarray(self.trims.converged))
+        return np.array([
+            bool(c) and bool(r.success) and bool(m.closed_loop_stable)
+            and m.sensitivity_peak <= self.Ms
+            and m.complementary_sensitivity_peak <= self.Mt
+            for c, r, m in zip(conv, self.results, self.margins)
+        ])
+
+    def table(self, gain: str, interpolation: str = "linear", **kwargs):
+        """A :class:`~jaxonomy.library.LookupTable1d` of ``gain`` (``"kp"``,
+        ``"ki"`` or ``"kd"``) over the scheduling variable, to feed a PID's
+        dynamic gain port (e.g. ``PIDController2DOF(kp_dynamic=True)``)."""
+        from ..library import LookupTable1d
+
+        k = ("kp", "ki", "kd").index(gain)
+        kwargs.setdefault("name", f"{gain}_table")
+        return LookupTable1d(self.points, self.gains[:, k], interpolation, **kwargs)
+
+    def tables(self, interpolation: str = "linear") -> dict:
+        """``{"kp": table, "ki": table, "kd": table}``; see :meth:`table`."""
+        return {g: self.table(g, interpolation) for g in ("kp", "ki", "kd")}
+
+
+def tune_gain_schedule(
+    plant,
+    base_context,
+    schedule_output,
+    points,
+    *,
+    input_port=None,
+    output_port=None,
+    Ms: float,
+    Mt: float,
+    n: float = 100,
+    sim_time: float = 2.0,
+    metric: str = "IAE",
+    pid_gains_0=(1.0, 10.0, 0.1),
+    pid_gains_upper_bounds=None,
+    method: str = "scipy-slsqp",
+) -> GainSchedule:
+    """Tune a PID at each operating point of a gain schedule, and check each.
+
+    At every value of ``points`` the plant is trimmed with
+    ``schedule_output`` held at that value and ``input_port`` free
+    (:func:`~jaxonomy.library.findop`, vmapped over the points), linearized
+    from ``input_port`` to ``output_port`` at each trim
+    (:func:`~jaxonomy.linearize`, vmapped over the trims), and an
+    :class:`AutoTuner` with the given peaks designs the PID on each linear
+    model, starting from the previous point's gains. Each design is checked
+    with :func:`~jaxonomy.library.loop_margins` on its own point's loop.
+
+    Args:
+        plant: The plant, a system with ``input_port`` (the command) and
+            ``schedule_output`` among its ports.
+        base_context: A context of ``plant``, the starting guess of the
+            trims.
+        schedule_output: The output port the schedule is over (held at each
+            point by the trim).
+        points: Increasing values of the scheduling variable.
+        input_port: The command input; the plant's only input by default.
+        output_port: The controlled output; ``schedule_output`` by default.
+        Ms, Mt, n, sim_time, metric, pid_gains_0, pid_gains_upper_bounds,
+            method: As for :class:`AutoTuner`, at every point.
+
+    Returns:
+        A :class:`GainSchedule`: the gains, trims, plants, tuner results and
+        margins per point, ``passed`` per point, and the gain tables.
+    """
+    from ..library import findop, loop_margins
+    from ..library.linear_system import linearize
+
+    points = np.asarray(points, dtype=float).ravel()
+    if points.size < 2 or np.any(np.diff(points) <= 0):
+        raise ValueError("tune_gain_schedule: points must be at least two increasing values.")
+    if input_port is None:
+        if len(plant.input_ports) != 1:
+            raise ValueError("tune_gain_schedule: pass input_port for a plant with several inputs.")
+        input_port = plant.input_ports[0]
+    output_port = schedule_output if output_port is None else output_port
+
+    def trim(p):
+        return findop(
+            plant, base_context, input_port=input_port,
+            output_targets={schedule_output: p}, free_inputs=input_port,
+        )
+
+    trims = jax.vmap(trim)(jnp.asarray(points))
+
+    def lin(x, u):
+        return linearize(
+            plant, base_context.with_continuous_state(x), input_port=input_port,
+            output_port=output_port, input_value=u,
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # each trim's equilibrium is checked below
+        plants = jax.vmap(lin)(trims.x, trims.u)
+
+    gains, results, margins = [], [], []
+    start = list(pid_gains_0)
+    for i in range(points.size):
+        model = LTISystem(
+            *[np.asarray(M)[i] for M in (plants.A, plants.B, plants.C, plants.D)],
+            name="plant",
+        )
+        tuner = AutoTuner(
+            model, n=n, sim_time=sim_time, metric=metric, pid_gains_0=start,
+            pid_gains_upper_bounds=pid_gains_upper_bounds, Ms=Ms, Mt=Mt,
+            method=method,
+        )
+        g, res = tuner.tune()
+        g = np.asarray(g, dtype=float)
+        gains.append(g)
+        results.append(res)
+        margins.append(loop_margins(tuner._loop(g)))
+        start = list(g)
+    return GainSchedule(
+        points=points, gains=np.stack(gains), trims=trims, plants=plants,
+        results=tuple(results), margins=tuple(margins), Ms=float(Ms), Mt=float(Mt),
+    )

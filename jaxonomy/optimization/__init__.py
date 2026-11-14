@@ -38,7 +38,7 @@ from .objectives import (
     tracking_mse,
     weighted_sum,
 )
-from .pid_autotuning import AutoTuner
+from .pid_autotuning import AutoTuner, GainSchedule, tune_gain_schedule
 from .training import Trainer
 from .parameter_tuning import tune_parameters, TuningResult
 from .worst_case import WorstCase, worst_case_search
@@ -66,6 +66,8 @@ __all__ = [
     "DistributionConfig",
     "MetricsWriter",
     "AutoTuner",
+    "GainSchedule",
+    "tune_gain_schedule",
     "tune_parameters",
     "TuningResult",
     "WorstCase",
