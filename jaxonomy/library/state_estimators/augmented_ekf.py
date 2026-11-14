@@ -10,6 +10,7 @@ import jax.numpy as jnp
 from ...framework import parameters, DependencyTicket
 from ...framework.leaf_system import LeafSystem
 from ...backend import numpy_api as npa
+from .kalman_filter_base import leave_out_invalid
 
 
 class AugmentedStateEKF(LeafSystem):
@@ -52,6 +53,10 @@ class AugmentedStateEKF(LeafSystem):
     Input ports:
         (0) u : control vector at timestep n, shape ``(nu,)`` or scalar
         (1) y : measurement vector at timestep n, shape ``(ny,)`` or scalar
+        (2) valid, when ``enable_validity`` is True: one flag per channel of
+            ``y``. A channel whose flag is False, or whose measurement is NaN,
+            is left out of that step's correction, exactly as if its row of
+            ``h`` and of ``R`` were removed; its innovation output is NaN.
 
     Output ports:
         (0) x_hat     : state estimate, shape ``(nx,)``
@@ -100,6 +105,8 @@ class AugmentedStateEKF(LeafSystem):
             Default False.
         enable_output_state_covariance : bool
             Add the ``P_hat`` output. Default False.
+        enable_validity : bool
+            Add the ``valid`` input. Default False.
 
     Example::
 
@@ -176,6 +183,7 @@ class AugmentedStateEKF(LeafSystem):
         name=None,
         enable_output_innovation=False,
         enable_output_state_covariance=False,
+        enable_validity=False,
         **kwargs,
     ):
         super().__init__(name=name, **kwargs)
@@ -192,6 +200,9 @@ class AugmentedStateEKF(LeafSystem):
         # Input ports
         self.u_in_index = self.declare_input_port(name="u")
         self.y_in_index = self.declare_input_port(name="y")
+        self.valid_in_index = None
+        if enable_validity:
+            self.valid_in_index = self.declare_input_port(name="valid")
 
         # Internal discrete state
         self.declare_discrete_state(
@@ -216,6 +227,9 @@ class AugmentedStateEKF(LeafSystem):
         y_ticket = self.input_ports[self.y_in_index].ticket
         prereqs = [DependencyTicket.xd, u_ticket, y_ticket]
         required_inputs = [self.u_in_index, self.y_in_index]
+        if self.valid_in_index is not None:
+            required_inputs.append(self.valid_in_index)
+            prereqs.append(self.input_ports[self.valid_in_index].ticket)
 
         # Output port 0: x_hat  (state estimate)
         self.declare_output_port(
@@ -321,14 +335,14 @@ class AugmentedStateEKF(LeafSystem):
     # EKF correct step
     # ──────────────────────────────────────────────────────────────────────────
 
-    def _correct(self, time, z_hat_minus, P_hat_minus, u, y):
+    def _correct(self, time, z_hat_minus, P_hat_minus, u, y, valid=None):
         """Update estimate using current measurement."""
         z_hat_plus, P_hat_plus, _, _ = self._measurement_update(
-            time, z_hat_minus, P_hat_minus, u, y
+            time, z_hat_minus, P_hat_minus, u, y, valid
         )
         return z_hat_plus, P_hat_plus
 
-    def _measurement_update(self, time, z_hat_minus, P_hat_minus, u, y):
+    def _measurement_update(self, time, z_hat_minus, P_hat_minus, u, y, valid=None):
         """The correct step, its innovation and the innovation's covariance."""
         y = jnp.atleast_1d(jnp.asarray(y, dtype=float))
         u = jnp.atleast_1d(jnp.asarray(u, dtype=float))
@@ -338,15 +352,23 @@ class AugmentedStateEKF(LeafSystem):
 
         # Kalman gain
         S = C @ P_hat_minus @ C.T + R
-        K = P_hat_minus @ C.T @ jnp.linalg.inv(S)
+        PCt = P_hat_minus @ C.T
+        innovation = y - self.h_aug(z_hat_minus, u)
+        S_gain, residual = S, innovation
+        if valid is not None:
+            valid, residual, S_gain, PCt = leave_out_invalid(
+                valid, y, innovation, S, PCt
+            )
+        K = PCt @ jnp.linalg.inv(S_gain)
 
         # State update
-        innovation = y - self.h_aug(z_hat_minus, u)
-        z_hat_plus = z_hat_minus + K @ innovation
+        z_hat_plus = z_hat_minus + K @ residual
 
         # Covariance update
         P_hat_plus = (self.eye_z - K @ C) @ P_hat_minus
 
+        if valid is not None:
+            innovation = jnp.where(valid, innovation, jnp.nan)
         return z_hat_plus, P_hat_plus, innovation, S
 
     # ──────────────────────────────────────────────────────────────────────────
@@ -380,11 +402,13 @@ class AugmentedStateEKF(LeafSystem):
     # ──────────────────────────────────────────────────────────────────────────
 
     def _update(self, time, state, *inputs, **params):
-        u, y = inputs
+        u = inputs[0]
         z_hat_minus = state.discrete_state.z_hat_minus
         P_hat_minus = state.discrete_state.P_hat_minus
 
-        z_hat_plus, P_hat_plus = self._correct(time, z_hat_minus, P_hat_minus, u, y)
+        z_hat_plus, P_hat_plus = self._correct(
+            time, z_hat_minus, P_hat_minus, *inputs
+        )
         z_hat_minus_next, P_hat_minus_next = self._propagate(
             time, z_hat_plus, P_hat_plus, u
         )
@@ -401,26 +425,23 @@ class AugmentedStateEKF(LeafSystem):
     # ──────────────────────────────────────────────────────────────────────────
 
     def _output_x_hat(self, time, state, *inputs, **params):
-        u, y = inputs
         z_hat_minus = state.discrete_state.z_hat_minus
         P_hat_minus = state.discrete_state.P_hat_minus
-        z_hat_plus, _ = self._correct(time, z_hat_minus, P_hat_minus, u, y)
+        z_hat_plus, _ = self._correct(time, z_hat_minus, P_hat_minus, *inputs)
         return z_hat_plus[:self.nx]
 
     def _output_theta_hat(self, time, state, *inputs, **params):
-        u, y = inputs
         z_hat_minus = state.discrete_state.z_hat_minus
         P_hat_minus = state.discrete_state.P_hat_minus
-        z_hat_plus, _ = self._correct(time, z_hat_minus, P_hat_minus, u, y)
+        z_hat_plus, _ = self._correct(time, z_hat_minus, P_hat_minus, *inputs)
         return z_hat_plus[self.nx:]
 
-    def _corrected(self, state, time, u, y):
+    def _corrected(self, state, time, *inputs):
         return self._measurement_update(
             time,
             state.discrete_state.z_hat_minus,
             state.discrete_state.P_hat_minus,
-            u,
-            y,
+            *inputs,
         )
 
     def _output_innovation(self, time, state, *inputs, **params):

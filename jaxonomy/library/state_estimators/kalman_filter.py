@@ -14,7 +14,7 @@ from .utils import (
     make_global_estimator_from_local,
 )
 
-from .kalman_filter_base import KalmanFilterBase
+from .kalman_filter_base import KalmanFilterBase, leave_out_invalid
 
 
 class KalmanFilter(KalmanFilterBase):
@@ -34,6 +34,7 @@ class KalmanFilter(KalmanFilterBase):
     Input ports:
         (0) u[n] : control vector at timestep n
         (1) y[n] : measurement vector at timestep n
+        (2) valid[n] : see `enable_validity`
 
     Output ports:
         (0) x_hat[n] : state vector estimate at timestep n
@@ -70,6 +71,11 @@ class KalmanFilter(KalmanFilterBase):
         enable_output_state_covariance: bool
             Add the output `P_hat`, the covariance `P_hat[n|n]` of `x_hat[n]`.
             Default False.
+        enable_validity: bool
+            Add the input `valid`, one flag per measurement channel: a channel
+            whose flag is False or whose measurement is NaN is left out of that
+            step's correction, exactly as if its row of the observation model
+            and of `R` were removed, and its innovation is NaN. Default False.
     """
 
     @parameters(
@@ -90,6 +96,7 @@ class KalmanFilter(KalmanFilterBase):
         name=None,
         enable_output_innovation=False,
         enable_output_state_covariance=False,
+        enable_validity=False,
         **kwargs,
     ):
         is_feedthrough = False if D is None else bool(not npa.allclose(D, 0.0))
@@ -101,6 +108,7 @@ class KalmanFilter(KalmanFilterBase):
             name,
             enable_output_innovation=enable_output_innovation,
             enable_output_state_covariance=enable_output_state_covariance,
+            enable_validity=enable_validity,
             **kwargs,
         )
 
@@ -161,8 +169,7 @@ class KalmanFilter(KalmanFilterBase):
 
     _reports_innovation = True
 
-    def _measurement_update(self, time, x_hat_minus, P_hat_minus, *inputs):
-        u, y = inputs
+    def _measurement_update(self, time, x_hat_minus, P_hat_minus, u, y, valid=None):
         y = jnp.atleast_1d(y)
 
         C, D = self.C, self.D
@@ -170,10 +177,16 @@ class KalmanFilter(KalmanFilterBase):
         # Compute Kalman gain K = P C^T S^{-1} via a linear solve instead of
         # explicitly inverting S = C P C^T + R.  This is more numerically stable.
         S = C @ P_hat_minus @ C.T + self.R
-        K = jnp.linalg.solve(S.T, (P_hat_minus @ C.T).T).T
-
+        PCt = P_hat_minus @ C.T
         innovation = y - jnp.dot(C, x_hat_minus)
-        x_hat_plus = x_hat_minus + jnp.dot(K, innovation)  # n|n
+        S_gain, residual = S, innovation
+        if valid is not None:
+            valid, residual, S_gain, PCt = leave_out_invalid(
+                valid, y, innovation, S, PCt
+            )
+        K = jnp.linalg.solve(S_gain.T, PCt.T).T
+
+        x_hat_plus = x_hat_minus + jnp.dot(K, residual)  # n|n
 
         if self.is_feedthrough:
             u = npa.atleast_1d(u)
@@ -183,6 +196,8 @@ class KalmanFilter(KalmanFilterBase):
 
         P_hat_plus = jnp.matmul(self.eye_x - jnp.matmul(K, C), P_hat_minus)  # n|n
 
+        if valid is not None:
+            innovation = jnp.where(valid, innovation, jnp.nan)
         return x_hat_plus, P_hat_plus, innovation, S
 
     def _propagate(self, time, x_hat_plus, P_hat_plus, *inputs):
@@ -190,8 +205,7 @@ class KalmanFilter(KalmanFilterBase):
         # x_hat_minus of the next step
         # n+1|n in current step is n|n-1 for next step
 
-        u, y = inputs
-        u = jnp.atleast_1d(u)
+        u = jnp.atleast_1d(inputs[0])
 
         A, B = self.A, self.B
 
@@ -338,7 +352,7 @@ class KalmanFilter(KalmanFilterBase):
                 respectively.
             **kwargs:
                 Further options of the filter (`enable_output_innovation`,
-                `enable_output_state_covariance`).
+                `enable_output_state_covariance`, `enable_validity`).
         """
         (
             y_eq,

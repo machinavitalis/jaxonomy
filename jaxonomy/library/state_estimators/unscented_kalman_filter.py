@@ -15,7 +15,7 @@ from .utils import (
     record_plant_form,
 )
 
-from .kalman_filter_base import KalmanFilterBase
+from .kalman_filter_base import KalmanFilterBase, leave_out_invalid
 
 
 class UnscentedKalmanFilter(KalmanFilterBase):
@@ -40,6 +40,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
     Input ports:
         (0) u[n] : control vector at timestep n
         (1) y[n] : measurement vector at timestep n
+        (2) valid[n] : see `enable_validity`
 
     Output ports:
         (0) x_hat[n] : state vector estimate at timestep n
@@ -84,6 +85,11 @@ class UnscentedKalmanFilter(KalmanFilterBase):
         enable_output_state_covariance: bool
             Add the output `P_hat`, the covariance `P_hat[n|n]` of `x_hat[n]`.
             Default False.
+        enable_validity: bool
+            Add the input `valid`, one flag per measurement channel: a channel
+            whose flag is False or whose measurement is NaN is left out of that
+            step's correction, exactly as if its row of the observation model
+            and of `R` were removed, and its innovation is NaN. Default False.
     """
 
     @parameters(
@@ -118,6 +124,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
         name=None,
         enable_output_innovation=False,
         enable_output_state_covariance=False,
+        enable_validity=False,
         **kwargs,
     ):
         super().__init__(
@@ -128,6 +135,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
             name,
             enable_output_innovation=enable_output_innovation,
             enable_output_state_covariance=enable_output_state_covariance,
+            enable_validity=enable_validity,
             **kwargs,
         )
         # set by for_continuous_plant when the filter has a document form
@@ -215,8 +223,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
 
     _reports_innovation = True
 
-    def _measurement_update(self, time, x_hat_minus, P_hat_minus, *inputs):
-        u, y = inputs
+    def _measurement_update(self, time, x_hat_minus, P_hat_minus, u, y, valid=None):
         u = jnp.atleast_1d(u)
         y = jnp.atleast_1d(y)
 
@@ -240,15 +247,23 @@ class UnscentedKalmanFilter(KalmanFilterBase):
         R = self.R_func(time)
         S = Py + R
 
+        innovation = y - y_mean
+        S_gain, residual = S, innovation
+        if valid is not None:
+            valid, residual, S_gain, Pxy = leave_out_invalid(
+                valid, y, innovation, S, Pxy
+            )
+
         # Kalman gain via a linear solve instead of an explicit inverse of the
         # innovation covariance S — more numerically stable. K = Pxy S⁻¹ solves
         # K S = Pxy.
-        K = jnp.linalg.solve(S.T, Pxy.T).T
+        K = jnp.linalg.solve(S_gain.T, Pxy.T).T
 
-        innovation = y - y_mean
-        x_hat_plus = x_hat_minus + jnp.dot(K, innovation)  # n|n
-        P_hat_plus = P_hat_minus - K @ S @ K.T  # n|n
+        x_hat_plus = x_hat_minus + jnp.dot(K, residual)  # n|n
+        P_hat_plus = P_hat_minus - K @ S_gain @ K.T  # n|n
 
+        if valid is not None:
+            innovation = jnp.where(valid, innovation, jnp.nan)
         return x_hat_plus, P_hat_plus, innovation, S
 
     def _propagate(self, time, x_hat_plus, P_hat_plus, *inputs):
@@ -256,8 +271,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
         # x_hat_minus of the next step
         # k+1|k in current step is k|k-1 for next step
 
-        u, y = inputs
-        u = jnp.atleast_1d(u)
+        u = jnp.atleast_1d(inputs[0])
 
         G = self.G_func(time)
         Q = self.Q_func(time, x_hat_plus, u)
@@ -407,7 +421,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
                 point distribution. Default is 0.0.
             **kwargs:
                 Further options of the filter (`enable_output_innovation`,
-                `enable_output_state_covariance`).
+                `enable_output_state_covariance`, `enable_validity`).
 
         A filter built on a `Diagram` plant with `G_func`, `Q_func` and `R_func`
         given as arrays has a model document form: the plant is written as a
@@ -553,7 +567,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
                 point distribution. Default is 0.0.
             **kwargs:
                 Further options of the filter (`enable_output_innovation`,
-                `enable_output_state_covariance`).
+                `enable_output_state_covariance`, `enable_validity`).
         """
 
         def Q_func_aug(t, x_k, u_k):
