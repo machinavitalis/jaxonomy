@@ -472,11 +472,10 @@ class JaxResultsData(AbstractResultsData):
         # Index of the current major step in the solution data buffer.
         index = self.buffer_index
 
-        # initialize the time buffer (a no-op once created; skipped under vmap,
-        # where it is a full pass over the batched buffer on every step)
-        if not self.vmapped:
-            self.time = jnp.where(index == 0, jnp.full_like(self.time, jnp.inf), self.time)
-
+        # The time buffer is created all-inf (``_make_empty_solution``) and its
+        # index never returns to 0 (an overflow decimates to ``half``), so it
+        # needs no reset here: a select over it was a full pass over the buffer
+        # on every recorded step.
 
         # T-138 decimation: only every ``record_stride``-th update call
         # consumes a buffer slot.  Unfired calls write to an out-of-bounds
