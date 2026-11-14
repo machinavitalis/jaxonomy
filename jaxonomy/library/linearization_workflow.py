@@ -346,6 +346,9 @@ def findop(
                     free_inputs=motor.input_ports[0])
         op.u, op.x   # the voltage, and the current and speed it holds
 
+    A system with no input port (a closed loop with no reference) is
+    trimmed with nothing held; ``OperatingPoint.u`` is then empty.
+
     ``findop`` is traceable: ``jax.vmap`` over targets, initial guesses or
     parameters trims a whole grid in one call (and ``linearize(...,
     input_value=op.u)`` gives the family of linear models at those trims).
@@ -467,13 +470,17 @@ def _findop(
             input_port = system.input_ports[0]
         elif free_ports:
             input_port = free_ports[0]
-        else:
+        elif system.input_ports:
             raise ValueError(
                 "findop(): system has multiple input ports — pass "
                 "input_port=... explicitly."
             )
+        # else: no input at all (a closed loop): nothing is held.
     input_is_free = any(port is input_port for port in free_ports)
-    u0 = None if input_is_free else input_port.eval(base_context)
+    if input_port is None:
+        u0 = jnp.zeros((0,))
+    else:
+        u0 = None if input_is_free else input_port.eval(base_context)
     targets = list((output_targets or {}).items())
 
     if initial_guess is None:
@@ -512,7 +519,7 @@ def _findop(
     def _masked_residual(z):
         x = _full_from_z(z)
         ctx = base_context.with_continuous_state(x)
-        held = [] if input_is_free else [(input_port, u0)]
+        held = [] if input_is_free or input_port is None else [(input_port, u0)]
         values = held + list(zip(free_ports, unravel_u(z[n_x:])))
         # Each evaluation fixes the ports it reads; findop restores them all.
         for port, value in values:

@@ -162,3 +162,24 @@ def test_a_failed_linearization_leaves_the_port_fixed():
         jaxonomy.linearize(d, d.create_context())
     assert d.input_ports[0].is_fixed
     assert float(d.input_ports[0].eval(d.create_context())) == 1.0
+
+
+def test_findop_trims_a_closed_loop_with_no_input():
+    """A closed loop with no external input is trimmed with nothing held:
+    x' = -x + 1 settles at x = 1."""
+    import jaxonomy
+    from jaxonomy import library as lib
+
+    b = jaxonomy.DiagramBuilder()
+    one = b.add(lib.Constant(1.0, name="one"))
+    x = b.add(lib.Integrator(0.0, name="x"))
+    err = b.add(lib.Adder(2, operators="+-", name="err"))
+    b.connect(one.output_ports[0], err.input_ports[0])
+    b.connect(x.output_ports[0], err.input_ports[1])
+    b.connect(err.output_ports[0], x.input_ports[0])
+    d = b.build()
+    assert not d.input_ports
+    op = lib.findop(d, d.create_context())
+    assert bool(op.converged)
+    assert float(jax.tree_util.tree_leaves(op.x)[0]) == pytest.approx(1.0)
+    assert np.asarray(op.u).size == 0
