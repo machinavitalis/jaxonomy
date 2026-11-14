@@ -908,8 +908,9 @@ class ProvenanceManifest:
     # The diagrams built from a registered library part
     # (``ReferenceSubdiagram``), by name path: ``{"ref_id", "version",
     # "pinned", "fingerprint"}``. Labels of what ``system`` already hashes,
-    # so not in ``config_hash``; :func:`moved_parts` reads them.
-    parts: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # so not in ``config_hash``; :func:`moved_parts` reads them. ``None`` in
+    # a manifest saved before parts were recorded: nothing to compare.
+    parts: Optional[dict[str, Any]] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -932,7 +933,7 @@ class ProvenanceManifest:
             "random_states": dict(self.random_states),
             "random_seeds": {k: dict(v) for k, v in self.random_seeds.items()},
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
-            "parts": {k: dict(v) for k, v in self.parts.items()},
+            "parts": None if self.parts is None else {k: dict(v) for k, v in self.parts.items()},
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -968,7 +969,8 @@ class ProvenanceManifest:
             random_states=dict(data.get("random_states", {}) or {}),
             random_seeds=dict(data.get("random_seeds", {}) or {}),
             solver_choice=data.get("solver_choice"),
-            parts={k: dict(v) for k, v in (data.get("parts") or {}).items()},
+            # Absent in files written before parts were recorded.
+            parts=None if data.get("parts") is None else {k: dict(v) for k, v in data["parts"].items()},
         )
 
 
@@ -1125,7 +1127,7 @@ def moved_parts(manifest: ProvenanceManifest) -> list[MovedPart]:
     from ..library.reference_subdiagram import ReferenceSubdiagram
 
     groups: dict[tuple, list[str]] = {}
-    for path, use in sorted(manifest.parts.items()):
+    for path, use in sorted((manifest.parts or {}).items()):
         key = (use["ref_id"], use["version"], use["pinned"], use["fingerprint"])
         groups.setdefault(key, []).append(path)
     moved = []
@@ -1406,6 +1408,10 @@ def compare_manifests(
 
     actual_dict = actual.to_dict()
     expected_dict = expected.to_dict()
+    if actual.parts is None or expected.parts is None:
+        # One was saved before parts were recorded.
+        actual_dict.pop("parts", None)
+        expected_dict.pop("parts", None)
     for field in ignore_fields:
         parent, _, child = field.partition(".")
         for d in (actual_dict, expected_dict):

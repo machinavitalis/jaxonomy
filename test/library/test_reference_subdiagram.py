@@ -219,6 +219,23 @@ class TestMovedParts:
         assert float(np.asarray(rebuilt.outputs["y"])[-1]) == pytest.approx(8.0)
         assert moved_parts(rebuilt.provenance) == []
 
+    def test_a_manifest_saved_before_parts_were_recorded_still_verifies(self):
+        from jaxonomy.simulation import ProvenanceManifest, verify_manifest
+
+        ReferenceSubdiagram.register(_gain_part(2.0), ref_id="motor")
+        ReferenceSubdiagram.register(_gain_part(0.5), ref_id="sensor")
+        run = self._run(*_model())
+        saved = run.provenance.to_dict()
+        del saved["parts"]  # the form written before parts were recorded
+        old = ProvenanceManifest.from_dict(saved)
+        assert old.parts is None and moved_parts(old) == []
+        verify_manifest(run.provenance, old)
+        # A manifest that records them is still compared on them.
+        recorded = ProvenanceManifest.from_dict(run.provenance.to_dict())
+        recorded.parts["front"]["version"] = 7
+        with pytest.raises(AssertionError, match="parts.front.version"):
+            verify_manifest(run.provenance, recorded)
+
     def test_a_pinned_version_registered_again_names_its_constructor(self):
         ReferenceSubdiagram.register(_gain_part(2.0), ref_id="motor")
         ReferenceSubdiagram.register(_gain_part(0.5), ref_id="sensor")
