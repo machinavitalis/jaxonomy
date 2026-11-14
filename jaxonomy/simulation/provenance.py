@@ -63,12 +63,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = [
     "FINGERPRINT_ALGORITHM",
     "FINGERPRINT_ALGORITHM_LEGACY",
+    "MovedPart",
     "ProvenanceManifest",
     "ResultsWithProvenance",
     "bundle_results",
     "canonicalize_for_hash",
     "compute_provenance",
     "gather_git_info",
+    "moved_parts",
     "system_fingerprint_document",
 ]
 
@@ -903,6 +905,11 @@ class ProvenanceManifest:
     # ratio and the states carrying the fast and slow scales. ``None`` when
     # the method was given explicitly.
     solver_choice: Optional[dict[str, Any]] = None
+    # The diagrams built from a registered library part
+    # (``ReferenceSubdiagram``), by name path: ``{"ref_id", "version",
+    # "pinned", "fingerprint"}``. Labels of what ``system`` already hashes,
+    # so not in ``config_hash``; :func:`moved_parts` reads them.
+    parts: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -925,6 +932,7 @@ class ProvenanceManifest:
             "random_states": dict(self.random_states),
             "random_seeds": {k: dict(v) for k, v in self.random_seeds.items()},
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
+            "parts": {k: dict(v) for k, v in self.parts.items()},
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -960,6 +968,7 @@ class ProvenanceManifest:
             random_states=dict(data.get("random_states", {}) or {}),
             random_seeds=dict(data.get("random_seeds", {}) or {}),
             solver_choice=data.get("solver_choice"),
+            parts={k: dict(v) for k, v in (data.get("parts") or {}).items()},
         )
 
 
@@ -1049,7 +1058,91 @@ def compute_provenance(
         seed=None if seed is None else int(seed),
         random_states=dict(random_states or {}),
         random_seeds=dict(random_seeds or {}),
+        parts=_parts_used(system),
     )
+
+
+def _parts_used(system: Optional["SystemBase"]) -> dict[str, Any]:
+    """The diagrams of ``system`` built from a registered part, by name path."""
+    from ..framework.diagram import Diagram
+
+    parts: dict[str, Any] = {}
+
+    def visit(node):
+        if not isinstance(node, Diagram):
+            return
+        use = getattr(node, "ref_part", None)
+        if use is not None and node.ref_id is not None:
+            parts[node.name_path_str or node.name] = {
+                "ref_id": str(node.ref_id),
+                "version": int(use.version),
+                "pinned": bool(use.pinned),
+                "fingerprint": str(use.fingerprint),
+            }
+        for child in node.nodes:
+            visit(child)
+
+    visit(system)
+    return parts
+
+
+@dataclasses.dataclass(frozen=True)
+class MovedPart:
+    """A library part a run used that has moved since (:func:`moved_parts`).
+
+    Attributes:
+        ref_id: The part.
+        instances: The name paths of the diagrams the run built from it.
+        version: The version the run used.
+        current_version: The version those diagrams would be built from now
+            (the pinned version, or the latest), or ``None`` if it is no
+            longer registered.
+        reason: ``"version"`` (a different version now), ``"constructor"``
+            (the same version, registered again with a different
+            constructor or default parameters) or ``"unregistered"``.
+    """
+
+    ref_id: str
+    instances: tuple[str, ...]
+    version: int
+    current_version: Optional[int]
+    reason: str
+
+
+def moved_parts(manifest: ProvenanceManifest) -> list[MovedPart]:
+    """The library parts a run used that have moved since it ran.
+
+    Compares the parts in ``manifest.parts`` with the parts registered with
+    ``ReferenceSubdiagram`` now: a diagram built from the latest version has
+    moved when a later version is registered, a pinned one when its version
+    is registered again with a different fingerprint, and either when the
+    version it would be built from now has a different fingerprint than the
+    one it was built from. A part that has not moved is not listed.
+
+    Returns:
+        One :class:`MovedPart` per part and version used, in name-path order.
+    """
+    from ..library.reference_subdiagram import ReferenceSubdiagram
+
+    groups: dict[tuple, list[str]] = {}
+    for path, use in sorted(manifest.parts.items()):
+        key = (use["ref_id"], use["version"], use["pinned"], use["fingerprint"])
+        groups.setdefault(key, []).append(path)
+    moved = []
+    for (ref_id, version, pinned, fingerprint), instances in groups.items():
+        try:
+            now = ReferenceSubdiagram.part(ref_id, version if pinned else None)
+        except ValueError:
+            moved.append(MovedPart(ref_id, tuple(instances), version, None, "unregistered"))
+            continue
+        if now.version != version:
+            reason = "version"
+        elif now.fingerprint != fingerprint:
+            reason = "constructor"
+        else:
+            continue
+        moved.append(MovedPart(ref_id, tuple(instances), version, now.version, reason))
+    return moved
 
 
 # ---------------------------------------------------------------------

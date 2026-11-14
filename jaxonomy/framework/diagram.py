@@ -263,6 +263,9 @@ class Diagram(SystemBase):
 
     # Optional identifier for "reference diagrams"
     ref_id: str = None
+    # The version of the reference diagram it was built from: a
+    # ``reference_subdiagram.PartUse``, set by ``create_diagram``.
+    ref_part: Any = None
 
     # for serialization
     instance_parameters: set[str] = dataclasses.field(default_factory=set)
