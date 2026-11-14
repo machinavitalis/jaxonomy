@@ -82,7 +82,8 @@ class Chirp(SourceBlock):
     The output signal is ``cos(2π·f(t)·t + phi)`` with the linearly
     swept frequency ``f(t) = f0 + (f1 − f0)·t/(2·stop_time)``. At
     ``t=0`` the instantaneous frequency is ``f0`` Hz; at
-    ``t=stop_time`` it is ``f1`` Hz.
+    ``t=stop_time`` it is ``f1`` Hz. Both are in hertz, unlike
+    :class:`Sine`'s ``frequency``, which is in radians per second.
 
     See
     https://docs.scipy.org/doc/scipy/reference/generated/scipy.signal.chirp.html
@@ -521,9 +522,10 @@ class Sine(SourceBlock):
         amplitude:
             The amplitude of the sinusoidal signal.
         frequency:
-            The frequency of the sinusoidal signal.
+            The angular frequency of the sinusoidal signal, in radians per
+            second (unlike Chirp's f0 and f1, in hertz).
         phase:
-            The phase of the sinusoidal signal.
+            The phase of the sinusoidal signal, in radians.
         bias:
             The bias of the sinusoidal signal.
         units (optional, T-104-followup-units-on-source-blocks):

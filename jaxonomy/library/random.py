@@ -10,7 +10,8 @@ from jax import random
 import jax.numpy as jnp
 import numpy as np
 
-from ..framework import LeafSystem, parameters
+from ..framework import DependencyTicket, LeafSystem, parameters
+from ..framework.error import BlockParameterError
 from ._primitives_common import prng_key
 
 if TYPE_CHECKING:
@@ -20,6 +21,8 @@ if TYPE_CHECKING:
 __all__ = [
     "RandomNumber",
     "WhiteNoise",
+    "Sensor",
+    "allan_deviation",
 ]
 
 # NOTE: Pure-numpy versions of RandomNumber and WhiteNoise are not yet implemented.
@@ -194,11 +197,13 @@ class WhiteNoise(LeafSystem):
     number generator.  The output signal is a continuous-time signal, but the
     underlying random number generator is discrete-time.  As a result, the signal
     is not truly white, but is band-limited by the sample rate.  The resulting signal
-    has the following approximate power spectral density:
+    has the following approximate two-sided power spectral density:
     ```
-    S(f) = A * fs if |f| < fs else 0,
+    S(f) = A / fs if |f| < fs / 2 else 0,
     ```
-    where `A` is the noise power and `fs = 1/dt` is the sample rate.
+    where `A` is the noise power and `fs = 1 / correlation_time` is the sample
+    rate: the one-sided density is `2 A / fs` from 0 to `fs / 2`. A white noise
+    of two-sided density `N**2` up to `fs / 2` has `noise_power = N**2 * fs`.
 
     See Ch. 10.4 in Baraniuk, "Signal Processing and Modeling" for details:
         https://shorturl.at/floRZ
@@ -361,3 +366,318 @@ class WhiteNoise(LeafSystem):
             samples=samples,
             t_last=time,
         )
+
+
+# The bias instability is 1/f noise made as a sum of first-order Gauss-Markov
+# processes whose time constants are half a decade apart, from the sample
+# period up to this many seconds.
+_FLICKER_LONGEST_S = 1.0e4
+_FLICKER_SPACING = np.sqrt(10.0)
+
+
+class Sensor(LeafSystem):
+    """A sampled sensor built from the figures of its datasheet.
+
+    At each tick ``t[k] = k * dt`` the block samples its input, the true
+    value ``u``, and takes the measurement
+    ```
+    m[k] = Q(u(t[k]) + w[k] + b[k] + r[k])
+    ```
+    with ``w`` white noise, ``b`` the bias instability (flicker, or 1/f,
+    noise), ``r`` the rate random walk and ``Q`` rounding to the quantisation
+    step. Each measurement is delivered ``latency`` seconds after it is taken
+    and held until the next one. A sample is lost with probability
+    ``dropout_probability``: the output then holds the last measurement
+    delivered and ``valid`` is False, which a Kalman filter's validity input
+    takes as is.
+
+    The three noise figures are the coefficients of IEEE Std 952-1997
+    (Annex C), in the units of the measured quantity ("units" below). At rest
+    the output's Allan deviation (:func:`allan_deviation`) is
+    ```
+    sigma(tau)**2 = N**2 / tau + (2 ln 2 / pi) * B**2 + K**2 * tau / 3
+    ```
+    a slope of -1/2 where the white noise dominates, a floor of
+    ``0.664 * B`` and a slope of +1/2 where the random walk dominates. For a
+    gyro in deg/s, ``N`` is the angle random walk (deg/s/sqrt(Hz), or deg/sqrt(s);
+    times 60 for deg/sqrt(h)) and ``K`` the rate random walk.
+
+    Input ports:
+        (0) The true value, of shape ``shape``.
+
+    Output ports:
+        (0) y: the measurement delivered at the last tick, held between ticks.
+        (1) valid: True where that tick delivered a new measurement; False
+            on a lost sample and before the first measurement arrives
+            (``t < latency``), when ``y`` holds the last one delivered (0
+            before the first). Of shape ``shape``.
+
+    Parameters:
+        dt: The sample period, in seconds.
+        noise_density: ``N``, in units/sqrt(Hz): the white noise. Its
+            two-sided power spectral density is ``N**2``, so each sample's
+            white noise has standard deviation ``N / sqrt(dt)``; a density
+            quoted one-sided (an rms noise of ``D * sqrt(f)`` over a bandwidth
+            ``f``) is ``N = D / sqrt(2)``. Default 0.
+        bias_instability: ``B``, in units: the Allan deviation's floor is
+            ``B * sqrt(2 ln 2 / pi) = 0.664 * B``, so a datasheet that quotes
+            that floor gives ``B = floor / 0.664``. The 1/f noise is a sum of
+            first-order Gauss-Markov processes with time constants half a
+            decade apart, from ``dt`` to 1e4 s, each of variance
+            ``B**2 ln(sqrt(10)) / pi``: the floor holds to 2 % from about
+            ``30 dt`` to about 1000 s. The bias starts at 0 (no turn-on bias).
+            Default 0.
+        rate_random_walk: ``K``, in units/sqrt(s): a random walk of the bias,
+            whose Allan deviation is ``K * sqrt(tau / 3)``. Default 0.
+        quantization_step: The output resolution (one LSB), in units: each
+            measurement is rounded to a multiple of it. 0, the default, for
+            none.
+        latency: The delay from taking a measurement to delivering it, in
+            seconds; a whole number of sample periods. Default 0, which makes
+            the output feedthrough from the input.
+        dropout_probability: The probability that a sample is lost,
+            independently of the others. Default 0.
+        shape: The shape of the input and of the outputs. Default ``()``.
+        seed: An integer seed of the noise. If None, one is drawn from
+            numpy.random, and ``simulate(..., seed=N)`` replaces it with one
+            derived from ``N`` and the block's id (DEC-034).
+    """
+
+    class SensorState(NamedTuple):
+        key: Array
+        # the noise of the sample due at the next tick
+        white: Array
+        bias: Array  # its Gauss-Markov components, shape (n_bias, *shape)
+        walk: Array
+        lost: Array  # whether that sample is lost
+        # measurements taken and not yet delivered, oldest first
+        in_flight: Array  # shape (n_delay, *shape)
+        arrived: Array  # False for a slot that predates the first measurement
+        output: Array  # the last measurement delivered
+
+    @parameters(
+        static=[
+            "dt",
+            "noise_density",
+            "bias_instability",
+            "rate_random_walk",
+            "quantization_step",
+            "latency",
+            "dropout_probability",
+            "shape",
+            "seed",
+        ]
+    )
+    def __init__(
+        self,
+        dt,
+        noise_density=0.0,
+        bias_instability=0.0,
+        rate_random_walk=0.0,
+        quantization_step=0.0,
+        latency=0.0,
+        dropout_probability=0.0,
+        shape=(),
+        seed=None,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.dt = dt
+        self.shape = tuple(map(int, shape))
+        self.n_delay = self._whole_periods(dt, latency)
+
+        self.declare_input_port()
+        # With a latency the output is a measurement taken earlier: state only.
+        feedthrough = self.n_delay == 0
+        prerequisites = [DependencyTicket.xd]
+        if feedthrough:
+            prerequisites.append(self.input_ports[0].ticket)
+        held = dict(
+            period=dt,
+            offset=0.0,
+            requires_inputs=feedthrough,
+            prerequisites_of_calc=prerequisites,
+        )
+        self.declare_output_port(
+            self._output_y, name="y", default_value=jnp.zeros(self.shape), **held
+        )
+        self.declare_output_port(
+            self._output_valid,
+            name="valid",
+            default_value=jnp.zeros(self.shape, dtype=bool),
+            **held,
+        )
+        self.declare_periodic_update(self._update, period=dt, offset=0.0)
+
+    def _whole_periods(self, dt, latency):
+        n = int(round(latency / dt))
+        if latency < 0 or abs(n * dt - latency) > 1e-9 * max(dt, latency):
+            raise BlockParameterError(
+                message=(
+                    f"Sensor {self.name}: latency {latency} s is not a whole "
+                    f"number of sample periods of {dt} s."
+                ),
+                system=self,
+                parameter_name="latency",
+            )
+        return n
+
+    def initialize(
+        self,
+        dt,
+        noise_density,
+        bias_instability,
+        rate_random_walk,
+        quantization_step,
+        latency,
+        dropout_probability,
+        shape,
+        seed,
+    ):
+        figures = dict(
+            noise_density=noise_density,
+            bias_instability=bias_instability,
+            rate_random_walk=rate_random_walk,
+            quantization_step=quantization_step,
+        )
+        for name, value in figures.items():
+            if value < 0:
+                raise BlockParameterError(
+                    message=f"Sensor {self.name}: {name} must be >= 0, got {value}.",
+                    system=self,
+                    parameter_name=name,
+                )
+        if not 0 <= dropout_probability < 1:
+            raise BlockParameterError(
+                message=(
+                    f"Sensor {self.name}: dropout_probability must be in [0, 1), "
+                    f"got {dropout_probability}."
+                ),
+                system=self,
+                parameter_name="dropout_probability",
+            )
+
+        self.quantization_step = quantization_step
+        self.dropout_probability = dropout_probability
+        self.white_std = noise_density / np.sqrt(dt)
+        self.walk_step = rate_random_walk * np.sqrt(dt)
+        if bias_instability > 0:
+            n_bias = 1 + int(
+                np.floor(np.log(_FLICKER_LONGEST_S / dt) / np.log(_FLICKER_SPACING))
+            )
+            tau = dt * _FLICKER_SPACING ** np.arange(max(n_bias, 1))
+        else:
+            tau = np.zeros(0)
+        decay = np.exp(-dt / tau)
+        std = bias_instability * np.sqrt(np.log(_FLICKER_SPACING) / np.pi)
+        column = (-1,) + (1,) * len(self.shape)
+        self.bias_decay = decay.reshape(column)
+        self.bias_drive = (std * np.sqrt(1.0 - decay**2)).reshape(column)
+
+        self.unseeded = seed is None
+        if seed is None:
+            seed = int(np.random.randint(0, 2**32, dtype=np.int64))
+        self.declare_discrete_state(
+            default_value=self._initial_state(prng_key(seed)), as_array=False
+        )
+
+    def _initial_state(self, key):
+        key, k_white, k_lost = random.split(key, 3)
+        return self.SensorState(
+            key=key,
+            white=self.white_std * random.normal(k_white, self.shape),
+            bias=jnp.zeros(self.bias_decay.shape[:1] + self.shape),
+            walk=jnp.zeros(self.shape),
+            lost=random.uniform(k_lost) < self.dropout_probability,
+            in_flight=jnp.zeros((self.n_delay, *self.shape)),
+            arrived=jnp.zeros(self.n_delay, dtype=bool),
+            output=jnp.zeros(self.shape),
+        )
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``."""
+        return self._initial_state(prng_key(seed))
+
+    def _measure(self, s, u):
+        m = u + s.white + jnp.sum(s.bias, axis=0) + s.walk
+        if self.quantization_step > 0:
+            m = self.quantization_step * jnp.round(m / self.quantization_step)
+        return m
+
+    def _deliver(self, s, u):
+        """The output of this tick and whether it is a new measurement."""
+        if self.n_delay == 0:
+            candidate, arrived = self._measure(s, u), True
+        else:
+            candidate, arrived = s.in_flight[0], s.arrived[0]
+        valid = jnp.logical_and(arrived, jnp.logical_not(s.lost))
+        return jnp.where(valid, candidate, s.output), valid
+
+    def _output_y(self, _time, state, *inputs, **_params):
+        u = inputs[0] if inputs else None
+        return self._deliver(state.discrete_state, u)[0]
+
+    def _output_valid(self, _time, state, *inputs, **_params):
+        u = inputs[0] if inputs else None
+        return jnp.broadcast_to(self._deliver(state.discrete_state, u)[1], self.shape)
+
+    def _update(self, _time, state, u, **_params):
+        s = state.discrete_state
+        output, _ = self._deliver(s, u)
+        in_flight, arrived = s.in_flight, s.arrived
+        if self.n_delay > 0:
+            in_flight = jnp.concatenate([in_flight[1:], self._measure(s, u)[None]])
+            arrived = jnp.concatenate([arrived[1:], jnp.ones(1, dtype=bool)])
+        key, k_white, k_bias, k_walk, k_lost = random.split(s.key, 5)
+        return self.SensorState(
+            key=key,
+            white=self.white_std * random.normal(k_white, self.shape),
+            bias=self.bias_decay * s.bias
+            + self.bias_drive * random.normal(k_bias, s.bias.shape),
+            walk=s.walk + self.walk_step * random.normal(k_walk, self.shape),
+            lost=random.uniform(k_lost) < self.dropout_probability,
+            in_flight=in_flight,
+            arrived=arrived,
+            output=output,
+        )
+
+
+def allan_deviation(y, dt, taus):
+    """The overlapping Allan deviation of an evenly sampled signal.
+
+    The estimator of IEEE Std 952-1997 (Annex C): with ``theta`` the
+    integral of ``y`` and a cluster time ``tau = m * dt``,
+    ```
+    sigma(tau)**2 = sum_k (theta[k + 2m] - 2 theta[k + m] + theta[k])**2
+                    / (2 tau**2 (n + 1 - 2m))
+    ```
+    over every ``k``, so the clusters overlap. A constant or linear trend in
+    ``theta`` (a constant ``y``) does not change it.
+
+    Args:
+        y: The samples, of shape ``(n,)`` or ``(n, ...)``: one channel per
+            trailing index.
+        dt: The sample period, in seconds.
+        taus: The cluster times, in seconds. Each is rounded to a whole
+            number ``m`` of samples, with ``1 <= m <= n / 2``.
+
+    Returns:
+        ``(tau, adev)``: the cluster times used, ``m * dt``, and the Allan
+        deviation at each, of shape ``(len(taus), ...)``.
+    """
+    y = np.asarray(y, dtype=float)
+    n = y.shape[0]
+    m = np.round(np.atleast_1d(np.asarray(taus, dtype=float)) / dt).astype(int)
+    if np.any(m < 1) or np.any(2 * m > n):
+        raise ValueError(
+            f"cluster times must lie between dt = {dt} and n * dt / 2 = "
+            f"{n * dt / 2} for {n} samples, got {np.asarray(taus)}"
+        )
+    theta = dt * np.concatenate(
+        [np.zeros((1, *y.shape[1:])), np.cumsum(y - y.mean(axis=0), axis=0)]
+    )
+    adev = np.empty((len(m), *y.shape[1:]))
+    for i, mi in enumerate(m):
+        d = theta[2 * mi :] - 2 * theta[mi : n + 1 - mi] + theta[: n + 1 - 2 * mi]
+        adev[i] = np.sqrt(np.mean(d**2, axis=0) / 2) / (mi * dt)
+    return m * dt, adev

@@ -201,7 +201,9 @@ from .linearization_workflow import (
 
 from .random import (
     RandomNumber,
+    Sensor,
     WhiteNoise,
+    allan_deviation,
 )
 
 from .rotations import (
@@ -553,6 +555,8 @@ __all__ = [
     "PIDController2DOF",
     "PIDDiscrete",
     "WhiteNoise",
+    "Sensor",
+    "allan_deviation",
     "ZeroOrderHold",
     "UnitDelay",
     "TableSearch",
