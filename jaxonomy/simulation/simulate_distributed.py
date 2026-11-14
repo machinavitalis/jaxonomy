@@ -14,6 +14,10 @@ When to reach for this:
   multi-CPU mesh via ``XLA_FLAGS=--xla_force_host_platform_device_count=N``).
 * The batch size is divisible by the number of devices used.
 
+On one host's CPU cores, prefer ``simulate_batch(..., use_vmap=True,
+devices=k)``: it shards the vectorised batch over ``k`` host devices with its
+compiled kernel kept across calls, member seeds and replay intact.
+
 For *cluster-scale* fan-out (workloads that don't fit on a single host), wrap
 ``simulate_batch`` in an external orchestrator such as Modal, Replicate,
 SkyPilot, or Ray Serve — see ``docs/distributed.md``.

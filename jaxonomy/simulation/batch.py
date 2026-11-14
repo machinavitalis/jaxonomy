@@ -854,8 +854,23 @@ def simulate_batch(
     _force_loop: bool = False,
     lazy: bool = False,
     seed: int | None = None,
+    devices=None,
 ) -> BatchSimulationResults:
     """Run ``N`` simulations differing only by parameters given in ``param_batches``.
+
+    **On every core.** ``devices=k`` (with ``use_vmap=True``) splits the
+    members into ``k`` shards of the vectorised batch, one per JAX device,
+    run side by side. On a CPU, JAX has one device unless asked for more
+    before it starts::
+
+        import jax
+        jax.config.update("jax_num_cpu_devices", 8)   # first, before any JAX call
+        results = simulate_batch(..., use_vmap=True, devices=8)
+
+    (or ``XLA_FLAGS=--xla_force_host_platform_device_count=8``). A member's
+    row is the same on any number of devices, and still replays alone from
+    its seed; :func:`estimate_batch_cost` with the same ``devices`` prices
+    the run before it starts.
 
     **Reproducing a member.** With ``seed=N`` (a job seed, as for
     :func:`simulate`), member ``i`` runs with the job seed
@@ -926,6 +941,11 @@ def simulate_batch(
             type (useful for testing / debugging).
         seed: Optional job seed, an integer in ``[0, 2**63 - 1]``; each
             member's seed is derived from it and the member's index.
+        devices: ``None`` (one device), a number ``k`` of devices (the first
+            ``k`` of ``jax.devices()``) or a list of ``jax.Device``, to run
+            the vmapped batch sharded over them; needs ``use_vmap=True``. A
+            batch size that ``k`` does not divide is padded with copies of
+            the last member, which are dropped from the results.
 
     Returns:
         :class:`BatchSimulationResults` with ``outputs[name].shape[0] == N``,
@@ -970,6 +990,12 @@ def simulate_batch(
             "The diagram contains non-traceable blocks. Use use_vmap=False or the "
             "loop path."
         )
+    devices = _resolve_devices(devices)
+    if devices is not None and not use_vmap:
+        raise ValueError(
+            "simulate_batch(devices=...) shards the vectorised batch over the "
+            "devices: pass use_vmap=True with it."
+        )
 
     # T-019-followup (2026-07-10): the CPU+small-batch UserWarning that
     # used to fire here was removed together with the per-row host-loop
@@ -995,7 +1021,7 @@ def simulate_batch(
         opts, solver_choice = members.resolve_solver(opts, t_span)
         result = _simulate_batch_kernel(
             diagram, t_span, opts, recorded_signals,
-            results_options, use_vmap, members, lazy=lazy,
+            results_options, use_vmap, members, lazy=lazy, devices=devices,
         )
     else:
         # ``simulate`` resolves "auto" for each member; a ``with_parameters``
@@ -1079,8 +1105,14 @@ def estimate_batch_cost(
     *,
     n: int | None = None,
     seed: int | None = None,
+    devices=None,
 ) -> BatchCostEstimate:
     """Estimate the wall time (seconds) and memory (bytes) of a batch.
+
+    With ``devices`` (as for :func:`simulate_batch`, with ``use_vmap=True``)
+    it prices the batch sharded over them: the shards run side by side, so
+    the run part is one shard's, ``ceil(n / k)`` members, timed on one
+    device from a probe of up to that many members.
 
     Runs the first ``m = min(n, 8)`` members of ``param_batches`` (fewer if
     it has fewer) through :func:`simulate_batch` twice, with the arguments
@@ -1109,7 +1141,15 @@ def estimate_batch_cost(
     n = size if n is None else int(n)
     if n < 1:
         raise ValueError(f"n must be a positive number of members, got {n}")
-    m = min(n, size, _PROBE_MEMBERS)
+    devices = _resolve_devices(devices)
+    if devices is not None and not use_vmap:
+        raise ValueError(
+            "estimate_batch_cost(devices=...) prices the sharded vectorised "
+            "batch: pass use_vmap=True with it."
+        )
+    k = 1 if devices is None else len(devices)
+    shard = -(-n // k)  # members each device runs
+    m = min(shard, size, _PROBE_MEMBERS)
     probe = {path: jnp.asarray(v)[:m] for path, v in param_batches.items()}
 
     def run():
@@ -1124,6 +1164,8 @@ def estimate_batch_cost(
     warm, result = run()
     compile_time = max(cold - warm, 0.0)
     per_member = warm / m
+    # Over k devices each runs one shard at the same time.
+    run_members = n if k == 1 else shard
 
     # Recorded rows per member: the fixed grid, or the recording buffer.
     resolved = _apply_results_options(
@@ -1149,13 +1191,18 @@ def estimate_batch_cost(
     result_bytes = sum(int(np.asarray(v).nbytes) // m for v in result.outputs.values())
     time_bytes = int(np.asarray(result.time).nbytes)
     resident = n if use_vmap else 1
+    sharding = (
+        "" if k == 1 else
+        f"; over {k} devices, one shard of {shard} member(s) each, run side "
+        f"by side, so the run part is {shard} x {per_member:.3g} s"
+    )
     method = (
         f"Timed a batch of the first {m} member(s) twice: {cold:.3g} s cold "
         f"(tracing and compiling) and {warm:.3g} s warm; wall time = compile "
-        f"({compile_time:.3g} s) + {n} x {per_member:.3g} s, linear in the "
+        f"({compile_time:.3g} s) + {run_members} x {per_member:.3g} s, linear in the "
         f"number of members (the per-call overhead shared among {m}; the "
         "vmap path compiles again for another batch size, and on a parallel "
-        "device runs members side by side). Memory = "
+        f"device runs members side by side{sharding}). Memory = "
         f"{resident} member(s) resident x {state_bytes} B ({rows} recorded "
         f"rows of {time_row + signal_row} B plus a {context_bytes} B "
         f"context) + {n} x {result_bytes} B of finished rows + the "
@@ -1164,7 +1211,7 @@ def estimate_batch_cost(
     )
     return BatchCostEstimate(
         n=n,
-        wall_time=compile_time + n * per_member,
+        wall_time=compile_time + run_members * per_member,
         memory=resident * state_bytes + n * result_bytes + time_bytes,
         compile_time=compile_time,
         time_per_member=per_member,
@@ -1180,7 +1227,7 @@ def estimate_batch_cost(
 
 def _simulate_batch_kernel(
     diagram, t_span, opts, recorded_signals,
-    results_options, use_vmap, members, lazy=False,
+    results_options, use_vmap, members, lazy=False, devices=None,
 ):
     """Execute the batch using a single JIT-compiled kernel (or vmap)."""
     from ..backend import set_backend
@@ -1194,6 +1241,7 @@ def _simulate_batch_kernel(
     if use_vmap:
         return _vmap_path(
             diagram, t_span, opts_k, recorded_signals, members, lazy=lazy,
+            devices=devices,
         )
     else:
         return _scan_kernel_path(
@@ -1296,8 +1344,40 @@ def _scan_kernel_path(
     return BatchSimulationResults(time=time_ref, outputs=stacked_out, used_vmap=False)
 
 
+def _resolve_devices(devices):
+    """``None`` for one device, else the list of devices ``devices`` names."""
+    if devices is None:
+        return None
+    available = jax.devices()
+    if isinstance(devices, (int, np.integer)):
+        k = int(devices)
+        if k < 1:
+            raise ValueError(f"simulate_batch: devices must be at least 1, got {k}.")
+        if k > len(available):
+            raise ValueError(
+                f"simulate_batch: devices={k} but JAX has {len(available)} "
+                f"device(s). On a CPU, ask for more before JAX starts: "
+                f"jax.config.update('jax_num_cpu_devices', {k}) as the first "
+                f"JAX call of the process, or XLA_FLAGS="
+                f"--xla_force_host_platform_device_count={k}."
+            )
+        devices = available[:k]
+    devices = list(devices)
+    if not devices:
+        raise ValueError("simulate_batch: devices is empty.")
+    return None if len(devices) == 1 else devices
+
+
+def _shard_map():
+    try:
+        from jax import shard_map
+    except ImportError:  # pragma: no cover - older JAX
+        from jax.experimental.shard_map import shard_map
+    return shard_map
+
+
 def _vmap_path(
-    diagram, t_span, opts, recorded_signals, members, lazy=False,
+    diagram, t_span, opts, recorded_signals, members, lazy=False, devices=None,
 ):
     """True vmap: vectorise the simulation over the batch dimension.
 
@@ -1327,21 +1407,53 @@ def _vmap_path(
             context = _pure_patch_context(context, updates)
             return sim.advance_to(tf, context.with_time(t0))
 
-        return sim, jax.jit(jax.vmap(_kernel_single, axis_name=_MEMBER_AXIS))
+        vmapped = jax.vmap(_kernel_single, axis_name=_MEMBER_AXIS)
+        if devices is None:
+            return sim, jax.jit(vmapped)
+        # One shard of the members per device, each vectorised on its own:
+        # a member depends on its own inputs only, so its row is the same.
+        from jax.sharding import Mesh, PartitionSpec
 
-    batched_kernel = _cached_batch_kernel("vmap", diagram, opts, t_span, build)
+        mesh = Mesh(np.asarray(devices), ("simulate_batch_device",))
+        spec = PartitionSpec("simulate_batch_device")
+        shard_map = _shard_map()
+        try:
+            sharded = shard_map(vmapped, mesh=mesh, in_specs=(spec, spec),
+                                out_specs=spec, check_vma=False)
+        except TypeError:  # pragma: no cover - older JAX
+            sharded = shard_map(vmapped, mesh=mesh, in_specs=(spec, spec),
+                                out_specs=spec, check_rep=False)
+        return sim, jax.jit(sharded)
+
+    kind = "vmap" if devices is None else ("vmap", tuple(d.id for d in devices))
+    batched_kernel = _cached_batch_kernel(kind, diagram, opts, t_span, build)
+
+    # Over devices the batch is padded to a multiple of their number with
+    # copies of the last member (dropped again below).
+    n_run = n if devices is None else -(-n // len(devices)) * len(devices)
+
+    def _pad(x):
+        x = jnp.asarray(x)
+        if n_run == n:
+            return x
+        return jnp.concatenate([x, jnp.broadcast_to(x[-1:], (n_run - n,) + x.shape[1:])])
 
     # Build a batched context by broadcasting all arrays to shape (N, ...); the
     # batch-varied parameters are patched in per member inside the vmap, and
     # the random blocks a member seed moves start from each member's state.
     batched_ctx = jax.tree_util.tree_map(
-        lambda x: jnp.broadcast_to(jnp.asarray(x)[None], (n,) + jnp.asarray(x).shape),
+        lambda x: jnp.broadcast_to(jnp.asarray(x)[None], (n_run,) + jnp.asarray(x).shape),
         members.base_ctx,
     )
     for system_id, leaf in members.stacked_random_leaves().items():
-        batched_ctx = batched_ctx.with_subcontext(system_id, leaf)
+        batched_ctx = batched_ctx.with_subcontext(
+            system_id, jax.tree_util.tree_map(_pad, leaf)
+        )
+    updates = {path: _pad(v) for path, v in members.param_batches.items()}
 
-    batch_sim_states = batched_kernel(batched_ctx, members.param_batches)
+    batch_sim_states = batched_kernel(batched_ctx, updates)
+    if n_run != n:
+        batch_sim_states = jax.tree_util.tree_map(lambda x: x[:n], batch_sim_states)
     raise_if_unsettled(diagram, unsettled_charts(batch_sim_states.context))
 
     # Finalize: the results_data has shape (N, T, ...) due to vmap
