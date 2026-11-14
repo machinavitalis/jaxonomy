@@ -131,6 +131,10 @@ def frequency_response(linsys: LinearizedSystem, omegas) -> FrequencyResponse:
         ``ω = omegas[k]``.
 
     Notes:
+        A pure delay the system carries (``LinearizedSystem.delay``, the
+        TransportDelay blocks :func:`linearize` factors out) multiplies the
+        response by ``e^{-jω·delay}``.
+
         The implementation is fully JAX-traceable and differentiable through
         ``A, B, C, D`` and ``omegas`` so it composes with ``jax.grad`` and
         ``jax.vmap``.  ``jnp.linalg.solve`` solves the matrix RHS ``B`` in
@@ -186,6 +190,9 @@ def frequency_response(linsys: LinearizedSystem, omegas) -> FrequencyResponse:
         return C_c @ X + D_c
 
     response = jax.vmap(one)(omegas)  # shape (K, p, m)
+    delay = getattr(linsys, "delay", 0.0)
+    if delay:
+        response = response * jnp.exp(-1j * omegas * delay).astype(A_c.dtype)[:, None, None]
     magnitudes = jnp.abs(response)
     phases = jnp.angle(response)
     return FrequencyResponse(
@@ -1941,13 +1948,20 @@ def _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, closed_loop_stable):
     return gm, pm, dm, w_gm, w_pm
 
 
-def loop_margins(loop) -> LoopMargins:
+def loop_margins(loop, delay: float = 0.0) -> LoopMargins:
     """Gain, phase and delay margins, Ms, Mt and bandwidth of a SISO loop.
 
     ``loop`` is the loop transfer function ``L`` with the negative-feedback
     sign convention of python-control (the loop closes as ``e = r - y``):
-    break the loop at one point and linearize from there around the loop
-    back to that point, or multiply controller and plant.
+    ``linearize(diagram, trim, open_at=signal)`` opens the closed loop at a
+    signal and returns it, or multiply controller and plant.
+
+    ``delay`` is a pure delay in the loop, in seconds: the margins are those
+    of ``L(s) e^{-s delay}``. A :class:`LinearizedSystem` adds its own
+    ``delay`` (the TransportDelay blocks :func:`linearize` factors out of an
+    opened loop). The gain crossovers do not move; the phase falls by
+    ``ω·delay``, the delay margin shrinks by the delay, and a loop stable
+    without it stays stable while the delay is below that margin.
 
     Args:
         loop: One of
@@ -1981,11 +1995,20 @@ def loop_margins(loop) -> LoopMargins:
 
     Raises:
         TypeError: ``loop`` is none of the above.
-        ValueError: a MIMO system or response, or malformed data.
+        ValueError: a MIMO system or response, a negative delay, or
+            malformed data.
     """
+    tau = float(delay) + float(getattr(loop, "delay", 0.0) or 0.0)
+    if not np.isfinite(tau) or tau < 0:
+        raise ValueError(f"loop_margins: the delay must be a finite number of seconds >= 0; got {tau!r}.")
     ss = _siso_state_space(loop, "loop_margins")
     if ss is None:
-        return _loop_margins_from_data(*_frequency_data(loop, "loop_margins"))
+        w, L = _frequency_data(loop, "loop_margins")
+        if tau:
+            L = L * np.exp(-1j * w * tau)
+        return _loop_margins_from_data(w, L)
+    if tau:
+        return _delayed_loop_margins(ss, tau)
     A, B, C, D, dt = ss
     one_plus_d = 1.0 + D[0, 0]
     if abs(one_plus_d) < 1e-12:
@@ -2036,6 +2059,66 @@ def loop_margins(loop) -> LoopMargins:
     mt, w_mt = _peak(mag_of(T), w, high_frequency_limit(T))
     T_dc = float(mag_of(T)([0.0])[0])
     bw = _bandwidth_from_magnitude(mag_of(T), w, T_dc, -3.0, refine=True)
+    return LoopMargins(gm, pm, dm, w_gm, w_pm, ms, w_ms, mt, w_mt, bw, stable,
+                       *_crossing_lists(w_pc, L_pc, w_gc, L_gc))
+
+
+def _delayed_loop_margins(ss, tau) -> LoopMargins:
+    """:func:`loop_margins` of ``L(s) e^{-s tau}`` for a state-space ``L``:
+    crossovers and peaks refined on the exact delayed response; stability
+    from the loop without the delay and its delay margin."""
+    A, B, C, D, dt = ss
+    free = loop_margins(LinearizedSystem(A, B, C, D, {}, dt=dt))
+    stable = free.closed_loop_stable
+    if stable is not None:
+        stable = bool(stable) and tau < free.delay_margin
+
+    def L_of(x):
+        x = np.atleast_1d(np.asarray(x, dtype=float))
+        resp = _siso_response(A, B, C, D, dt, x)
+        # An axis pole stays inf (inf * e^{-jωτ} would be nan).
+        finite = np.isfinite(resp)
+        out = resp.copy()
+        out[finite] = resp[finite] * np.exp(-1j * x[finite] * tau)
+        return out
+
+    one_plus_d = 1.0 + D[0, 0]
+    A_cl = A - B @ C / one_plus_d
+    w = _frequency_sweep(A, B, C, D, dt, A_cl)
+    # The delay turns the phase once every 2 pi / tau rad/s: sample it finely
+    # enough to see each crossing of the negative real axis.
+    top = w[-1] if dt is None else np.pi / dt
+    dense = np.arange(np.pi / (16.0 * tau), top, np.pi / (16.0 * tau))
+    w = np.unique(np.concatenate([w, dense[: 20000]]))
+    L = L_of(w)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        log_mag = np.log(np.abs(L))
+    w_gc = _distinct(_refine_roots(lambda x: np.log(np.abs(L_of(x)[0])), w,
+                                   _crossing_cells(log_mag), 1e-8))
+    w_pc = _distinct(_refine_roots(lambda x: np.angle(-L_of(x)[0]), w,
+                                   _crossing_cells(np.angle(-L), phase_like=True), 1e-8))
+    L_pc, L_gc = L_of(w_pc), L_of(w_gc)
+    gm, pm, dm, w_gm, w_pm = _margins_from_crossings(w_pc, L_pc, w_gc, L_gc, stable)
+
+    def s_mag(x):
+        Lx = L_of(x)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.abs(1.0 / (1.0 + Lx))
+
+    def t_mag(x):
+        Lx = L_of(x)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.abs(Lx / (1.0 + Lx))
+
+    d = abs(float(D[0, 0]))
+    # As ω → ∞ a continuous loop tends to D e^{-jω tau}, which turns: the
+    # supremum of |S| there is 1/(1 - |D|), of |T| |D|/(1 - |D|).
+    hf_s = None if dt is not None else (1.0 / abs(1.0 - d) if d < 1 else np.inf)
+    hf_t = None if dt is not None else (d / abs(1.0 - d) if d < 1 else np.inf)
+    ms, w_ms = _peak(s_mag, w, hf_s)
+    mt, w_mt = _peak(t_mag, w, hf_t)
+    T_dc = float(t_mag([0.0])[0])
+    bw = _bandwidth_from_magnitude(t_mag, w, T_dc, -3.0, refine=True)
     return LoopMargins(gm, pm, dm, w_gm, w_pm, ms, w_ms, mt, w_mt, bw, stable,
                        *_crossing_lists(w_pc, L_pc, w_gc, L_gc))
 

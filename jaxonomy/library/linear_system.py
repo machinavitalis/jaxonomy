@@ -3,6 +3,7 @@
 """Blocks and utilities for working with linear systems."""
 
 from abc import ABC, abstractmethod
+import contextlib
 from functools import partial
 from typing import TYPE_CHECKING, Any, Optional
 import dataclasses
@@ -490,6 +491,14 @@ class LinearizedSystem:
             caller (half the sample period for a ZeroOrderHold, its
             ``delay_seconds`` for a TransportDelay). Empty when
             ``pade_order > 0`` put them in the model.
+        delay: A pure delay of the whole transfer, in seconds: the model
+            is ``(C (sI - A)^-1 B + D) e^{-s delay}``. :func:`linearize` sets
+            it to the sum of the TransportDelay blocks in ``delays`` when
+            each lies in series on every path from the input to the output
+            and on no loop inside the system, so that the delays factor out
+            of the transfer; ``0.0`` otherwise (the per-block delays are
+            then left to the caller). :func:`loop_margins` and
+            :func:`frequency_response` apply it.
     """
     A: Any   # jax.Array
     B: Any
@@ -498,6 +507,7 @@ class LinearizedSystem:
     operating_point: dict
     dt: Optional[float] = None
     delays: dict = dataclasses.field(default_factory=dict)
+    delay: float = 0.0
 
     def __repr__(self) -> str:
         # The generated dataclass repr dumps the full A/B/C/D arrays (~100
@@ -583,10 +593,10 @@ jax.tree_util.register_pytree_node(
     LinearizedSystem,
     lambda s: (
         (s.A, s.B, s.C, s.D, s.operating_point),
-        (s.dt, tuple(sorted(s.delays.items()))),
+        (s.dt, tuple(sorted(s.delays.items())), s.delay),
     ),
     lambda aux, children: LinearizedSystem(
-        *children, dt=aux[0], delays=dict(aux[1])
+        *children, dt=aux[0], delays=dict(aux[1]), delay=aux[2]
     ),
 )
 
@@ -637,8 +647,20 @@ def linearize(
     pade_order: int = 0,
     input_value=None,
     discrete_blocks: str = "hold",
+    open_at=None,
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
+
+    ``open_at`` (an output port of a block inside ``system``) makes it an
+    analysis point: the loop is opened at that signal, the inputs it feeds
+    are driven by an injected input instead, and the result is the loop
+    transfer ``L`` there, from the injected input around the loop back to
+    the signal, with the negative-feedback sign of :func:`loop_margins`
+    (the signal returns as ``-L`` times the injected one). It is taken at
+    ``base_context``, the trim of the closed loop, with the injected input
+    at the signal's value there, so the opened loop stays at that trim; no
+    second diagram is built. ``input_port``, ``output_port`` and
+    ``input_value`` do not apply.
 
     ``input_value`` is the input at the operating point; by default, what
     ``input_port`` evaluates to in ``base_context``.  Passing it (e.g. the
@@ -678,6 +700,26 @@ def linearize(
     Note: Deprecated return type. Previously returned LTISystem directly, now returns 
     a LinearizedSystem object. Use `.to_lti()` on the result if you need an LTISystem block.
     """
+    if open_at is not None:
+        if input_port is not None or output_port is not None or input_value is not None:
+            raise ValueError(
+                "linearize(): open_at opens the loop at a signal and linearizes "
+                "from there back to it; input_port, output_port and input_value "
+                "do not apply with it."
+            )
+        if discrete_blocks not in ("hold", "tustin"):
+            raise ValueError(
+                "linearize(): discrete_blocks must be 'hold' or 'tustin'; got "
+                f"{discrete_blocks!r}."
+            )
+        with _restore_input_ports(system):
+            opened = _OpenedLoop(system, open_at)
+            T = _linearize(
+                system, base_context, opened, opened.measured, pade_order,
+                None, discrete_blocks, opened=opened,
+            )
+        return dataclasses.replace(T, C=-T.C, D=-T.D)
+
     if input_port is None:
         assert len(system.input_ports) == 1, (
             "Linearization requires specifying input_port for systems with multiple inputs. "
@@ -709,9 +751,95 @@ def linearize(
         )
 
 
+class _OpenedLoop:
+    """The analysis point ``signal`` of ``system``, opened: every leaf input
+    port the signal feeds is driven by one injected input (``fixed``), and
+    the signal is measured at its source (``measured``). Stands in for the
+    input port :func:`_linearize` perturbs."""
+
+    def __init__(self, system, signal):
+        from ..framework.diagram import Diagram
+        from ..framework.flatten import leaf_connections, _resolve_output_locator
+
+        if not isinstance(system, Diagram):
+            raise ValueError("linearize(): open_at needs a diagram with a loop to open.")
+        if getattr(signal, "direction", None) != "out":
+            raise TypeError(
+                "linearize(): open_at takes the output port of a block inside "
+                f"the diagram (the signal to open the loop at); got {signal!r}."
+            )
+        src, idx = _resolve_output_locator(system, (signal.system, signal.index))
+        self.connections = leaf_connections(system)
+        self.source = (src, idx)
+        self.consumers = [
+            in_sys.input_ports[i]
+            for (in_sys, i), (out_sys, j) in self.connections
+            if out_sys is src and j == idx
+        ]
+        label = ".".join([*signal.system.name_path, signal.name])
+        if not self.consumers:
+            raise ValueError(
+                f"linearize(): the signal {label} feeds no block inside "
+                f"{system.name}, so there is no loop to open there."
+            )
+        self.measured = src.output_ports[idx]
+        self.system = signal.system
+        self.name = signal.name
+        self.label = label
+
+    def eval(self, context):
+        return self.measured.eval(context)
+
+    @contextlib.contextmanager
+    def fixed(self, u):
+        for port in self.consumers:
+            port.fix_value(u)
+        try:
+            yield
+        finally:
+            for port in self.consumers:
+                port.unfix()
+
+
+def _series_delay(system, passed, base_context, entry, exit_id, connections, cut=None):
+    """The sum of the TransportDelay blocks in ``passed`` when each lies on
+    every path from the ``entry`` leaves to the ``exit_id`` leaf and on no
+    cycle (so their delays factor out of the transfer), else ``0.0``.
+    ``cut`` drops the connections out of that output locator (an opened
+    loop)."""
+    from .dynamics import TransportDelay
+
+    delays = [b for b in passed if isinstance(b, TransportDelay)]
+    if not delays or len(delays) != len(passed):
+        return 0.0
+    edges = {}
+    for (in_sys, _), (out_sys, j) in connections:
+        if cut is not None and out_sys is cut[0] and j == cut[1]:
+            continue
+        edges.setdefault(out_sys.system_id, set()).add(in_sys.system_id)
+
+    def reach(start, skip=None):
+        seen, todo = set(), [s for s in start if s != skip]
+        while todo:
+            node = todo.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            todo.extend(n for n in edges.get(node, ()) if n != skip and n not in seen)
+        return seen
+
+    for block in delays:
+        bid = block.system_id
+        if bid in reach(edges.get(bid, ())):
+            return 0.0  # on a loop inside the system
+        if exit_id in reach(entry, skip=bid):
+            return 0.0  # a path from the input to the output avoids it
+    return float(sum(_delay_of(b, base_context) for b in delays))
+
+
 def _linearize(
     system, base_context, input_port, output_port, pade_order, input_value,
-    discrete_blocks,
+    discrete_blocks, opened=None,
 ):
     xc0 = base_context.continuous_state
     u0 = jnp.asarray(
@@ -761,7 +889,8 @@ def _linearize(
         )
 
     passed, held = _blocks_without_continuous_linearization(
-        system, input_port, output_port
+        system, input_port, output_port,
+        entry=None if opened is None else {p.system.system_id for p in opened.consumers},
     )
     converted = []
     if discrete_blocks == "tustin" and held:
@@ -874,17 +1003,54 @@ def _linearize(
     A, B, C, D = _jvp_to_ss(jac, xc0, u0)
     operating_point = {"x": xc0[0] if extra else xc0, "u": u0}
 
+    delay = 0.0
+    if passed and not pade:
+        from ..framework.diagram import Diagram
+        from ..framework.flatten import leaf_connections, _resolve_input_locator
+
+        if opened is not None:
+            entry = {p.system.system_id for p in opened.consumers}
+            exit_id, connections, cut = (
+                opened.source[0].system_id, opened.connections, opened.source,
+            )
+        elif isinstance(system, Diagram):
+            connections, cut = leaf_connections(system), None
+            if input_port.system is system:
+                entry = {
+                    leaf.system_id
+                    for loc, i in system._input_port_map.items() if i == input_port.index
+                    for leaf, _ in _resolve_input_locator(system, loc)
+                }
+            else:
+                entry = {input_port.system.system_id}
+            exit_id = _exit_leaf_id(system, output_port)
+        else:
+            entry = None
+        if entry is not None:
+            delay = _series_delay(
+                system, passed, base_context, entry, exit_id, connections, cut
+            )
+
     return LinearizedSystem(
         A=A, B=B, C=C, D=D, operating_point=operating_point,
-        delays={} if pade else delays,
+        delays={} if pade else delays, delay=delay,
     )
+
+
+def _exit_leaf_id(system, output_port):
+    from ..framework.flatten import _resolve_output_locator
+
+    if output_port.system is system:
+        loc = next(loc for loc, i in system._output_port_map.items() if i == output_port.index)
+        return _resolve_output_locator(system, loc)[0].system_id
+    return _resolve_output_locator(system, (output_port.system, output_port.index))[0].system_id
 
 
 def _block_label(block) -> str:
     return ".".join(block.name_path)
 
 
-def _blocks_without_continuous_linearization(system, input_port, output_port):
+def _blocks_without_continuous_linearization(system, input_port, output_port, entry=None):
     """Leaves on a path from the input or a state to a state or the output
     that have no continuous-time linearization: ``(passed, held)``, the
     ZeroOrderHold / TransportDelay blocks passed with gain 1 and the others,
@@ -928,7 +1094,8 @@ def _blocks_without_continuous_linearization(system, input_port, output_port):
                     todo.append(nxt)
         return seen
 
-    on_path = _reach(_entry_leaves(input_port) | states, downstream) & _reach(
+    entry = _entry_leaves(input_port) if entry is None else set(entry)
+    on_path = _reach(entry | states, downstream) & _reach(
         _exit_leaf(output_port) | states, upstream
     )
     passed, held = [], []
