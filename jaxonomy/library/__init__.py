@@ -206,6 +206,15 @@ from .random import (
     allan_deviation,
 )
 
+from .faults import (
+    FAULT_KINDS,
+    Fault,
+    FaultSpec,
+    SafeStateOutcome,
+    check_safe_state,
+    simulate_faults,
+)
+
 from .rotations import (
     CoordinateRotation,
     CoordinateRotationConversion,
@@ -557,6 +566,12 @@ __all__ = [
     "WhiteNoise",
     "Sensor",
     "allan_deviation",
+    "FAULT_KINDS",
+    "Fault",
+    "FaultSpec",
+    "SafeStateOutcome",
+    "check_safe_state",
+    "simulate_faults",
     "ZeroOrderHold",
     "UnitDelay",
     "TableSearch",

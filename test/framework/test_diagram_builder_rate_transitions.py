@@ -360,6 +360,7 @@ _BUILDERS = {
         dt=dt, forward=_fwd, observation=_obs, G_func=lambda t: _I1,
         Q_func=lambda t: _I1, R_func=lambda t: _I1, x_hat_0=jnp.zeros(1), P_hat_0=_I1,
     ),
+    "Fault": lambda dt: library.Fault("noise", value=0.1, t_start=0.0, dt=dt, seed=0),
     "FilterDiscrete": lambda dt: library.FilterDiscrete(dt=dt, b_coefficients=[0.5, 0.5]),
     "InfiniteHorizonKalmanFilter": lambda dt: library.InfiniteHorizonKalmanFilter(
         dt=dt, A=A1, B=B1, C=C1, D=D1, G=_I1, Q=_I1, R=_I1
