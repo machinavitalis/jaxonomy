@@ -168,3 +168,26 @@ def test_a_singular_run_stops_where_it_did_with_its_checks_per_window(monkeypatc
     assert windowed.early_stop.time == pytest.approx(per_step.early_stop.time, abs=1e-9)
     assert 0.49 < windowed.early_stop.time < 0.51
     assert windowed.early_stop.blocks == per_step.early_stop.blocks == ("x",)
+
+
+def test_a_run_is_diagnosed_once_after_it_ends(monkeypatch):
+    """The post-run checks (the chattering switch, the early-stop report)
+    read one diagnosis of the run, not one each."""
+    from jaxonomy.simulation import early_stop
+
+    calls = []
+    real = early_stop.diagnose
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(early_stop, "diagnose", counted)
+    b = jaxonomy.DiagramBuilder()
+    x = b.add(lib.Integrator(1.0, name="x"))
+    k = b.add(lib.Gain(-1.0, name="k"))
+    b.connect(x.output_ports[0], k.input_ports[0])
+    b.connect(k.output_ports[0], x.input_ports[0])
+    d = b.build()
+    jaxonomy.simulate(d, d.create_context(), (0.0, 1.0))
+    assert len(calls) == 1

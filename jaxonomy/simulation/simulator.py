@@ -66,7 +66,7 @@ from .results_recorder import (
     ResultsRecorder,
     fixed_results_grid_spec,
 )
-from .early_stop import EventStats, report_early_stop, stop_facts
+from .early_stop import EventStats, diagnose_quietly, report_early_stop, stop_facts
 from .sliding_mode import chattered, make_sliding_modes
 from .step_sizes import StepSizeRecorder, state_labels
 from ..backend._jax.ode_solver_impl import (
@@ -1454,9 +1454,10 @@ def simulate(
     # non-finite, a major-step budget that ran out, or a switching frozen or
     # dropped on the way. Host-side, once, from facts the kernel returned
     # (skipped when traced, e.g. under an outer jit or vmap).
-    if options.sliding_mode is None and chattered(
+    diagnosis = diagnose_quietly(
         system, options, t_span, final_context, stop, initial_context=context
-    ):
+    )
+    if options.sliding_mode is None and chattered(system, options, diagnosis):
         # The default: a run in which a relay-type switch chattered is run
         # again, the switch held on its switching surface once it is found
         # chattering; up to that point the two runs are the same.
@@ -1466,7 +1467,8 @@ def simulate(
         )
         return simulate(system, t_span=t_span, **again)
     early_stop = report_early_stop(
-        system, options, t_span, final_context, stop, initial_context=context
+        system, options, t_span, final_context, stop, initial_context=context,
+        report=diagnosis,
     )
     step_sizes = (
         sim._step_recorder.finalize([lab for _, lab in state_labels(system, context)])

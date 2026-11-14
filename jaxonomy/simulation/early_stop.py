@@ -783,22 +783,37 @@ def _diagnose_nonfinite(system, options, final_context, facts, t_finite, tf, met
     )
 
 
+def diagnose_quietly(system, options, t_span, final_context, facts,
+                     initial_context=None):
+    """:func:`diagnose`, or ``None`` when the diagnosis itself fails: it
+    never breaks a finished run."""
+    try:
+        return diagnose(
+            system, options, t_span, final_context, facts,
+            initial_context=initial_context,
+        )
+    except Exception:
+        return None
+
+
+_DIAGNOSE = object()
+
+
 def report_early_stop(system, options, t_span, final_context, facts,
-                      initial_context=None):
+                      initial_context=None, report=_DIAGNOSE):
     """Diagnose the run and emit one :class:`EarlyStopWarning`; return the
-    :class:`EarlyStop` record (or ``None`` for a healthy run).
+    :class:`EarlyStop` record (or ``None`` for a healthy run). ``report`` is
+    the run's diagnosis when the caller has it already.
 
     Raises the error of a state chart whose transitions never settled."""
     from ..library.state_machine import raise_if_unsettled
 
     raise_if_unsettled(system, facts.get("unsettled"))
-    try:
-        report = diagnose(
+    if report is _DIAGNOSE:
+        report = diagnose_quietly(
             system, options, t_span, final_context, facts,
             initial_context=initial_context,
         )
-    except Exception:  # never let the diagnosis break a finished run
-        return None
     if report is not None:
         # report_early_stop <- simulate <- remap_simulation_errors <- caller
         warnings.warn(report.message, EarlyStopWarning, stacklevel=4)

@@ -191,13 +191,14 @@ def find_switch_pairs(system: "SystemBase") -> tuple:
     return tuple(pairs)
 
 
-def chattered(system, options, t_span, final_context, facts, initial_context=None) -> bool:
+def chattered(system, options, report) -> bool:
     """Whether a run without the sliding motion (``sliding_mode=None``) had a
-    relay-type switch chatter: its early-stop diagnosis names a switch whose
-    events consumed the major steps or whose switching was dropped or frozen.
-    ``False`` when the facts are traced (under ``jit`` or ``vmap``)."""
-    from .early_stop import diagnose
-
+    relay-type switch chatter: its early-stop diagnosis ``report`` names a
+    switch whose events consumed the major steps or whose switching was
+    dropped or frozen. ``False`` where the sliding motion cannot be followed
+    (autodiff, another backend, no tracing) and for a run that went well."""
+    if report is None or report.reason not in ("max_major_steps", "switching"):
+        return False  # a run that went well returns here, cheaply
     if (
         getattr(options, "enable_autodiff", False)
         or getattr(options, "math_backend", "jax") != "jax"
@@ -205,10 +206,6 @@ def chattered(system, options, t_span, final_context, facts, initial_context=Non
     ):
         return False  # where the sliding motion cannot be followed
     try:
-        report = diagnose(system, options, t_span, final_context, facts,
-                          initial_context=initial_context)
-        if report is None or report.reason not in ("max_major_steps", "switching"):
-            return False  # a run that went well returns here, cheaply
         pairs = find_switch_pairs(system)
     except Exception:
         return False
