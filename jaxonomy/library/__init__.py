@@ -206,6 +206,8 @@ from .random import (
     allan_deviation,
 )
 
+from .runtime_assurance import RuntimeAssurance, Takeover
+
 from .faults import (
     FAULT_KINDS,
     Fault,
@@ -572,6 +574,8 @@ __all__ = [
     "SafeStateOutcome",
     "check_safe_state",
     "simulate_faults",
+    "RuntimeAssurance",
+    "Takeover",
     "ZeroOrderHold",
     "UnitDelay",
     "TableSearch",
