@@ -16,6 +16,7 @@ from ..logging import logger
 from ..framework.error import BlockParameterError, ErrorCollector
 from ..framework.event import LeafEventCollection, ZeroCrossingEvent
 from ..framework.system_base import UpstreamEvalError
+from ..framework.port import OutputPort
 from ..framework import (
     LeafSystem,
     ShapeMismatchError,
@@ -77,10 +78,13 @@ class Comparator(LeafSystem):
     Events:
         An event is triggered when the output changes from true to false or vice
         versa, so the output switches at that instant, whenever the inputs vary
-        with time or continuous state and the output feeds an ODE or no other
-        block (it is only recorded or exported).  An output that feeds other
-        blocks and no ODE, such as one sampled by a discrete block, declares
-        none.
+        with time or continuous state and the comparison is read between
+        samples: by an ODE, or through blocks that pass it on continuously
+        (a ``Gain``, a ``Switch``) to a signal no block reads, which is recorded
+        or exported.  An output read only by blocks that sample it (a discrete
+        block, a sample-and-hold port) declares none: only its value at the
+        samples matters.  A signal on such a path that is also recorded is not
+        known when the block is built, so its switch is not located.
     """
 
     @parameters(static=["operator", "atol", "rtol"])
@@ -149,37 +153,37 @@ class Comparator(LeafSystem):
     def _residual(self, _time, _state, *inputs, **_params):
         return inputs[0] - inputs[1]
 
-    def _feeds_a_block(self):
-        """Whether the output reaches an input of another leaf block, through
-        the ports of the diagrams that export it."""
-        stack, seen = list(self.output_ports[0].tracker.subscribers), set()
+    def _read_between_samples(self):
+        """Whether the comparison is read between samples: by an ODE, or by a
+        continuous-time signal derived from it that no block reads (it is
+        recorded or exported). A sample-and-hold port stops the search."""
+        stack, seen = [self.output_ports[0].tracker], set()
         while stack:
             tracker = stack.pop()
             if id(tracker) in seen:
                 continue
             seen.add(id(tracker))
-            owner = tracker.owning_system
-            if isinstance(owner, LeafSystem):
-                if owner is not self:
+            if tracker.ticket == DependencyTicket.xcdot:
+                return True
+            source = tracker.cache_source
+            if isinstance(source, OutputPort):
+                if source.event is not None:  # sample-and-hold
+                    continue
+                if not tracker.subscribers:
                     return True
-            else:
-                stack.extend(tracker.subscribers)
+            stack.extend(tracker.subscribers)
         return False
 
     def initialize_static_data(self, context):
         # The event the class promises, at every change of the output, when
         # the inputs vary continuously (with time or continuous state) and
         # the instant shows: an ODE reads the output (and must not integrate
-        # through the step), or no other block does, so the output is only
-        # recorded or exported.  Blocks that sample it periodically do not
-        # need it, and an event would only add samples.
+        # through the step), or a signal derived from it is recorded or
+        # exported.  Blocks that sample it periodically do not need it, and
+        # an event would only add samples.
         tracker = self.output_ports[0].tracker
         varies = tracker.depends_on([DependencyTicket.time, DependencyTicket.xc])
-        shows = (
-            tracker.is_prerequisite_of([DependencyTicket.xcdot])
-            or not self._feeds_a_block()
-        )
-        if not self.has_zero_crossing_events and varies and shows:
+        if not self.has_zero_crossing_events and varies and self._read_between_samples():
             self.declare_zero_crossing(
                 self._zero_crossing,
                 direction="crosses_zero",

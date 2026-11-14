@@ -233,6 +233,89 @@ class TestComparator:
         tol = tf / 2**options.zc_bisection_loop_count + 1e-12
         assert abs(t[switched[0]] - 2.0) <= tol, t[switched[0] - 1 : switched[0] + 1]
 
+    @staticmethod
+    def _compared_then(downstream, with_state):
+        """Clock > 2, fed to ``downstream(builder, port)``, which returns the
+        port to record."""
+        b = jaxonomy.DiagramBuilder()
+        clock = b.add(library.Clock(name="clock"))
+        two = b.add(library.Constant(2.0, name="two"))
+        cmp = b.add(library.Comparator(operator=">", name="cmp"))
+        b.connect(clock.output_ports[0], cmp.input_ports[0])
+        b.connect(two.output_ports[0], cmp.input_ports[1])
+        recorded = downstream(b, cmp.output_ports[0])
+        if with_state:
+            one = b.add(library.Constant(1.0, name="one"))
+            x = b.add(library.Integrator(0.0, name="x"))
+            b.connect(one.output_ports[0], x.input_ports[0])
+        return b.build(), cmp, recorded
+
+    @staticmethod
+    def _gain(b, port):
+        g = b.add(library.Gain(3.0, name="g"))
+        b.connect(port, g.input_ports[0])
+        return g.output_ports[0]
+
+    @staticmethod
+    def _gain_then_switch(b, port):
+        g = b.add(library.Gain(3.0, name="g"))
+        on = b.add(library.Constant(1.0, name="on"))
+        off = b.add(library.Constant(-1.0, name="off"))
+        sw = b.add(library.Switch(threshold=1.5, name="sw"))
+        b.connect(port, g.input_ports[0])
+        b.connect(on.output_ports[0], sw.input_ports[0])
+        b.connect(g.output_ports[0], sw.input_ports[1])
+        b.connect(off.output_ports[0], sw.input_ports[2])
+        return sw.output_ports[0]
+
+    @staticmethod
+    def _exported_from_a_subdiagram(b, port):
+        inner = jaxonomy.DiagramBuilder()
+        g = inner.add(library.Gain(3.0, name="g"))
+        inner.export_input(g.input_ports[0], name="u")
+        inner.export_output(g.output_ports[0], name="y")
+        sub = b.add(inner.build(name="sub"))
+        b.connect(port, sub.input_ports[0])
+        return sub.output_ports[0]
+
+    @pytest.mark.parametrize("with_state", [False, True])
+    @pytest.mark.parametrize(
+        "downstream", ["_gain", "_gain_then_switch", "_exported_from_a_subdiagram"]
+    )
+    def test_output_switches_at_the_crossing_through_blocks_that_feed_no_ode(
+        self, downstream, with_state
+    ):
+        # The comparison reaches a recorded signal through other blocks; no
+        # ODE reads it, so only its own event puts a step at the crossing.
+        d, _, port = self._compared_then(getattr(self, downstream), with_state)
+        tf = 6.0
+        options = jaxonomy.SimulatorOptions()
+        r = jaxonomy.simulate(
+            d, d.create_context(), (0.0, tf), options=options,
+            recorded_signals={"y": port},
+        )
+        t, y = np.asarray(r.time), np.asarray(r.outputs["y"])
+        switched = np.flatnonzero(y != y[0])
+        assert switched.size, "the output never switched"
+        tol = tf / 2**options.zc_bisection_loop_count + 1e-12
+        assert abs(t[switched[0]] - 2.0) <= tol, t[switched[0] - 1 : switched[0] + 1]
+
+    @pytest.mark.parametrize("sampler", ["ZeroOrderHold", "UnitDelay"])
+    def test_an_output_only_sampled_declares_no_event(self, sampler):
+        def sampled(b, port):
+            g = b.add(library.Gain(3.0, name="g"))
+            if sampler == "ZeroOrderHold":
+                s = b.add(library.ZeroOrderHold(0.5, name="s"))
+            else:
+                s = b.add(library.UnitDelay(0.5, initial_state=0.0, name="s"))
+            b.connect(port, g.input_ports[0])
+            b.connect(g.output_ports[0], s.input_ports[0])
+            return s.output_ports[0]
+
+        d, cmp, _ = self._compared_then(sampled, with_state=False)
+        d.create_context()
+        assert not cmp.has_zero_crossing_events
+
 
 if __name__ == "__main__":
     TestLogicalOperator().test_scalar()
