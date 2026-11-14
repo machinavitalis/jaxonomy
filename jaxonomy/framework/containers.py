@@ -42,18 +42,20 @@ T-121, T-127 and T-118 operates in that file) and reuse the existing
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 from contextlib import ExitStack
-from typing import Callable, Literal
+from typing import Callable, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.flatten_util import ravel_pytree
 
 from .dependency_graph import DependencyTicket
 from .diagram import Diagram
 from .leaf_system import LeafSystem
-from .parameter import with_resolved_parameters
+from .parameter import Parameter, with_resolved_parameters
 from .submodel import submodel_function
 from .system_decorators import parameters
 
@@ -161,7 +163,11 @@ class TriggerEdge:
 
 
 def _check_submodel_diagram(
-    block, diagram: Diagram, n_inputs: int, advances_continuous_state: bool
+    block,
+    diagram: Diagram,
+    n_inputs: int,
+    advances_continuous_state: bool,
+    advances_discrete_state: bool = False,
 ):
     """Refuse a submodel diagram the container cannot evaluate; return the
     context made for its type check."""
@@ -188,16 +194,28 @@ def _check_submodel_diagram(
                     leaf.has_continuous_state and not advances_continuous_state,
                 ),
                 ("mass matrix", leaf.has_mass_matrix),
-                ("discrete state", leaf.has_discrete_state),
+                (
+                    "discrete state",
+                    leaf.has_discrete_state and not advances_discrete_state,
+                ),
                 ("zero-crossing events", leaf.has_zero_crossing_events),
-                ("periodic updates", len(leaf.periodic_events) > 0),
+                (
+                    "periodic updates",
+                    len(leaf.periodic_events) > 0 and not advances_discrete_state,
+                ),
             )
             if has
         ]
         if kinds:
             held.append(f"{leaf.name_path_str!r} ({', '.join(kinds)})")
     if held:
-        if advances_continuous_state:
+        if advances_discrete_state:
+            reason = (
+                "The container advances the submodel's continuous and discrete "
+                "state; its blocks must hold no zero-crossing events or mass "
+                "matrix."
+            )
+        elif advances_continuous_state:
             reason = (
                 "The container advances the submodel's continuous state; "
                 "its blocks must hold no other state or events."
@@ -211,7 +229,41 @@ def _check_submodel_diagram(
             f"{where} holds state the container cannot advance: "
             f"{'; '.join(held)}. {reason}"
         )
+    rates = _periodic_rates(diagram)
+    if advances_discrete_state and rates and _one_rate(rates) is None:
+        raise ValueError(
+            f"{where} has periodic updates at more than one rate "
+            f"(period, offset): {sorted(rates)}. The container advances the "
+            "submodel's discrete state at one rate: one period, and offsets "
+            "that fall on the same instants."
+        )
     return context
+
+
+def _event_time(x) -> float:
+    return float(np.asarray(x.get() if isinstance(x, Parameter) else x))
+
+
+def _periodic_rates(diagram: Diagram) -> set[tuple[float, float]]:
+    """The ``(period, offset)`` of each periodic update of ``diagram``."""
+    return {
+        (_event_time(e.event_data.period), _event_time(e.event_data.offset))
+        for e in diagram.periodic_events
+    }
+
+
+def _one_rate(rates) -> tuple[float, float] | None:
+    """``(period, first offset)`` when every update falls on the instants of
+    one period (a ``UnitDelay`` updates its state from ``dt`` and its output
+    from 0), else ``None``."""
+    periods = {period for period, _ in rates}
+    if len(periods) != 1:
+        return None
+    (period,) = periods
+    phases = {round(offset / period, 9) % 1.0 for _, offset in rates}
+    if len(phases) != 1:
+        return None
+    return period, min(offset for _, offset in rates)
 
 
 class _SubmodelContainer:
@@ -221,29 +273,51 @@ class _SubmodelContainer:
     current time (:func:`submodel_function`), so it must export one input per
     user input and one output, and hold no continuous or discrete state,
     zero-crossing events or periodic updates. A container that advances
-    continuous state (``EnabledSubsystem``) also takes a diagram whose blocks
-    hold continuous state: the container holds that state as its own,
-    flattened (``submodel_state0`` is its initial value), and passes it to
+    state (``EnabledSubsystem``) also takes a diagram whose blocks hold
+    continuous state, or discrete state updated at one rate: the container
+    holds that state as its own (``submodel_state0`` is the continuous state,
+    flattened; ``submodel_discrete0`` the discrete state and held outputs of
+    the blocks that have them, updated at ``submodel_rate``) and passes it to
     the diagram on each evaluation. It is kept as ``submodel_diagram``,
     which is what a model document holds for the container; a callable
     submodel has no document form (``None``).
     """
 
     def _set_submodel(
-        self, submodel, n_inputs: int, advances_continuous_state: bool = False
+        self,
+        submodel,
+        n_inputs: int,
+        advances_continuous_state: bool = False,
+        advances_discrete_state: bool = False,
     ) -> None:
         self._submodel = submodel
         self._submodel_context = None
         self._unravel_submodel_state = None
         self.submodel_diagram = None
         self.submodel_state0 = None
+        self.submodel_discrete0 = None
+        self.submodel_rate = None
         if isinstance(submodel, Diagram):
             context = _check_submodel_diagram(
-                self, submodel, n_inputs, advances_continuous_state
+                self,
+                submodel,
+                n_inputs,
+                advances_continuous_state,
+                advances_discrete_state,
             )
             self.submodel_diagram = submodel
             if submodel.has_continuous_state:
                 self.submodel_state0, _ = ravel_pytree(context.continuous_state)
+            # The blocks whose discrete state or held outputs the container
+            # holds, by position: a copy of the diagram keeps the order.
+            self._discrete_leaves = tuple(
+                i
+                for i, leaf in enumerate(submodel.leaf_systems)
+                if leaf.has_discrete_state or context[leaf.system_id].state.cache
+            )
+            if self._discrete_leaves:
+                self.submodel_discrete0 = self._discrete_of(context)
+                self.submodel_rate = _one_rate(_periodic_rates(submodel))
 
     @with_resolved_parameters  # as LeafSystem's metaclass wraps its own
     def initialize(self, **parameters):
@@ -257,29 +331,73 @@ class _SubmodelContainer:
                 _, self._unravel_submodel_state = ravel_pytree(
                     self._submodel_context.continuous_state
                 )
+            if self.submodel_discrete0 is not None:
+                self._submodel_updates = self.submodel_diagram.periodic_events
 
-    def _submodel_context_at(self, time, submodel_state):
+    def _discrete_of(self, context):
+        """The discrete state and held outputs of the submodel's blocks."""
+        leaves = self.submodel_diagram.leaf_systems
+        return tuple(
+            (
+                context[leaves[i].system_id].discrete_state,
+                context[leaves[i].system_id].state.cache,
+            )
+            for i in self._discrete_leaves
+        )
+
+    def _submodel_context_at(self, time, submodel_state, submodel_discrete=None):
         context = self._submodel_context.with_time(time)
         if submodel_state is not None:
             context = context.with_continuous_state(
                 self._unravel_submodel_state(submodel_state)
             )
+        if submodel_discrete is not None:
+            leaves = self.submodel_diagram.leaf_systems
+            for i, (xd, cache) in zip(self._discrete_leaves, submodel_discrete):
+                leaf = context[leaves[i].system_id]
+                state = dataclasses.replace(
+                    leaf.state, discrete_state=xd, cache=cache
+                )
+                context = context.with_subcontext(
+                    leaves[i].system_id, leaf.with_state(state)
+                )
         return context
 
-    def _call_submodel(self, time, user_inputs, submodel_state=None):
+    def _call_submodel(
+        self, time, user_inputs, submodel_state=None, submodel_discrete=None
+    ):
         if self.submodel_diagram is None:
             return self._submodel(*user_inputs)
         f = submodel_function(self.submodel_diagram, auto_seed=False)
-        return f(self._submodel_context_at(time, submodel_state), *user_inputs)
+        context = self._submodel_context_at(time, submodel_state, submodel_discrete)
+        return f(context, *user_inputs)
 
-    def _submodel_state_derivative(self, time, submodel_state, user_inputs):
+    def _submodel_state_derivative(
+        self, time, submodel_state, user_inputs, submodel_discrete=None
+    ):
         """The time derivative of the submodel's (flattened) continuous state."""
-        context = self._submodel_context_at(time, submodel_state)
+        context = self._submodel_context_at(time, submodel_state, submodel_discrete)
         with ExitStack() as stack:
             for port, value in zip(self.submodel_diagram.input_ports, user_inputs):
                 stack.enter_context(port.fixed(value))
             xdot = self.submodel_diagram.eval_time_derivatives(context)
         return ravel_pytree(xdot)[0]
+
+    def _submodel_discrete_update(
+        self, time, submodel_state, submodel_discrete, user_inputs
+    ):
+        """The submodel's discrete state after its periodic updates at ``time``,
+        an instant of ``submodel_rate``: each update that has started by then."""
+        period = self.submodel_rate[0]
+        updates = self._submodel_updates.activate(
+            lambda data: time >= _event_time(data.offset) - 1e-9 * period
+        )
+        context = self._submodel_context_at(time, submodel_state, submodel_discrete)
+        with ExitStack() as stack:
+            for port, value in zip(self.submodel_diagram.input_ports, user_inputs):
+                stack.enter_context(port.fixed(value))
+            context = self.submodel_diagram.handle_discrete_update(updates, context)
+        return self._discrete_of(context)
 
 
 # ---------------------------------------------------------------------------
@@ -306,11 +424,13 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             ``n_inputs`` exported inputs and one exported output,
             evaluated at the current time; only this form has a model
             document form (``submodel_diagram``). Its blocks may hold
-            continuous state (an ``Integrator``, an ``LTISystem``): the
-            block then holds that state, advances it under
-            ``state_mode`` and starts it from the blocks' own initial
-            states. Discrete state, periodic updates and zero-crossing
-            events inside it are refused.
+            continuous state (an ``Integrator``, an ``LTISystem``) and
+            discrete state or held outputs updated at one rate (a
+            ``UnitDelay``, a ``ZeroOrderHold``): the block then holds that
+            state, advances it under ``state_mode`` (the discrete state at
+            the blocks' own rate) and starts it from the blocks' own
+            initial states. Zero-crossing events, and periodic updates at
+            more than one rate, inside it are refused.
         n_inputs: Number of submodel inputs (does NOT include the
             enable port). Input port 0 is always the enable signal;
             ports 1..n_inputs carry the submodel inputs.
@@ -329,11 +449,14 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         hold_period: Sample period (seconds) for the held snapshot in
             hold mode. Required iff ``mode == "hold"``.
         state_mode: One of ``"hold"`` / ``"reset"`` / ``"free"``.
-            Controls the *continuous-state* behaviour while disabled
-            (independent of ``mode=`` which gates only the output).
+            Controls the *state* behaviour while disabled (independent
+            of ``mode=`` which gates only the output): the continuous
+            state's, and the discrete state's of a submodel diagram, which
+            is held by skipping its updates while disabled and reset with
+            the continuous state.
             See :class:`EnabledStateMode`. Default ``"hold"``. Only has
             an effect when ``state_dynamics`` is provided or the
-            submodel diagram holds continuous state; for a stateless
+            submodel diagram holds state; for a stateless
             submodel this kwarg is validated but otherwise a no-op (so
             the default-off path is byte-equivalent to phase 1).
         state_dynamics: Optional callable
@@ -348,6 +471,12 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             when ``state_dynamics`` is provided.
         name: Optional block name.
     """
+
+    class DiscreteStateType(NamedTuple):
+        """The discrete state of a block whose submodel holds discrete state."""
+
+        held: object  # the output held in mode="hold"
+        submodel: tuple  # (discrete state, held outputs) of each submodel block
 
     @parameters(
         static=["n_inputs", "mode", "initial_value", "hold_period", "state_mode"]
@@ -397,10 +526,16 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
                 "state)."
             )
 
-        self._set_submodel(submodel, n_inputs, advances_continuous_state=True)
-        # A submodel diagram with continuous state brings its own dynamics
-        # and initial state; the container advances it under state_mode.
+        self._set_submodel(
+            submodel,
+            n_inputs,
+            advances_continuous_state=True,
+            advances_discrete_state=True,
+        )
+        # A submodel diagram with state brings its own dynamics and initial
+        # state; the container advances it under state_mode.
         self._holds_submodel_state = self.submodel_state0 is not None
+        self._holds_submodel_discrete = self.submodel_discrete0 is not None
         if self._holds_submodel_state and (
             state_dynamics is not None or initial_state is not None
         ):
@@ -425,8 +560,23 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         for i in range(n_inputs):
             self.declare_input_port(name=f"u_{i}")
 
-        if mode == EnabledMode.HOLD:
+        if self._holds_submodel_discrete:
+            self.declare_discrete_state(
+                default_value=self.DiscreteStateType(
+                    held=self._initial, submodel=self.submodel_discrete0
+                ),
+                as_array=False,
+            )
+        elif mode == EnabledMode.HOLD:
             self.declare_discrete_state(default_value=self._initial)
+        if self._holds_submodel_discrete:
+            # Before the snapshot of mode="hold": a sample of the submodel's
+            # output at an instant of its own updates sees their outputs.
+            period, offset = self.submodel_rate
+            self.declare_periodic_update(
+                self._submodel_update, period=period, offset=offset
+            )
+        if mode == EnabledMode.HOLD:
             self.declare_periodic_update(
                 self._hold_update,
                 period=float(hold_period),
@@ -438,12 +588,13 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         # state_mode kwarg controls how the state evolves vs. the enable
         # signal. The default-off path (state_dynamics=None) bypasses this
         # block entirely → byte-equivalent to phase 1.
-        if self._state_dynamics is not None or self._holds_submodel_state:
+        holds_continuous = self._state_dynamics is not None or self._holds_submodel_state
+        if holds_continuous:
             self.declare_continuous_state(
                 default_value=self._initial_state,
                 ode=self._wrapped_ode,
             )
-
+        if holds_continuous or self._holds_submodel_discrete:
             if self._state_mode == EnabledStateMode.RESET:
                 # Snap the continuous state back to its initial value on
                 # every enable transition (rising or falling), so each
@@ -462,15 +613,17 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
                 # internal carry, so we go through the continuous path.
                 self.declare_zero_crossing(
                     guard=self._enable_guard,
-                    reset_map=self._reset_continuous_state,
+                    reset_map=self._reset_state,
                     direction="crosses_zero",
                     name="enable_reset",
                 )
 
         prerequisites = [port.ticket for port in self.input_ports]
+        # the submodel's output reads the state the block holds for it
         if self._holds_submodel_state:
-            # the submodel's output reads the state the block holds for it
             prerequisites.append(DependencyTicket.xc)
+        if self._holds_submodel_discrete:
+            prerequisites.append(DependencyTicket.xd)
         self.declare_output_port(
             self._compute_output,
             prerequisites_of_calc=prerequisites,
@@ -478,17 +631,41 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
 
     # ── callbacks ─────────────────────────────────────────────────────────
 
+    def _submodel_states(self, state):
+        """The submodel's continuous and discrete state, as the block holds them."""
+        xc = state.continuous_state if self._holds_submodel_state else None
+        xd = state.discrete_state.submodel if self._holds_submodel_discrete else None
+        return xc, xd
+
+    def _held(self, state):
+        """The output held in ``mode="hold"``."""
+        ds = state.discrete_state
+        return ds.held if self._holds_submodel_discrete else ds
+
     def _submodel_output(self, time, state, inputs):
         user_inputs = inputs[1:]  # skip enable
-        submodel_state = (
-            state.continuous_state if self._holds_submodel_state else None
-        )
-        return jnp.asarray(self._call_submodel(time, user_inputs, submodel_state))
+        xc, xd = self._submodel_states(state)
+        return jnp.asarray(self._call_submodel(time, user_inputs, xc, xd))
 
     def _hold_update(self, time, state, *inputs, **params):
         enable = jnp.asarray(inputs[0]).astype(bool)
         y_sub = self._submodel_output(time, state, inputs)
-        return jnp.where(enable, y_sub, state.discrete_state)
+        held = jnp.where(enable, y_sub, self._held(state))
+        if self._holds_submodel_discrete:
+            return state.discrete_state._replace(held=held)
+        return held
+
+    def _submodel_update(self, time, state, *inputs, **params):
+        """Run the submodel's periodic updates; under ``state_mode`` ``hold``
+        and ``reset`` its discrete state is held while disabled."""
+        xc, xd = self._submodel_states(state)
+        new = self._submodel_discrete_update(time, xc, xd, inputs[1:])
+        if self._state_mode != EnabledStateMode.FREE:
+            enable = jnp.asarray(inputs[0]).astype(bool)
+            new = jax.tree_util.tree_map(
+                lambda n, o: jnp.where(enable, n, o), new, xd
+            )
+        return state.discrete_state._replace(submodel=new)
 
     def _compute_output(self, time, state, *inputs, **params):
         enable = jnp.asarray(inputs[0]).astype(bool)
@@ -498,7 +675,7 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             return jnp.where(enable, y_sub, self._initial)
 
         if self._mode == EnabledMode.HOLD:
-            return jnp.where(enable, y_sub, state.discrete_state)
+            return jnp.where(enable, y_sub, self._held(state))
 
         # passthrough
         bypass = jnp.asarray(inputs[1])
@@ -523,7 +700,8 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         user_inputs = inputs[1:]
         xc = state.continuous_state
         if self._holds_submodel_state:
-            xdot = self._submodel_state_derivative(time, xc, user_inputs)
+            _, xd = self._submodel_states(state)
+            xdot = self._submodel_state_derivative(time, xc, user_inputs, xd)
         else:
             xdot = self._state_dynamics(time, xc, *user_inputs)
         xdot = jnp.asarray(xdot)
@@ -546,11 +724,18 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         """
         return jnp.asarray(inputs[0]) - 0.5
 
-    def _reset_continuous_state(self, time, state, *inputs, **params):
-        """Snap the continuous state back to its initial value."""
-        return state.with_continuous_state(
-            jnp.asarray(self._initial_state, dtype=state.continuous_state.dtype)
-        )
+    def _reset_state(self, time, state, *inputs, **params):
+        """Snap the continuous state, and the submodel's discrete state, back
+        to their initial values."""
+        if state.continuous_state is not None:
+            state = state.with_continuous_state(
+                jnp.asarray(self._initial_state, dtype=state.continuous_state.dtype)
+            )
+        if self._holds_submodel_discrete:
+            state = state.with_discrete_state(
+                state.discrete_state._replace(submodel=self.submodel_discrete0)
+            )
+        return state
 
 
 # ---------------------------------------------------------------------------
