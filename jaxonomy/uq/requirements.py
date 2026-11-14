@@ -269,8 +269,9 @@ def pass_rate(batch, requirements, *, confidence: float = 0.95) -> PassRate:
             object with ``time`` and ``outputs`` of shape ``(N, T, ...)``;
             only a ``simulate_batch`` result's failures replay).
         requirements: A :class:`Requirement`, a list of them (a member
-            passes when it meets all), or a callable taking one member
-            (``time``, ``outputs``) and returning True when it passes.
+            passes when it meets all), or a callable taking one member, an
+            object with ``time`` and ``outputs`` attributes, and returning
+            True when it passes.
         confidence: The level of the Clopper-Pearson bounds.
 
     Returns:

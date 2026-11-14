@@ -107,8 +107,8 @@ def campaign(
             (as :func:`~jaxonomy.simulation.simulate_batch` takes them).
         score: What a member must meet, in any form :func:`pass_rate`
             takes: a :class:`~jaxonomy.uq.Requirement`, a list of them, or a
-            callable taking one member (``time``, ``outputs``) and returning
-            True when it passes.
+            callable taking one member, an object with ``time`` and
+            ``outputs`` attributes, and returning True when it passes.
         t_span: ``(t_start, t_stop)`` of every run.
         n_samples: Latin-hypercube samples of the box.
         key: ``jax.random.PRNGKey`` of the sampler.
