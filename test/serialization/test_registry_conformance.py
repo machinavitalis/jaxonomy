@@ -754,6 +754,18 @@ FACTORIES = _single_kinds({
             initial_value=-1.0, name="blk",
         )
     ),
+    "core.DiscreteGust": (
+        lambda: library.DiscreteGust(amplitude=3.0, length=40.0, airspeed=20.0, start_time=0.5, name="blk")
+    ),
+    "core.DrydenTurbulence": (
+        lambda: library.DrydenTurbulence(0.05, 30.0, 1.5, 1.2, 0.9, length_u=300.0, seed=7, name="blk")
+    ),
+    "core.Fault": (
+        lambda: library.Fault("offset", value=0.5, t_start=1.0, duration=2.0, name="blk")
+    ),
+    "core.Sensor": (
+        lambda: library.Sensor(0.05, noise_density=0.01, bias_instability=0.002, quantization_step=0.001, latency=0.1, dropout_probability=0.05, seed=3, name="blk")
+    ),
     "core.Trigonometric": (lambda: library.Trigonometric(function="sin", name="blk")),
     "core.UnitDelay": (lambda: library.UnitDelay(dt=0.05, initial_state=0.0, name="blk")),
     "core.UnscentedKalmanFilter": (

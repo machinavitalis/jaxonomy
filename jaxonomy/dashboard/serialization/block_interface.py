@@ -1298,15 +1298,18 @@ _fcn_map = MappingProxyType(
         "core.Demux": DemuxBlock,
         "core.Derivative": _wrap(library.Derivative),
         "core.DerivativeDiscrete": _wrap_discrete(library.DerivativeDiscrete),
+        "core.DiscreteGust": _wrap(library.DiscreteGust),
         "core.DiscreteInitializer": DiscreteInitializerBlock,
         "core.DiscreteTimeLinearQuadraticRegulator": _wrap(
             library.DiscreteTimeLinearQuadraticRegulator
         ),
         "core.DotProduct": _wrap(library.DotProduct),
+        "core.DrydenTurbulence": _wrap(library.DrydenTurbulence),
         # drive cycle
         "core.EdgeDetection": _wrap_discrete(library.EdgeDetection),
         "core.EnabledSubsystem": _wrap_container(library.EnabledSubsystem),
         "core.Exponent": _wrap(library.Exponent),
+        "core.Fault": _wrap(library.Fault),
         "core.FilterDiscrete": FilterDiscreteBlock,
         "core.Gain": _wrap(library.Gain),
         # group implemented in model_interface.py
@@ -1371,6 +1374,7 @@ _fcn_map = MappingProxyType(
         "core.Saturate": _wrap(library.Saturate),
         "core.Sawtooth": _wrap(library.Sawtooth),
         "core.ScalarBroadcast": _wrap(library.ScalarBroadcast),
+        "core.Sensor": _wrap_discrete(library.Sensor),
         "core.SignalDatatypeConversion": _wrap(library.SignalDatatypeConversion),
         "core.SineWave": _wrap(library.Sine),
         "core.SINDy": SindyBlock,
