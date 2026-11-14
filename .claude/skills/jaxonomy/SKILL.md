@@ -142,7 +142,12 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
   margin as a factor (`.gain_margin_db` for dB), 10–90 % rise, 2 % band.
   Missing crossovers are `inf`; a trace that never settles gives
   `settled=False` and `settling_time=inf`, so a requirement assert fails
-  rather than passing on a made-up number.
+  rather than passing on a made-up number. A closed loop is opened at one
+  of its own signals, at its trim, with no second diagram:
+  `linearize(closed, trim_ctx, open_at=block.output_ports[0])` is the loop
+  transfer `loop_margins` reads (`openings=[...]` holds other loops open);
+  a `TransportDelay` in series comes back as `L.delay`, which `loop_margins`
+  applies (or pass `delay=`).
 
   ```python
   import numpy as np
@@ -271,7 +276,12 @@ Hard-won usage tips (harvested from prior consumer sessions):
   default collapses its step size; `results.early_stop.collapse` names the
   window, state and cause, and `step_size_profile(system, context, t_span)`
   returns every step to plot). A zero-hysteresis `Relay` in a feedback loop
-  chatters: `SimulatorOptions(sliding_mode=True)` follows its sliding motion.
+  chatters: by default `simulate` holds it on its switching surface once it
+  is found chattering (a `SlidingModeWarning` says so, `results.sliding`
+  lists it); `SimulatorOptions(sliding_mode=False)` keeps the switching.
+- **A batch on every CPU core:** `jax.config.update("jax_num_cpu_devices", k)`
+  as the program's first JAX call, then `simulate_batch(..., use_vmap=True,
+  devices=k)`; `estimate_batch_cost(..., devices=k)` prices it first.
 - **Stateful feedback controller as a LeafSystem:** declare integrator state
   with `declare_continuous_state(..., ode=cb, requires_inputs=True)` and the
   command with `declare_output_port(..., requires_inputs=True,

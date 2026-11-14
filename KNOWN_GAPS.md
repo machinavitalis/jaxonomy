@@ -157,7 +157,9 @@ Each entry has the same shape:
 - **Status**: known limitation
 - **What works**: a continuous-time linearization through
   `ZeroOrderHold` and `TransportDelay` blocks, passed with gain 1 and
-  their delays reported in `LinearizedSystem.delays`, or modelled as
+  their delays reported in `LinearizedSystem.delays` (a `TransportDelay`
+  in series on the path, on no inner loop, also as `LinearizedSystem.delay`,
+  which `loop_margins` and `frequency_response` apply), or modelled as
   Padé approximants with `pade_order=n`
   (`test/library/test_linear_analysis_on_diagrams.py`)
 - **What doesn't**: a sampled-data (discrete-time or multirate)
@@ -303,10 +305,9 @@ Each entry has the same shape:
   signals only); a periodic chart (`time_mode="discrete"`) takes one
   transition per update; a zero-crossing chart's chain is traced as a
   1000-step loop for every event when the run is differentiated; a
-  loop that never settles is raised from the run's record by `simulate`,
-  `simulate_batch` and `FastRestartSimulator` only: in the optimization
-  runners and `simulate_distributed` the chart stops transitioning
-  without an error
+  loop that never settles is raised from the run's record (by `simulate`,
+  `simulate_batch`, `FastRestartSimulator`, `simulate_distributed` and the
+  optimization runners) only once the run ends
 
 ### JSON model documents — what does not round-trip or load strictly
 
@@ -523,13 +524,17 @@ Each entry has the same shape:
 
 ### Sliding mode — one switch at a time
 
-- **Area**: `SimulatorOptions(sliding_mode=True)`
+- **Area**: `SimulatorOptions.sliding_mode`
 - **Status**: partial
 - **What works**: a relay-type switch with no hysteresis and no reset map
   slides with Filippov's motion under Dopri5 and BDF and is released when
-  its vector fields stop pointing at the surface
+  its vector fields stop pointing at the surface; by default, once it is
+  found chattering in a `simulate` run, which is then run again
   (`test/simulation/test_sliding_mode.py`)
-- **What doesn't**: several switches sliding at once are blended each on
+- **What doesn't**: the default does not slide in `simulate_batch` or under
+  an outer `jit` or `vmap`, where the run's report is not available (those
+  keep the switching unless `sliding_mode=True`), and a run that chattered
+  costs a second run; several switches sliding at once are blended each on
   its own, which is exact only when they act on separate states; switches
   with reset maps or hysteresis, `enable_autodiff`, the NumPy backend and
   `enable_tracing=False` are not supported; the switch's recorded output
@@ -551,10 +556,7 @@ Each entry has the same shape:
   the major step (the Robertson problem on Dopri5) are slow but not
   reported; the cause is judged at one snapshot, with the run's
   final discrete state and modes, and the Jacobian only up to 200 states;
-  under BDF the limiting state comes from a Dopri5 trial step; the step
-  loop runs a window at a time, which costs a warm run that succeeds
-  about 2 % on BDF, 4 % on an unrecorded and 7 % on a recorded Dopri5
-  run (two and 30 states)
+  under BDF the limiting state comes from a Dopri5 trial step
 - **Workaround**: `step_size_profile(system, context, t_span)` shows every
   step
 
