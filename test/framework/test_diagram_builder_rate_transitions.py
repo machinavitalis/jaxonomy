@@ -349,6 +349,9 @@ _BUILDERS = {
     "DiscreteTimeLinearQuadraticRegulator": lambda dt: library.DiscreteTimeLinearQuadraticRegulator(
         A=A1, B=B1, Q=_I1, R=_I1, dt=dt
     ),
+    "DrydenTurbulence": lambda dt: library.DrydenTurbulence(
+        sample_time=dt, airspeed=50.0, sigma_u=1.0, sigma_v=1.0, sigma_w=1.0
+    ),
     "EdgeDetection": lambda dt: library.EdgeDetection(dt=dt, edge_detection="rising"),
     "EnabledSubsystem": lambda dt: library.EnabledSubsystem(
         _submodel, mode="hold", hold_period=dt

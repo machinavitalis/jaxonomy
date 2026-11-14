@@ -74,6 +74,8 @@ __all__ = [
     "UniformRandomNumber",
     "RandomSource",
     "BandLimitedNoise",
+    "DiscreteGust",
+    "DrydenTurbulence",
     "PRBS",
     "PRBSLFSR",
     # math_ops

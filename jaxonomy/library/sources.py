@@ -68,6 +68,8 @@ __all__ = [
     "UniformRandomNumber",
     "RandomSource",
     "BandLimitedNoise",
+    "DiscreteGust",
+    "DrydenTurbulence",
     "PRBS",
     "PRBSLFSR",
 ]
@@ -1123,6 +1125,247 @@ class BandLimitedNoise(LeafSystem):
         x_next = a * state.discrete_state.val + std * z
         return _PRNGState(key=key, val=x_next)
 
+
+# ===========================================================================
+# Atmospheric disturbances of MIL-F-8785C: the discrete "1 - cosine" gust
+# and Dryden turbulence. SI units: velocities in m/s, lengths in m, times
+# in s.
+# ===========================================================================
+
+
+class DiscreteGust(SourceBlock):
+    """The discrete gust of MIL-F-8785C, of "1 - cosine" shape.
+
+    With ``x = airspeed * (t - start_time)`` the distance flown into the
+    gust, the gust velocity is::
+
+        v = 0                                              x < 0
+        v = (amplitude / 2) * (1 - cos(pi * x / length))   0 <= x <= length
+        v = amplitude                                      x > length
+
+    the handbook's rise to the gust magnitude ``V_m`` over the gust length
+    ``d_m``, after which it holds. The velocity and its slope are continuous.
+
+    Reference: MIL-F-8785C, *Military Specification: Flying Qualities of
+    Piloted Airplanes* (1980), discrete gust model.
+
+    Input ports:
+        None.
+
+    Output ports:
+        (0) The gust velocity, m/s (the port's ``units``).
+
+    Parameters:
+        amplitude: The gust magnitude ``V_m``, m/s.
+        length: The gust length ``d_m``, m (> 0): the distance over which
+            the gust builds up.
+        airspeed: The speed at which the vehicle flies into the gust, m/s.
+        start_time: When the vehicle meets the gust, s.
+    """
+
+    @parameters(dynamic=["amplitude", "length", "airspeed", "start_time"])
+    def __init__(self, amplitude, length, airspeed, start_time=0.0, **kwargs):
+        super().__init__(self._eval, **kwargs)
+        self.output_ports[self._output_port_idx].units = parse_unit("m/s")
+
+    def initialize(self, amplitude, length, airspeed, start_time=0.0):
+        pass
+
+    def _eval(self, t, **parameters):
+        x = parameters["airspeed"] * (t - parameters["start_time"])
+        s = npa.clip(x / parameters["length"], 0.0, 1.0)
+        return 0.5 * parameters["amplitude"] * (1.0 - npa.cos(np.pi * s))
+
+
+class _DrydenState(NamedTuple):
+    """PRNG key, and the shaping filters' states at unit intensity:
+    ``[u, v1, v2, w1, w2]``."""
+
+    key: "Array"
+    x: "Array"
+
+
+class DrydenTurbulence(LeafSystem):
+    """Dryden turbulence of MIL-F-8785C: three gust velocity components.
+
+    The components are independent Gaussian processes whose one-sided power
+    spectral densities in temporal frequency ``w`` (rad/s) are the handbook's
+    Dryden forms, with ``V`` the airspeed::
+
+        Phi_u(w) = sigma_u^2 (2 L_u / (pi V)) / (1 + (L_u w / V)^2)
+        Phi_v(w) = sigma_v^2 (L_v / (pi V)) (1 + 3 (L_v w / V)^2) / (1 + (L_v w / V)^2)^2
+        Phi_w(w) = sigma_w^2 (L_w / (pi V)) (1 + 3 (L_w w / V)^2) / (1 + (L_w w / V)^2)^2
+
+    each integrating to ``sigma^2`` over ``(0, inf)``: white noise through
+    the handbook's shaping filters ``sigma_u sqrt(2 L_u / (pi V)) / (1 +
+    (L_u / V) s)`` and ``sigma sqrt(L / (pi V)) (1 + sqrt(3) (L / V) s) / (1
+    + (L / V) s)^2``. The filters are stepped every ``sample_time`` with
+    their exact discrete-time update, so the samples have the covariance of
+    the continuous processes whatever ``sample_time`` is; the output holds
+    between samples. A run starts from the stationary distribution (no
+    spin-up).
+
+    The scale lengths and intensities are the caller's: the handbook gives
+    them by altitude and probability of exceedance. The default lengths are
+    its values above 2000 ft, ``L_u = 2 L_v = 2 L_w = 1750 ft = 533.4 m``.
+
+    Reference: MIL-F-8785C, *Military Specification: Flying Qualities of
+    Piloted Airplanes* (1980), Dryden form of the random turbulence model.
+
+    Input ports:
+        None.
+
+    Output ports:
+        (0) ``[u, v, w]``: the longitudinal, lateral and vertical gust
+            velocities, m/s (the port's ``units``).
+
+    Parameters:
+        sample_time: Period of the samples, s (> 0).
+        airspeed: The vehicle's airspeed ``V``, m/s (> 0).
+        sigma_u, sigma_v, sigma_w: Turbulence intensities, m/s.
+        length_u, length_v, length_w: Scale lengths, m (> 0).
+        seed: Integer seed of the PRNG key. If ``None``, a 32-bit seed is
+            drawn from ``numpy.random``, or derived from the job seed of
+            ``simulate(..., seed=N)``.
+        fold_in_batch_index: A stream of its own in each member of a batch,
+            as for :class:`UniformRandomNumber`. The default ``False`` gives
+            every member the same stream.
+    """
+
+    @parameters(
+        static=["sample_time", "seed", "fold_in_batch_index"],
+        dynamic=[
+            "airspeed", "sigma_u", "sigma_v", "sigma_w",
+            "length_u", "length_v", "length_w",
+        ],
+    )
+    def __init__(
+        self,
+        sample_time: float,
+        airspeed: float,
+        sigma_u: float,
+        sigma_v: float,
+        sigma_w: float,
+        length_u: float = 533.4,
+        length_v: float = 266.7,
+        length_w: float = 266.7,
+        seed: int = None,
+        fold_in_batch_index: bool = False,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        if not float(sample_time) > 0.0:
+            raise BlockParameterError(
+                f"DrydenTurbulence: sample_time must be > 0, got {sample_time}",
+                system=self,
+                parameter_name="sample_time",
+            )
+        self._sample_time = float(sample_time)
+        idx = self.declare_output_port(self._output, period=sample_time, offset=0.0)
+        self.output_ports[idx].units = parse_unit("m/s")
+        self.declare_periodic_update(self._update, period=sample_time, offset=0.0)
+
+    def initialize(
+        self,
+        sample_time: float = None,
+        airspeed: float = None,
+        sigma_u: float = None,
+        sigma_v: float = None,
+        sigma_w: float = None,
+        length_u: float = 533.4,
+        length_v: float = 266.7,
+        length_w: float = 266.7,
+        seed: int = None,
+        fold_in_batch_index: bool = False,
+    ):
+        from jax import random as _jrandom
+        from jax import lax as _jlax
+        import jax.numpy as _jnp
+        from jax.scipy.special import gammainc as _gammainc
+
+        self._jrandom = _jrandom
+        self._jlax = _jlax
+        self._jnp = _jnp
+        self._gammainc = _gammainc
+        self._fold_in_batch_index = bool(fold_in_batch_index)
+        self.unseeded = seed is None
+        if seed is None:
+            seed = int(np.random.randint(0, 2**31 - 1, dtype=np.int64))
+        self.declare_discrete_state(
+            default_value=self.rng_state_for_seed(seed), as_array=False
+        )
+
+    def rng_state_for_seed(self, seed: int):
+        """The discrete state this block starts from when seeded with ``seed``:
+        a draw of the filters' stationary distribution."""
+        key, subkey = self._jrandom.split(prng_key(seed))
+        z = self._jrandom.normal(subkey, (5,))
+        # A second-order filter's (x1, x2) at unit intensity has the
+        # stationary covariance [[1/2, 1/4], [1/4, 1/4]], Cholesky factor
+        # r [[1, 0], [1/2, 1/2]] with r = 1/sqrt(2).
+        r = np.sqrt(0.5)
+        x = self._jnp.stack(
+            [
+                z[0],
+                r * z[1],
+                0.5 * r * (z[1] + z[2]),
+                r * z[3],
+                0.5 * r * (z[3] + z[4]),
+            ]
+        )
+        return _DrydenState(key=key, x=x)
+
+    def _output(self, _time, state, *_inputs, **parameters):
+        x = state.discrete_state.x
+        root3 = np.sqrt(3.0)
+        return self._jnp.stack(
+            [
+                parameters["sigma_u"] * x[0],
+                parameters["sigma_v"] * (root3 * x[1] + (1.0 - root3) * x[2]),
+                parameters["sigma_w"] * (root3 * x[3] + (1.0 - root3) * x[4]),
+            ]
+        )
+
+    def _first_order_step(self, x, z, a):
+        """Exact step of the unit-intensity filter 1 / (1 + s / a)."""
+        ah = a * self._sample_time
+        return self._jnp.exp(-ah) * x + self._jnp.sqrt(-self._jnp.expm1(-2.0 * ah)) * z
+
+    def _second_order_step(self, x1, x2, z1, z2, a):
+        """Exact step of x1' = -a x1 + noise, x2' = a (x1 - x2), the
+        unit-intensity filter (1 + sqrt(3) s / a) / (1 + s / a)^2 with output
+        sqrt(3) x1 + (1 - sqrt(3)) x2: the mean is e^{-ah} [[1, 0], [ah, 1]]
+        x and the covariance [[P(1, y) / 2, P(2, y) / 4], [P(2, y) / 4,
+        P(3, y) / 4]], y = 2 a h, with P the regularized lower incomplete
+        gamma function (accurate however small y is)."""
+        jnp = self._jnp
+        ah = a * self._sample_time
+        y = 2.0 * ah
+        q11 = 0.5 * self._gammainc(1.0, y)
+        q12 = 0.25 * self._gammainc(2.0, y)
+        q22 = 0.25 * self._gammainc(3.0, y)
+        l11 = jnp.sqrt(q11)
+        l21 = q12 / l11
+        l22 = jnp.sqrt(jnp.maximum(q22 - l21 * l21, 0.0))
+        e = jnp.exp(-ah)
+        return e * x1 + l11 * z1, e * (ah * x1 + x2) + l21 * z1 + l22 * z2
+
+    def _update(self, _time, state, *_inputs, **parameters):
+        key, subkey = self._jrandom.split(state.discrete_state.key)
+        subkey = _maybe_fold_in_batch_axis(
+            self._jrandom, subkey, self._fold_in_batch_index
+        )
+        z = self._jlax.stop_gradient(self._jrandom.normal(subkey, (5,)))
+        x = state.discrete_state.x
+        airspeed = parameters["airspeed"]
+        u = self._first_order_step(x[0], z[0], airspeed / parameters["length_u"])
+        v1, v2 = self._second_order_step(
+            x[1], x[2], z[1], z[2], airspeed / parameters["length_v"]
+        )
+        w1, w2 = self._second_order_step(
+            x[3], x[4], z[3], z[4], airspeed / parameters["length_w"]
+        )
+        return _DrydenState(key=key, x=self._jnp.stack([u, v1, v2, w1, w2]))
 
 
 # T-127-fu-notch end-of-file marker.

@@ -18,6 +18,8 @@ Public entry points:
 * Requirements over a batch: :class:`Requirement`, :func:`pass_rate` (a
   pass rate with its Clopper-Pearson bound and the failing members),
   :func:`margin_table` (margins, feasible set, binding requirement).
+* Campaigns: :func:`campaign` (sample a box, map pass and fail, bracket the
+  boundary between them).
 
 Both :func:`sobol_indices` and :func:`morris_screening` accept either a real
 :class:`Diagram` (running ``simulate_batch`` under the hood) or
@@ -43,6 +45,7 @@ from .aleatoric_epistemic import (
     value_at_risk,
     vmap_qoi,
 )
+from .campaign import BoundaryPoint, CampaignResult, campaign
 from .distributions import (
     Bernoulli,
     Beta,
@@ -81,6 +84,9 @@ from .sampling import (
 from .sobol import saltelli_sample, sobol_indices
 
 __all__ = [
+    "BoundaryPoint",
+    "CampaignResult",
+    "campaign",
     "MarginTable",
     "PassRate",
     "Requirement",
