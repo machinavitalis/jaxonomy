@@ -28,10 +28,13 @@ Example:
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 from typing import Mapping
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from .distributions import Distribution
 
@@ -39,6 +42,8 @@ __all__ = [
     "sample_parameters",
     "latin_hypercube_sample",
     "latin_hypercube_centered_sample",
+    "ScenarioCoverage",
+    "scenario_coverage",
 ]
 
 
@@ -180,3 +185,101 @@ def latin_hypercube_centered_sample(
         u = jax.random.permutation(k, centers)
         out[name] = dist.ppf(u)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Scenario coverage of a sampled box
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class ScenarioCoverage:
+    """Result of :func:`scenario_coverage`.
+
+    Attributes:
+        fraction: ``filled / n_cells``.
+        n_cells: Cells of the grid over the box.
+        filled: Cells that hold at least one sample.
+        cells: Cells along each axis, in the box's order.
+        counts: Samples per cell, an array of shape ``cells``.
+        empty: Each empty cell as ``{path: (low, high)}``.
+        outside: Samples outside the box (counted in no cell).
+    """
+
+    fraction: float
+    n_cells: int
+    filled: int
+    cells: tuple
+    counts: np.ndarray
+    empty: list
+    outside: int
+
+
+def scenario_coverage(
+    samples: Mapping[str, jnp.ndarray],
+    box: Mapping[str, tuple],
+    cells=4,
+) -> ScenarioCoverage:
+    """How much of a parameter box a sampled campaign covers.
+
+    The measure is grid occupancy: each axis of ``box`` is cut into ``cells``
+    equal intervals, and the coverage is the fraction of the resulting cells
+    that hold at least one sample. A cell is closed below and open above,
+    except along the box's upper bound, which belongs to the last cell. The
+    measure depends on the grid: with ``n`` samples at most ``n`` cells fill,
+    so pick ``cells`` for the resolution the campaign must show.
+
+    Args:
+        samples: ``{path: (N,) values}``, as the samplers here return.
+        box: ``{path: (low, high)}``, one entry per axis; every path must
+            be in ``samples``.
+        cells: Intervals per axis: one int for all, or ``{path: int}``.
+
+    Returns:
+        A :class:`ScenarioCoverage`.
+    """
+    paths = list(box)
+    if not paths:
+        raise ValueError("scenario_coverage: box must name at least one axis")
+    missing = [p for p in paths if p not in samples]
+    if missing:
+        raise KeyError(f"scenario_coverage: samples have no values for {missing}")
+    per_axis = tuple(
+        int(cells[p]) if isinstance(cells, Mapping) else int(cells) for p in paths
+    )
+    if min(per_axis) < 1:
+        raise ValueError(f"scenario_coverage: cells must be >= 1, got {per_axis}")
+
+    index, inside = [], None
+    for path, k in zip(paths, per_axis):
+        low, high = (float(b) for b in box[path])
+        if not high > low:
+            raise ValueError(
+                f"scenario_coverage: box[{path!r}] = {box[path]}: high must exceed low"
+            )
+        u = (np.asarray(samples[path], dtype=float).reshape(-1) - low) / (high - low)
+        ok = (u >= 0.0) & (u <= 1.0)
+        inside = ok if inside is None else inside & ok
+        index.append(np.clip(np.floor(u * k), 0, k - 1).astype(int))
+
+    counts = np.zeros(per_axis, dtype=int)
+    np.add.at(counts, tuple(i[inside] for i in index), 1)
+    empty = []
+    for cell in itertools.product(*(range(k) for k in per_axis)):
+        if counts[cell] == 0:
+            bounds = {}
+            for path, k, j in zip(paths, per_axis, cell):
+                low, high = (float(b) for b in box[path])
+                width = (high - low) / k
+                bounds[path] = (low + j * width, low + (j + 1) * width)
+            empty.append(bounds)
+    n_cells = int(np.prod(per_axis))
+    filled = int(np.count_nonzero(counts))
+    return ScenarioCoverage(
+        fraction=filled / n_cells,
+        n_cells=n_cells,
+        filled=filled,
+        cells=per_axis,
+        counts=counts,
+        empty=empty,
+        outside=int(inside.size - np.count_nonzero(inside)),
+    )

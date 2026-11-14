@@ -11,7 +11,8 @@ Public entry points:
 * Distributions: :class:`Uniform`, :class:`Normal`, :class:`LogNormal`,
   :class:`Triangular`, :class:`Exponential`, :class:`Poisson`.
 * Sampling: :func:`sample_parameters` (IID), :func:`latin_hypercube_sample`
-  (stratified).
+  (stratified); :func:`scenario_coverage` (the share of a grid over the
+  box that a sample set fills).
 * Sobol: :func:`sobol_indices`, :func:`saltelli_sample`.
 * Morris: :func:`morris_screening`, :func:`morris_sample`.
 * Requirements over a batch: :class:`Requirement`, :func:`pass_rate` (a
@@ -71,9 +72,11 @@ from .requirements import (
     pass_rate,
 )
 from .sampling import (
+    ScenarioCoverage,
     latin_hypercube_centered_sample,
     latin_hypercube_sample,
     sample_parameters,
+    scenario_coverage,
 )
 from .sobol import saltelli_sample, sobol_indices
 
@@ -81,6 +84,7 @@ __all__ = [
     "MarginTable",
     "PassRate",
     "Requirement",
+    "ScenarioCoverage",
     "clopper_pearson",
     "margin_table",
     "pass_rate",
@@ -116,6 +120,7 @@ __all__ = [
     "quasi_monte_carlo",
     "saltelli_sample",
     "sample_parameters",
+    "scenario_coverage",
     "sobol_indices",
     "sobol_sequence",
     "split_distributions_by_kind",

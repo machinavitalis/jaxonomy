@@ -30,6 +30,10 @@ authoring the returning-booster tutorial series:
   counting sign changes per unit time. A well-tuned controller produces
   a smooth control signal; a bang-bang one zero-crosses many times per
   second.
+
+``chart_coverage`` measures, over a set of runs, the states a state chart
+visited, the transitions it took and the outcomes each of its guards had,
+with :class:`Waiver` records for what is accepted as not covered.
 """
 
 from __future__ import annotations
@@ -46,10 +50,14 @@ __all__ = [
     "PhaseActivityReport",
     "OscillationReport",
     "HorizonCompletionReport",
+    "Waiver",
+    "CoverageItem",
+    "ChartCoverageReport",
     "analyze_saturation",
     "analyze_phase_activity",
     "analyze_control_oscillation",
     "analyze_horizon_completion",
+    "chart_coverage",
 ]
 
 
@@ -389,6 +397,268 @@ def analyze_phase_activity(
         never_fired=never_fired,
         warning_triggered=triggered,
         message=msg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Coverage of a state chart
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Waiver:
+    """An item accepted as not covered (or a rule failure accepted), and why.
+
+    Attributes:
+        kind: For :func:`chart_coverage`, ``"state"``, ``"transition"`` or
+            ``"decision"``.
+        item: The state's name or the transition's label
+            (:class:`~jaxonomy.library.state_machine.ChartTransition`; a
+            decision is named by its transition).
+        reason: Why the item is accepted; required, a report lists it.
+    """
+
+    kind: str
+    item: str
+    reason: str
+
+    def __post_init__(self):
+        if not isinstance(self.reason, str) or not self.reason.strip():
+            raise ValueError(
+                f"Waiver({self.kind!r}, {self.item!r}) needs a reason: a "
+                "waived item is listed with it."
+            )
+
+
+@dataclass
+class CoverageItem:
+    """One state, transition or decision of a chart, as the runs covered it.
+
+    Attributes:
+        kind: ``"state"``, ``"transition"`` or ``"decision"``.
+        name: The state's name or the transition's label.
+        covered: Exercised by the runs: a state entered, a transition
+            taken, a decision seen both true and false.
+        count: Entries into a state (the initial state's start counts) or
+            takes of a transition, over all runs; for a decision, takes of
+            its transition.
+        guard: The guard's source text (transitions and decisions).
+        detail: What the runs showed, in words.
+        waiver: The reason it is accepted, when a waiver names it and the
+            runs did not cover it.
+    """
+
+    kind: str
+    name: str
+    covered: bool
+    count: int = 0
+    guard: Optional[str] = None
+    detail: str = ""
+    waiver: Optional[str] = None
+
+
+@dataclass
+class ChartCoverageReport:
+    """Result of :func:`chart_coverage`.
+
+    Attributes:
+        chart: The chart's name path.
+        runs: The number of runs measured.
+        states, transitions, decisions: One :class:`CoverageItem` each.
+        unused_waivers: Waivers of items the runs covered anyway.
+    """
+
+    chart: str
+    runs: int
+    states: list
+    transitions: list
+    decisions: list
+    unused_waivers: list = field(default_factory=list)
+
+    @property
+    def items(self) -> list:
+        return self.states + self.transitions + self.decisions
+
+    @property
+    def gaps(self) -> list:
+        """Items neither covered nor waived."""
+        return [i for i in self.items if not i.covered and i.waiver is None]
+
+    @property
+    def waived(self) -> list:
+        """Items covered by a waiver, each with its reason."""
+        return [i for i in self.items if i.waiver is not None]
+
+    def fraction(self, kind: str) -> float:
+        """Covered or waived items of ``kind`` over all items of it (1.0 for
+        a chart that has none)."""
+        items = [i for i in self.items if i.kind == kind]
+        if not items:
+            return 1.0
+        return sum(1 for i in items if i.covered or i.waiver is not None) / len(items)
+
+    def summary(self) -> str:
+        lines = [f"Coverage of {self.chart} over {self.runs} run(s):"]
+        for kind, items in (
+            ("state", self.states),
+            ("transition", self.transitions),
+            ("decision", self.decisions),
+        ):
+            covered = sum(1 for i in items if i.covered)
+            waived = sum(1 for i in items if i.waiver is not None)
+            lines.append(
+                f"  {kind}s: {covered}/{len(items)} covered, {waived} waived "
+                f"({self.fraction(kind):.0%})"
+            )
+        for i in self.gaps:
+            lines.append(f"  NOT COVERED {i.kind} {i.name!r}: {i.detail}")
+        for i in self.waived:
+            lines.append(f"  WAIVED {i.kind} {i.name!r}: {i.waiver}")
+        for w in self.unused_waivers:
+            lines.append(f"  waiver of {w.kind} {w.item!r} not needed: covered")
+        return "\n".join(lines)
+
+
+def _coverage_runs(runs, keys):
+    """``(final transition counts, guard outcomes)`` of each run, a batch
+    result's members as runs of their own."""
+    counts_key, outcomes_key = keys
+    found = []
+    for run in runs:
+        outputs = getattr(run, "outputs", run)
+        missing = [k for k in keys if k not in outputs]
+        if missing:
+            raise KeyError(
+                f"chart_coverage: a run did not record {missing}; record "
+                f"chart.coverage_signals() (it has {sorted(outputs)})"
+            )
+        counts = np.asarray(outputs[counts_key])
+        outcomes = np.asarray(outputs[outcomes_key])
+        for name, values in ((counts_key, counts), (outcomes_key, outcomes)):
+            if not np.all(values == np.round(values)):
+                raise ValueError(
+                    f"chart_coverage: {name} holds values that are not whole "
+                    "numbers, so the run was resampled; record a batch with "
+                    "ResultsMode.fixed_interval."
+                )
+        if counts.ndim == 3:  # a batch: (members, time, exits)
+            found += [(c[-1], o) for c, o in zip(counts, outcomes)]
+        else:
+            found.append((counts[-1], outcomes))
+    return found
+
+
+def chart_coverage(chart, runs, *, waivers: Sequence[Waiver] = ()) -> ChartCoverageReport:
+    """State, transition and decision coverage of a state chart over runs.
+
+    The chart is a :class:`~jaxonomy.library.StateMachine` built with
+    ``record_coverage=True``; each run recorded ``chart.coverage_signals()``.
+    The guards stay in the chart: it counts the transitions it takes and
+    evaluates its own guards for the outcome signal.
+
+    * A state is covered when the chart entered it: its initial state, or the
+      destination of a transition taken.
+    * A transition is covered when it was taken at least once.
+    * A decision is the guard of a guarded transition; it is covered when it
+      was seen true and seen false. A guard is seen at a recorded sample in
+      which its source state is active, and a taken transition is a true
+      outcome of its guard (a zero-crossing chart takes it at the instant the
+      guard turns true, so no sample shows it true). A state the chart only
+      passes through within one instant shows its guards at no sample.
+
+    Args:
+        chart: The chart block.
+        runs: Simulation results (anything with ``outputs``, or the outputs
+            mapping itself). A ``simulate_batch`` result counts one run per
+            member; record it with ``ResultsMode.fixed_interval`` so the
+            members are not resampled.
+        waivers: :class:`Waiver` records of items accepted as not covered. A
+            waived item counts as covered by its waiver and the report lists
+            it with the reason.
+
+    Returns:
+        A :class:`ChartCoverageReport`.
+    """
+    keys = tuple(chart.coverage_signals())
+    table = chart.exit_transitions
+    states = chart.state_names
+    names = {
+        "state": states,
+        "transition": [t.label for t in table],
+        "decision": [t.label for t in table if t.guard is not None],
+    }
+    waiver_of = {}
+    for w in waivers:
+        if w.kind not in names:
+            raise ValueError(
+                f"chart_coverage: waiver kind {w.kind!r} is not one of "
+                f"{sorted(names)}"
+            )
+        if w.item not in names[w.kind]:
+            raise ValueError(
+                f"chart_coverage: no {w.kind} named {w.item!r} in chart "
+                f"{chart.name!r}; its {w.kind}s are {names[w.kind]}"
+            )
+        waiver_of[(w.kind, w.item)] = w
+
+    measured = _coverage_runs(runs, keys)
+    n = len(table)
+    taken = np.zeros(n, dtype=int)
+    sampled_true = np.zeros(n, dtype=int)
+    sampled_false = np.zeros(n, dtype=int)
+    for counts, outcomes in measured:
+        taken += np.asarray(counts, dtype=int).reshape(n)
+        outcomes = np.asarray(outcomes).reshape(-1, n)
+        sampled_true += np.sum(outcomes == 1, axis=0)
+        sampled_false += np.sum(outcomes == 0, axis=0)
+
+    entries = {s: 0 for s in states}
+    entries[chart.initial_state_name] += len(measured)
+    for t, c in zip(table, taken):
+        entries[t.dest] += int(c)
+
+    def _item(kind, name, covered, **kw):
+        w = waiver_of.get((kind, name))
+        reason = None if covered or w is None else w.reason
+        return CoverageItem(kind, name, covered, waiver=reason, **kw)
+
+    state_items = [
+        _item("state", s, entries[s] > 0, count=entries[s], detail=f"entered {entries[s]} time(s)")
+        for s in states
+    ]
+    transition_items = [
+        _item(
+            "transition", t.label, c > 0, count=int(c), guard=t.guard,
+            detail=f"taken {int(c)} time(s)",
+        )
+        for t, c in zip(table, taken)
+    ]
+    decision_items = []
+    for t, c, st, sf in zip(table, taken, sampled_true, sampled_false):
+        if t.guard is None:
+            continue
+        if c == 0 and st == 0 and sf == 0:
+            detail = "never evaluated"
+        else:
+            detail = f"taken {int(c)} time(s); sampled true {int(st)}, false {int(sf)}"
+        decision_items.append(
+            _item(
+                "decision", t.label, (c > 0 or st > 0) and sf > 0, count=int(c),
+                guard=t.guard, detail=detail,
+            )
+        )
+    covered = {
+        (i.kind, i.name)
+        for i in state_items + transition_items + decision_items
+        if i.covered
+    }
+    return ChartCoverageReport(
+        chart=chart.name_path_str,
+        runs=len(measured),
+        states=state_items,
+        transitions=transition_items,
+        decisions=decision_items,
+        unused_waivers=[w for key, w in waiver_of.items() if key in covered],
     )
 
 

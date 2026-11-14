@@ -539,6 +539,7 @@ class StateMachineBuilder:
         name: str = "state_machine",
         time_mode: str = "agnostic",
         dt: float | None = None,
+        record_coverage: bool = False,
     ):
         """Compile to a :class:`~jaxonomy.library.state_machine.StateMachine` leaf block.
 
@@ -553,6 +554,9 @@ class StateMachineBuilder:
                 variant (T-118-followup-state-machine-time-mode).
             dt: Sample time in seconds. Required when
                 ``time_mode="discrete"`` and disallowed otherwise.
+            record_coverage: Record the transitions taken and the guard
+                outcomes for :func:`jaxonomy.diagnostics.chart_coverage`
+                (see the ``StateMachine`` parameter).
         """
         if self._initial_state is None:
             raise ValueError("Must call set_initial_state() before build()")
@@ -605,4 +609,5 @@ class StateMachineBuilder:
             name=name,
             accelerate_with_jax=False,
             definition=load_sm,
+            record_coverage=record_coverage,
         )

@@ -9,7 +9,7 @@ from collections import namedtuple
 import dataclasses
 from dataclasses import dataclass, field
 import inspect
-from typing import List, Callable, Dict
+from typing import List, Callable, Dict, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +28,7 @@ from ..framework import event as _event
 
 
 __all__ = [
+    "ChartTransition",
     "StateMachine",
 ]
 
@@ -45,6 +46,26 @@ MAX_TRANSITIONS_PER_INSTANT = 1000
 # run raises from this record once its kernel returns, so the check needs no
 # host callback inside the compiled program.
 UNSETTLED_FIELDS = ("unsettled_time", "unsettled_loop")
+
+# What a chart built with ``record_coverage=True`` adds: the discrete-state
+# field and output that count the transitions taken, and the output that
+# reports each exit guard's outcome.
+COVERAGE_COUNTS = "transition_counts"
+COVERAGE_OUTCOMES = "guard_outcomes"
+
+
+class ChartTransition(NamedTuple):
+    """One exit transition of a :class:`StateMachine`, as coverage names it.
+
+    ``label`` is ``"source -> dest"``, with ``" (k)"`` appended for the k-th
+    transition between the same two states in priority order (k >= 2).
+    ``guard`` is the guard's source text, ``None`` for an unguarded exit.
+    """
+
+    label: str
+    source: str
+    dest: str
+    guard: Optional[str]
 
 
 def unsettled_charts(context) -> dict:
@@ -613,6 +634,17 @@ class StateMachine(LeafSystem):
             exporter writes; ``StateMachineBuilder`` and the loader set it, a
             block assembled from Python callables has none and cannot be
             exported.
+        record_coverage:
+            Bool. When True the chart records what coverage reads
+            (:func:`jaxonomy.diagnostics.chart_coverage`), on two more
+            outputs that :meth:`coverage_signals` returns for recording:
+            ``transition_counts``, how many times each exit transition was
+            taken (every transition of a chain that passes through several
+            states in one instant counts), and ``guard_outcomes``, each exit
+            guard evaluated on the present inputs and outputs: 1 true, 0
+            false, -1 when its source state is not active. Both are in the
+            order of :attr:`exit_transitions`. The guards stay in the chart.
+            Default is False.
     """
 
     def __init__(
@@ -626,11 +658,13 @@ class StateMachine(LeafSystem):
         ui_id: str = None,
         accelerate_with_jax: bool = False,
         definition=None,
+        record_coverage: bool = False,
         **kwargs,
     ):
         super().__init__(name=name, ui_id=ui_id)
         self.dt = dt
         self.definition = definition
+        self.record_coverage = bool(record_coverage)
 
         if time_mode not in ["discrete", "agnostic"]:
             raise BlockInitializationError(
@@ -682,6 +716,19 @@ class StateMachine(LeafSystem):
             )
         else:
             self._sm = sm_data
+
+        # Exit transitions in priority order within each source state,
+        # without the padding `to_padded_arrays` adds, and the index of each
+        # state's first exit among them.
+        self._exits = [
+            (st_idx, t)
+            for st_idx, st in self._sm.states.items()
+            for t in st.transitions
+            if not (t.dst == -1 and t.guard_id == ALWAYS_FALSE_GUARD_ID)
+        ]
+        self._exit_offsets = {}
+        for k, (st_idx, _) in reversed(list(enumerate(self._exits))):
+            self._exit_offsets[st_idx] = k
 
         self.time_mode = time_mode
         _is_periodic = time_mode == "discrete"
@@ -788,19 +835,25 @@ class StateMachine(LeafSystem):
 
                 return _guard
 
-            def _make_reset_callback(t):
+            def _make_reset_callback(k, t):
                 def _reset(time, state, *inputs, **p):
                     # Inputs are in order of port declaration, so they match `self._input_names`
                     named_inputs = dict(zip(self._input_names, inputs))
                     # get the values of the outputs as they are presently.
                     outputs = self._outputs_of(state)
                     outputs = self._take_exit(t, named_inputs, outputs)
-                    mode, outputs, ring, n, unsettled = self._settle(
+                    mode, outputs, ring, n, unsettled, chain = self._settle(
                         npa.asarray(t.dst, dtype=npa.asarray(state.mode).dtype),
                         named_inputs,
                         outputs,
                     )
                     record = self._record_unsettled(state, unsettled, ring, n, time)
+                    if self.record_coverage:
+                        record[COVERAGE_COUNTS] = (
+                            state.discrete_state.transition_counts
+                            + self._one_hot_exit(k)
+                            + chain
+                        )
                     state = state.with_discrete_state(
                         value=self.DiscreteStateType(**outputs, **record)
                     )
@@ -834,28 +887,35 @@ class StateMachine(LeafSystem):
             # declare zero-crossing driven events and mode
             self.declare_default_mode(self._sm.initial_state)
             self.declare_mode_output()
-            # Exit transitions in priority order within each source state,
-            # without the padding `to_padded_arrays` adds.
-            self._exits = [
-                (st_idx, t)
-                for st_idx, st in self._sm.states.items()
-                for t in st.transitions
-                if not (t.dst == -1 and t.guard_id == ALWAYS_FALSE_GUARD_ID)
-            ]
             # T-033: walk transitions in priority order; collect each
             # preceding guard's id so the current callback can AND-NOT
             # against it.
             higher_priority: dict = {}
-            for src, t in self._exits:
+            for k, (src, t) in enumerate(self._exits):
                 preceding = higher_priority.setdefault(src, [])
                 guard = _make_guard_callback(src, t, list(preceding))
                 self.declare_zero_crossing(
                     guard=guard,
-                    reset_map=_make_reset_callback(t),
+                    reset_map=_make_reset_callback(k, t),
                     direction="non_negative",
                     grad_guard=_make_grad_guard_callback(t),
                 )
                 preceding.append(t.guard_id)
+
+        if self.record_coverage:
+            self.declare_output_port(
+                self._transition_counts,
+                name=COVERAGE_COUNTS,
+                prerequisites_of_calc=[DependencyTicket.xd],
+                requires_inputs=False,
+            )
+            self.declare_output_port(
+                self._guard_outcomes,
+                name=COVERAGE_OUTCOMES,
+                prerequisites_of_calc=[DependencyTicket.xd, DependencyTicket.mode]
+                + [port.ticket for port in self.input_ports],
+                requires_inputs=True,
+            )
 
     def _create_discrete_state_type(self, include_state_idx=True):
         if include_state_idx:
@@ -879,6 +939,19 @@ class StateMachine(LeafSystem):
                 msg = f"StateMachine {self.name} has port with same name as state {clash[0]}, this is not allowed."
                 raise StaticError(message=msg, system=self)
             attribs = self._output_names + list(UNSETTLED_FIELDS)
+        if self.record_coverage:
+            clash = [
+                n for n in (COVERAGE_COUNTS, COVERAGE_OUTCOMES)
+                if n in self._input_names or n in self._output_names
+            ]
+            if clash:
+                msg = (
+                    f"StateMachine {self.name} has a port named {clash[0]!r}, "
+                    "the name of a coverage output; rename the port or build "
+                    "the chart without record_coverage."
+                )
+                raise StaticError(message=msg, system=self)
+            attribs = attribs + [COVERAGE_COUNTS]
         # declare the discrete_state as a namedtuple
         self.DiscreteStateType = namedtuple("DiscreteStateType", attribs)
 
@@ -916,17 +989,23 @@ class StateMachine(LeafSystem):
             for o_port_name, val in initial_outputs.items()
         }
 
+        coverage = {}
+        if self.record_coverage:
+            coverage[COVERAGE_COUNTS] = jnp.zeros(len(self._exits), dtype=jnp.int32)
+
         # prepare the initial state
         if include_state_idx:
             return self.DiscreteStateType(
                 active_state_index=self._sm.initial_state,
                 **initial_outputs,
+                **coverage,
             )
 
         return self.DiscreteStateType(
             **initial_outputs,
             unsettled_time=jnp.array(0.0),
             unsettled_loop=jnp.full(len(self._sm.states) + 1, -1, dtype=jnp.int32),
+            **coverage,
         )
 
     def _outputs_of(self, state):
@@ -1069,8 +1148,9 @@ class StateMachine(LeafSystem):
 
         Returns:
             The state reached, its outputs, the last states entered (a ring
-            indexed by entry count), the number of transitions taken, and
-            whether a guard of the state reached still holds.
+            indexed by entry count), the number of transitions taken, whether
+            a guard of the state reached still holds, and how many times each
+            exit was taken in the chain (in the order of ``self._exits``).
         """
         names = self._output_names
         n_exits = len(self._exits)
@@ -1092,14 +1172,15 @@ class StateMachine(LeafSystem):
         branches.append(lambda mode, outs: (mode, outs))  # no guard holds
 
         def _step(carry):
-            mode, outs, ring, n, k = carry
+            mode, outs, ring, n, k, counts = carry
             mode, outs = npa.switch(k, branches, mode, outs)
             fired = k < n_exits
             slot = npa.arange(ring_size) == n % ring_size
             ring = npa.where(npa.logical_and(fired, slot), mode, ring)
             n = n + npa.where(fired, 1, 0)
+            counts = counts + self._one_hot_exit(k)
             k = self._exit_index(mode, inputs, dict(zip(names, outs)))
-            return mode, outs, ring, n, k
+            return mode, outs, ring, n, k, counts
 
         carry = (
             mode,
@@ -1107,6 +1188,7 @@ class StateMachine(LeafSystem):
             npa.where(npa.arange(ring_size) == 0, mode, -1),
             npa.asarray(1, dtype=npa.int32),
             self._exit_index(mode, inputs, outputs),
+            npa.zeros(n_exits, dtype=npa.int32),
         )
         if _event._SEVER_DISCRETE_COTANGENTS[0]:
             carry = npa.fori_loop(1, limit, lambda _, c: _step(c), carry)
@@ -1114,8 +1196,13 @@ class StateMachine(LeafSystem):
             carry = npa.while_loop(
                 lambda c: npa.logical_and(c[4] < n_exits, c[3] < limit), _step, carry
             )
-        mode, outs, ring, n, k = carry
-        return mode, dict(zip(names, outs)), ring, n, k < n_exits
+        mode, outs, ring, n, k, counts = carry
+        return mode, dict(zip(names, outs)), ring, n, k < n_exits, counts
+
+    def _one_hot_exit(self, k):
+        """Counts of one take of exit ``k`` (none when ``k`` is
+        ``len(self._exits)``, the index of no exit)."""
+        return npa.where(npa.arange(len(self._exits)) == k, 1, 0).astype(npa.int32)
 
     def _raise_recorded(self, unsettled_time, unsettled_loop):
         """Raise for the record a run left in this chart's state, if any.
@@ -1198,17 +1285,23 @@ class StateMachine(LeafSystem):
         ]
 
         if np.any(evaluated_guards):
-            actv_trn = actv_trns[evaluated_guards.index(True)]
+            taken = evaluated_guards.index(True)
+            actv_trn = actv_trns[taken]
             new_state = actv_trn.dst
             updated_outputs = self._exec_actions(actv_trn.action_ids, inputs, outputs)
             new_outputs = []
             for k in self._output_names:
                 output = updated_outputs[k] if k in updated_outputs else outputs[k]
                 new_outputs.append(np.array(output))
-            retval = [np.array(new_state), new_outputs]
+            taken = self._exit_offsets[present_state_index] + taken
+            retval = [np.array(new_state), new_outputs, np.array(taken, np.int32)]
         else:
             outputs = [np.array(outputs[k]) for k in self._output_names]
-            retval = [np.array(present_state_index), outputs]
+            retval = [
+                np.array(present_state_index),
+                outputs,
+                np.array(len(self._exits), np.int32),
+            ]
 
         return retval
 
@@ -1244,13 +1337,14 @@ class StateMachine(LeafSystem):
             active_dst = _choose(present_state_index, self._dst)
             active_actions = _choose(present_state_index, self._actions)
 
+            no_exit = npa.asarray(len(self._exits), dtype=npa.int32)
             if np.size(evaluated_guards) == 0:
                 # no guards are True, so we return the present state and outputs
                 # note that adding jnp.size(evaluated_guards) > 0 to the npa.cond
                 # still evaluates the true branch, so we need to check the size
                 # here.
                 new_outputs = [jnp.array(outputs[k]) for k in self._output_names]
-                return npa.array(present_state_index), new_outputs
+                return npa.array(present_state_index), new_outputs, no_exit
 
             idx = npa.argmax(
                 evaluated_guards
@@ -1264,11 +1358,20 @@ class StateMachine(LeafSystem):
             for k in self._output_names:
                 output = updated_outputs[k] if k in updated_outputs else outputs[k]
                 new_outputs.append(npa.array(output))
-            return new_state.squeeze(), new_outputs
+            offsets = npa.array(
+                [self._exit_offsets.get(st, 0) for st in self._sm.states],
+                dtype=npa.int32,
+            )
+            taken = _choose(present_state_index, offsets).squeeze() + idx
+            return new_state.squeeze(), new_outputs, npa.asarray(taken, dtype=npa.int32)
 
         def on_false():
             new_outputs = [jnp.array(outputs[k]) for k in self._output_names]
-            return npa.array(present_state_index), new_outputs
+            return (
+                npa.array(present_state_index),
+                new_outputs,
+                npa.asarray(len(self._exits), dtype=npa.int32),
+            )
 
         return npa.cond(
             npa.any(evaluated_guards),
@@ -1284,17 +1387,15 @@ class StateMachine(LeafSystem):
         inputs = dict(zip(self._input_names, inputs))
 
         # get the values of the outputs as they are presently.
-        outputs = {
-            key: value
-            for key, value in state.discrete_state._asdict().items()
-            if key not in {self._st_name}
-        }
+        outputs = self._outputs_of(state)
 
         if self._accelerate_with_jax:
-            new_state, new_outputs = self._jax_callback(actv_state, inputs, outputs)
+            new_state, new_outputs, taken = self._jax_callback(
+                actv_state, inputs, outputs
+            )
         else:
             # build jax.pure_callback result_shape_dtypes
-            # its a nested list like: [actv_st, [outp0, outp1, ... outpN]]
+            # its a nested list like: [actv_st, [outp0, ... outpN], taken exit]
             result_shape_dtypes = [jax.ShapeDtypeStruct((), jnp.int64)]  # actv_state
             result_shape_dtypes_outps = []
             for var in self._output_names:
@@ -1303,9 +1404,10 @@ class StateMachine(LeafSystem):
                     jax.ShapeDtypeStruct(port["shape"], np.dtype(port["dtype"]))
                 )
             result_shape_dtypes.append(result_shape_dtypes_outps)
+            result_shape_dtypes.append(jax.ShapeDtypeStruct((), np.int32))
 
             if npa.active_backend == "numpy":
-                new_state, new_outputs = self._numpy_callback(
+                new_state, new_outputs, taken = self._numpy_callback(
                     actv_state,
                     inputs,
                     outputs,
@@ -1315,7 +1417,7 @@ class StateMachine(LeafSystem):
                 # to differentiate when accelerate_with_jax is False
                 # Guards and actions run on one member's concrete values, so
                 # a vmapped batch calls them member by member.
-                new_state, new_outputs = jax.pure_callback(
+                new_state, new_outputs, taken = jax.pure_callback(
                     self._numpy_callback,
                     result_shape_dtypes,
                     actv_state,
@@ -1325,8 +1427,112 @@ class StateMachine(LeafSystem):
                 )
 
         outputs_dict = {k: v for k, v in zip(self._output_names, new_outputs)}
+        if self.record_coverage:
+            outputs_dict[COVERAGE_COUNTS] = (
+                state.discrete_state.transition_counts + self._one_hot_exit(taken)
+            )
 
         return self.DiscreteStateType(
             active_state_index=new_state,
             **outputs_dict,
         )
+
+    def _transition_counts(self, _time, state, *_inputs, **_params):
+        return state.discrete_state.transition_counts
+
+    def _guard_outcomes(self, _time, state, *inputs, **_params):
+        if self.time_mode == "discrete":
+            active = state.discrete_state.active_state_index
+        else:
+            active = state.mode
+        inputs = dict(zip(self._input_names, inputs))
+        outputs = self._outputs_of(state)
+        traced_guards = self.time_mode == "agnostic" or self._accelerate_with_jax
+        if traced_guards or npa.active_backend == "numpy":
+            return self._outcomes_of(npa, active, inputs, outputs)
+        # Guards compiled for the discrete path without accelerate_with_jax
+        # run on concrete values only, as in `_discrete_update`.
+        return jax.pure_callback(
+            lambda *args: self._outcomes_of(np, *args),
+            jax.ShapeDtypeStruct((len(self._exits),), np.int32),
+            active,
+            inputs,
+            outputs,
+            vmap_method="sequential",
+        )
+
+    def _outcomes_of(self, xp, active, inputs, outputs):
+        """Each exit guard on ``inputs`` and ``outputs``: 1 true, 0 false,
+        -1 when its source state is not ``active``."""
+        outcomes = [
+            xp.where(
+                active == src,
+                xp.where(
+                    xp.reshape(
+                        xp.asarray(
+                            self._sm.registry.guards[t.guard_id](**inputs, **outputs),
+                            dtype=bool,
+                        ),
+                        (),
+                    ),
+                    1,
+                    0,
+                ),
+                -1,
+            )
+            for src, t in self._exits
+        ]
+        return xp.asarray(xp.array(outcomes), dtype=np.int32)
+
+    @property
+    def state_names(self) -> list:
+        """The chart's state names, in state index order."""
+        return [
+            st.name if st.name is not None else f"state {idx}"
+            for idx, st in self._sm.states.items()
+        ]
+
+    @property
+    def initial_state_name(self) -> str:
+        return dict(zip(self._sm.states, self.state_names))[self._sm.initial_state]
+
+    @property
+    def exit_transitions(self) -> list:
+        """Every exit transition as a :class:`ChartTransition`, in priority
+        order within each source state: the order of the coverage signals."""
+        names = dict(zip(self._sm.states, self.state_names))
+        guards = {}
+        if self.definition is not None:
+            links = {str(link.uuid): link for link in self.definition.links}
+            for idx, node in enumerate(self.definition.nodes):
+                for k, uuid in enumerate(node.exit_priority_list or []):
+                    guards[(idx, k)] = links[str(uuid)].guard
+        table, pairs, position = [], {}, {}
+        for src, t in self._exits:
+            k = position.get(src, 0)
+            position[src] = k + 1
+            source, dest = names[src], names[t.dst]
+            pairs[(source, dest)] = pairs.get((source, dest), 0) + 1
+            label = f"{source} -> {dest}"
+            if pairs[(source, dest)] > 1:
+                label += f" ({pairs[(source, dest)]})"
+            if t.guard_id == ALWAYS_TRUE_GUARD_ID:
+                guard = None
+            else:
+                guard = guards.get((src, k), f"guard {t.guard_id}")
+            table.append(ChartTransition(label, source, dest, guard))
+        return table
+
+    def coverage_signals(self) -> dict:
+        """The two signals :func:`jaxonomy.diagnostics.chart_coverage` reads,
+        keyed as it looks them up, to merge into ``recorded_signals``."""
+        if not self.record_coverage:
+            raise ValueError(
+                f"StateMachine {self.name!r} records no coverage: build it with "
+                "record_coverage=True (StateMachineBuilder.build or StateMachine)."
+            )
+        path = self.name_path_str
+        return {
+            f"{path}.{COVERAGE_COUNTS}": self.get_output_port(COVERAGE_COUNTS),
+            f"{path}.{COVERAGE_OUTCOMES}": self.get_output_port(COVERAGE_OUTCOMES),
+        }
