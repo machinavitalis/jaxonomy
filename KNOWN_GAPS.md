@@ -309,19 +309,39 @@ Each entry has the same shape:
   `simulate_batch`, `FastRestartSimulator`, `simulate_distributed` and the
   optimization runners) only once the run ends
 
+### Coverage — scope
+
+- **Area**: `chart_coverage`, `StateMachineBuilder.build(record_coverage=True)`,
+  `uq.scenario_coverage`
+- **Status**: partial
+- **What works**: states entered, transitions taken and each exit
+  guard's true and false outcomes over any number of runs (a batch
+  counts each member), on both time modes and backends, with waivers
+  that carry their reasons (`test/diagnostics/test_chart_coverage.py`,
+  `test/library/test_state_machine_coverage.py`); the share of a regular
+  grid's cells over a box that hold a sample
+  (`test/uq/test_scenario_coverage.py`)
+- **What doesn't**: decision outcomes are read at the recorded samples,
+  so a state passed through within one instant shows none of its
+  guards; there is no MC/DC or per-condition outcome; the recording
+  option is not written to a model document, so a reloaded chart records
+  no coverage; scenario coverage is grid occupancy only
+- **Workaround**: record on a grid at least as fine as the chart's
+  shortest dwell
+
 ### JSON model documents — what does not round-trip or load strictly
 
 - **Area**: `jaxonomy.dashboard.serialization` (`to_model_json.convert`,
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 150 of the 156 registered kinds round-trip through
+  registry, and 154 of the 160 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 141 kinds (a `StateMachine` whose guards and
+  deterministic; the strict loader accepts 145 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`)
@@ -355,8 +375,9 @@ Each entry has the same shape:
     and a document naming a registered plant submodel loads permissively
     only
   - an `EnabledSubsystem` exports with a submodel `Diagram` whose blocks
-    hold continuous state; discrete state, periodic updates and zero
-    crossings inside a submodel are refused, `TriggeredSubsystem` and
+    hold continuous state, or discrete state updated at one rate; zero
+    crossings, and periodic updates at more than one rate, inside a
+    submodel are refused, `TriggeredSubsystem` and
     `ZeroCrossingTriggeredSubsystem` take a stateless one, and a container
     built from a Python callable or with `state_dynamics` raises
     `ContainerExportError`. A stateful submodel is still declared
@@ -381,6 +402,13 @@ Each entry has the same shape:
     transition and text
   - the original parameter text is not kept on a loaded block: neither
     `SystemBase` nor `Parameter` has a display-only field for it
+  - options that add ports or units are not written: `enable_output_integrator`
+    on the PIDs, `enable_output_innovation`, `enable_output_state_covariance`
+    and `enable_validity` on the Kalman filters, `record_coverage` on a
+    chart, and a `Gain`'s `gain_units`
+  - `RuntimeAssurance` has no kind (its safe set may be a Python
+    function): it exports as `core.CustomLeafSystem` and loads permissively
+    only
 - **Workaround**: build acausal components the registry lacks from
   registered ones, or keep that network in Python and the document for
   the rest; write a state machine's guards in the strict grammar or load
@@ -447,6 +475,21 @@ Each entry has the same shape:
 - **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
   `max_minor_step_size`
 
+### Per-tick recording — scope
+
+- **Area**: `SimulatorOptions(per_signal_timestamps=True,
+  per_signal_timestamps_mode="ticks")`
+- **Status**: partial
+- **What works**: a signal of a port declared with a `period` is written
+  once per tick, after its update, at the tick's time, whatever the
+  solver step or the global buffer (`test/simulation/test_record_per_tick.py`)
+- **What doesn't**: `simulate` on the JAX backend only (the NumPy backend
+  falls back to the `"auto"` trim; `simulate_batch` and
+  `simulate_distributed` ignore the per-signal options); other signals
+  are recorded every step; each ring is `buffer_length` long and keeps
+  its first entries when full; an unknown mode name behaves as `"auto"`
+- **Workaround**: size `buffer_length` for the longest signal
+
 ### Units — scope
 
 - **Area**: `propagate_diagram_units`, `SimulationResults.units`,
@@ -464,6 +507,20 @@ Each entry has the same shape:
   has no units; units set by hand after a diagram's first `simulate` need
   an explicit `propagate_diagram_units` call
 - **Workaround**: declare units on those blocks' ports or parameters
+
+### Modelling rules — scope
+
+- **Area**: `jaxonomy.diagnostics.check_rules`, `DEFAULT_RULES`
+- **Status**: partial
+- **What works**: eight built-in rules run together on a built diagram,
+  each failure reported at the path at fault, with waivers and rules of
+  one's own (`test/diagnostics/test_rules.py`)
+- **What doesn't**: the `units` rule stops at its first mismatch;
+  `types` and `shapes` cannot run past an algebraic loop or an open input
+  (they are listed as not run); an error that names no type is classed
+  as a shape error by its text; a chart's mode output is reported as a
+  dead output unless waived
+- **Workaround**: fix the reported unit or loop and run again
 
 ### Rate-transition check — scope
 
@@ -598,6 +655,65 @@ Each entry has the same shape:
 - **Workaround**: profile a doubtful parameter by refitting with it
   fixed on a grid; add starts (`n_starts`, `n_refine`) where the metric
   has several peaks
+
+### Disturbance models and campaigns — scope
+
+- **Area**: `DiscreteGust`, `DrydenTurbulence`, `Sensor`, `uq.campaign`
+- **Status**: partial
+- **What works**: the MIL-F-8785C discrete gust and Dryden turbulence,
+  exact at their sample time and seeded by the job seed
+  (`test/library/test_gust_turbulence.py`); a sensor from its datasheet
+  noise figures, quantisation, latency and dropout, whose output matches
+  the Allan deviation its figures predict (`test/library/test_sensor.py`);
+  a campaign that maps pass and fail over a box and brackets the
+  boundary (`test/uq/test_campaign.py`)
+- **What doesn't**: Dryden only, no von Kármán form; intensities and
+  scale lengths are not tabulated by altitude or exceedance; no
+  rotational gust components. The sensor's bias-instability floor holds
+  from about 30 sample periods to about 1000 s; it has no turn-on bias;
+  its latency is a whole number of samples; a dropout is independent per
+  sample and loses every channel together. A campaign samples with a
+  Latin hypercube only and finds the boundary only along segments
+  between neighbouring samples of opposite outcome
+- **Workaround**: shape a von Kármán spectrum with a transfer function
+  driven by `WhiteNoise`; add samples where the boundary matters
+
+### Faults, runtime assurance and library parts — scope
+
+- **Area**: `Fault`, `simulate_faults`, `check_safe_state`,
+  `RuntimeAssurance`, `ReferenceSubdiagram` versions, `moved_parts`
+- **Status**: partial
+- **What works**: six fault kinds from a time or a trigger, one batch of
+  scenarios, deadlines checked (`test/library/test_faults.py`); a
+  margin-and-hysteresis switch to a fallback with its takeovers
+  (`test/library/test_runtime_assurance.py`); numbered part versions,
+  pins, and the parts a run used with those that moved since
+  (`test/library/test_reference_subdiagram.py`)
+- **What doesn't**: `check_safe_state` reads the recorded grid, so its
+  times have the grid's resolution (members are resampled onto the first
+  member's grid without fixed-interval results options); a guard whose
+  input jumps at another block's event is not tested again at that
+  instant, so a `Relay` fed by a `Fault` (or by any block's mode switch)
+  does not switch; `RuntimeAssurance` uses a margin on `h`, not a
+  look-ahead; a part's fingerprint covers its constructor's own code, not
+  the functions it calls, and compares within one Python version; a
+  signal derived from a `Comparator` that also feeds a sampling block and
+  is itself recorded is not located in time
+- **Workaround**: sample a faulted signal with a `ZeroOrderHold` before a
+  `Relay`; register a part again when a function it calls changes
+
+### Kalman filter outputs — scope
+
+- **Area**: `enable_output_innovation`, `enable_output_state_covariance`,
+  `enable_validity`, `innovation_consistency`
+- **Status**: partial
+- **What works**: on `KalmanFilter`, `ExtendedKalmanFilter`,
+  `UnscentedKalmanFilter` and `AugmentedStateEKF`
+  (`test/library/test_filter_consistency.py`,
+  `test/library/test_filter_validity.py`)
+- **What doesn't**: `InfiniteHorizonKalmanFilter` has neither the
+  outputs nor the validity input (it refuses them)
+- **Workaround**: use `KalmanFilter` with the same matrices
 
 ### Linear MPC — bounds at the samples
 
