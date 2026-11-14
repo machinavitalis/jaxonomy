@@ -32,6 +32,11 @@ from .luenberger import (
     Luenberger,
 )
 
+from .consistency import (
+    InnovationConsistency,
+    innovation_consistency,
+)
+
 __all__ = [
     "KalmanFilter",
     "InfiniteHorizonKalmanFilter",
@@ -41,4 +46,6 @@ __all__ = [
     "RecursiveLeastSquares",
     "AugmentedStateEKF",
     "Luenberger",
+    "InnovationConsistency",
+    "innovation_consistency",
 ]

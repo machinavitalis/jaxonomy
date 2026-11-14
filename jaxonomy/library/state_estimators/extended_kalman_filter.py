@@ -41,7 +41,9 @@ class ExtendedKalmanFilter(KalmanFilterBase):
         (1) y[n] : measurement vector at timestep n
 
     Output ports:
-        (1) x_hat[n] : state vector estimate at timestep n
+        (0) x_hat[n] : state vector estimate at timestep n
+        (1) innovation[n], (2) innovation_covariance[n] and (3) P_hat[n]: see
+            `enable_output_innovation` and `enable_output_state_covariance`.
 
     Parameters:
         dt: float
@@ -65,6 +67,13 @@ class ExtendedKalmanFilter(KalmanFilterBase):
             Initial state estimate
         P_hat_0: ndarray
             Initial state covariance matrix estimate
+        enable_output_innovation: bool
+            Add the outputs `innovation`, `y[n] - g(x_hat[n|n-1], u[n])`, and
+            `innovation_covariance`, `S[n] = C P_hat[n|n-1] C' + R(t[n])` with
+            `C` the Jacobian of `g`. Default False.
+        enable_output_state_covariance: bool
+            Add the output `P_hat`, the covariance `P_hat[n|n]` of `x_hat[n]`.
+            Default False.
     """
 
     @parameters(
@@ -91,9 +100,20 @@ class ExtendedKalmanFilter(KalmanFilterBase):
         P_hat_0,
         is_feedthrough=True,  # TODO: determine automatically?
         name=None,
+        enable_output_innovation=False,
+        enable_output_state_covariance=False,
         **kwargs,
     ):
-        super().__init__(dt, x_hat_0, P_hat_0, is_feedthrough, name, **kwargs)
+        super().__init__(
+            dt,
+            x_hat_0,
+            P_hat_0,
+            is_feedthrough,
+            name,
+            enable_output_innovation=enable_output_innovation,
+            enable_output_state_covariance=enable_output_state_covariance,
+            **kwargs,
+        )
         # set by for_continuous_plant when the filter has a document form
         self.plant_diagram = None
         self.plant_arguments = None
@@ -124,7 +144,9 @@ class ExtendedKalmanFilter(KalmanFilterBase):
 
         self.eye_x = jnp.eye(self.nx)
 
-    def _correct(self, time, x_hat_minus, P_hat_minus, *inputs):
+    _reports_innovation = True
+
+    def _measurement_update(self, time, x_hat_minus, P_hat_minus, *inputs):
         u, y = inputs
         y = jnp.atleast_1d(y)
 
@@ -138,13 +160,12 @@ class ExtendedKalmanFilter(KalmanFilterBase):
         S = C @ P_hat_minus @ C.T + R
         K = jnp.linalg.solve(S.T, (P_hat_minus @ C.T).T).T
 
-        x_hat_plus = x_hat_minus + jnp.dot(
-            K, y - self.observation(x_hat_minus, u)
-        )  # n|n
+        innovation = y - self.observation(x_hat_minus, u)
+        x_hat_plus = x_hat_minus + jnp.dot(K, innovation)  # n|n
 
         P_hat_plus = jnp.matmul(self.eye_x - jnp.matmul(K, C), P_hat_minus)  # n|n
 
-        return x_hat_plus, P_hat_plus
+        return x_hat_plus, P_hat_plus, innovation, S
 
     def _propagate(self, time, x_hat_plus, P_hat_plus, *inputs):
         # Predict -- x_hat_plus of current step is propagated to be the
@@ -183,6 +204,7 @@ class ExtendedKalmanFilter(KalmanFilterBase):
         discretized_noise=False,
         name=None,
         ui_id=None,
+        **kwargs,
     ):
         """
         Extended Kalman Filter system for a continuous-time plant.
@@ -278,6 +300,9 @@ class ExtendedKalmanFilter(KalmanFilterBase):
                 Whether the user is directly providing Gd, Qd and Rd. Default is False.
                 If True, `G_func`, `Q_func`, and `R_func` provide Gd(t), Qd(t), and
                 Rd(t), respectively.
+            **kwargs:
+                Further options of the filter (`enable_output_innovation`,
+                `enable_output_state_covariance`).
 
         A filter built on a `Diagram` plant with `G_func`, `Q_func` and `R_func`
         given as arrays has a model document form: the plant is written as a
@@ -333,6 +358,7 @@ class ExtendedKalmanFilter(KalmanFilterBase):
             P_hat_0,
             name=name,
             ui_id=ui_id,
+            **kwargs,
         )
         record_plant_form(ekf, plant, constant_noise, arguments)
 
@@ -355,6 +381,7 @@ class ExtendedKalmanFilter(KalmanFilterBase):
         P_hat_0,
         name=None,
         ui_id=None,
+        **kwargs,
     ):
         """
         Extended Kalman Filter (UKF) for the following system:
@@ -401,6 +428,9 @@ class ExtendedKalmanFilter(KalmanFilterBase):
                 Initial state estimate
             P_hat_0: ndarray
                 Initial state covariance matrix estimate
+            **kwargs:
+                Further options of the filter (`enable_output_innovation`,
+                `enable_output_state_covariance`).
         """
 
         def Q_func_aug(t, x_k, u_k):
@@ -417,6 +447,7 @@ class ExtendedKalmanFilter(KalmanFilterBase):
             P_hat_0,
             name=name,
             ui_id=ui_id,
+            **kwargs,
         )
 
         return ekf

@@ -36,7 +36,9 @@ class KalmanFilter(KalmanFilterBase):
         (1) y[n] : measurement vector at timestep n
 
     Output ports:
-        (1) x_hat[n] : state vector estimate at timestep n
+        (0) x_hat[n] : state vector estimate at timestep n
+        (1) innovation[n], (2) innovation_covariance[n] and (3) P_hat[n]: see
+            `enable_output_innovation` and `enable_output_state_covariance`.
 
     Parameters:
         dt: float
@@ -62,6 +64,12 @@ class KalmanFilter(KalmanFilterBase):
         P_hat_0: ndarray
             Initial state covariance matrix estimate. If `None`, Identity matrix of size
             identical to `A` is assumed.
+        enable_output_innovation: bool
+            Add the outputs `innovation`, `y[n] - C x_hat[n|n-1] - D u[n]`, and
+            `innovation_covariance`, `S[n] = C P_hat[n|n-1] C' + R`. Default False.
+        enable_output_state_covariance: bool
+            Add the output `P_hat`, the covariance `P_hat[n|n]` of `x_hat[n]`.
+            Default False.
     """
 
     @parameters(
@@ -80,10 +88,21 @@ class KalmanFilter(KalmanFilterBase):
         x_hat_0=None,
         P_hat_0=None,
         name=None,
+        enable_output_innovation=False,
+        enable_output_state_covariance=False,
         **kwargs,
     ):
         is_feedthrough = False if D is None else bool(not npa.allclose(D, 0.0))
-        super().__init__(dt, x_hat_0, P_hat_0, is_feedthrough, name, **kwargs)
+        super().__init__(
+            dt,
+            x_hat_0,
+            P_hat_0,
+            is_feedthrough,
+            name,
+            enable_output_innovation=enable_output_innovation,
+            enable_output_state_covariance=enable_output_state_covariance,
+            **kwargs,
+        )
 
     def initialize(
         self,
@@ -140,7 +159,9 @@ class KalmanFilter(KalmanFilterBase):
         self.eye_x = jnp.eye(self.nx)
         self.GQGT = G @ Q @ G.T
 
-    def _correct(self, time, x_hat_minus, P_hat_minus, *inputs):
+    _reports_innovation = True
+
+    def _measurement_update(self, time, x_hat_minus, P_hat_minus, *inputs):
         u, y = inputs
         y = jnp.atleast_1d(y)
 
@@ -151,15 +172,18 @@ class KalmanFilter(KalmanFilterBase):
         S = C @ P_hat_minus @ C.T + self.R
         K = jnp.linalg.solve(S.T, (P_hat_minus @ C.T).T).T
 
-        x_hat_plus = x_hat_minus + jnp.dot(K, y - jnp.dot(C, x_hat_minus))  # n|n
+        innovation = y - jnp.dot(C, x_hat_minus)
+        x_hat_plus = x_hat_minus + jnp.dot(K, innovation)  # n|n
 
         if self.is_feedthrough:
             u = npa.atleast_1d(u)
-            x_hat_plus = x_hat_plus - npa.dot(K, npa.dot(D, u))
+            Du = npa.dot(D, u)
+            x_hat_plus = x_hat_plus - npa.dot(K, Du)
+            innovation = innovation - Du
 
         P_hat_plus = jnp.matmul(self.eye_x - jnp.matmul(K, C), P_hat_minus)  # n|n
 
-        return x_hat_plus, P_hat_plus
+        return x_hat_plus, P_hat_plus, innovation, S
 
     def _propagate(self, time, x_hat_plus, P_hat_plus, *inputs):
         # Predict -- x_hat_plus of current step is propagated to be the
@@ -196,6 +220,7 @@ class KalmanFilter(KalmanFilterBase):
         discretized_noise=False,
         name=None,
         ui_id=None,
+        **kwargs,
     ):
         """
         Obtain a Kalman Filter system for a continuous-time plant after linearization
@@ -311,6 +336,9 @@ class KalmanFilter(KalmanFilterBase):
                 Whether the user is directly providing Gd, Qd and Rd. Default is False.
                 If True, `G`, `Q`, and `R` are assumed to be Gd, Qd, and Rd,
                 respectively.
+            **kwargs:
+                Further options of the filter (`enable_output_innovation`,
+                `enable_output_state_covariance`).
         """
         (
             y_eq,
@@ -349,6 +377,7 @@ class KalmanFilter(KalmanFilterBase):
             P_hat_bar_0,
             name=name,
             ui_id=ui_id,
+            **kwargs,
         )
 
         return y_eq, kf

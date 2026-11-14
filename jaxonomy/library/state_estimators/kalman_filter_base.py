@@ -62,7 +62,16 @@ class KalmanFilterBase(LeafSystem, ABC):
         (1) y[n] : measurement vector at timestep n
 
     Output ports:
-        (1) x_hat[n] : state vector estimate at timestep n
+        (0) x_hat[n] : state vector estimate at timestep n
+        (1) innovation[n], when ``enable_output_innovation`` is True: the
+            measurement residual ``y[n] - y_hat[n|n-1]`` of the correct step.
+        (2) innovation_covariance[n], when ``enable_output_innovation`` is True:
+            its covariance ``S[n]`` as the filter predicts it.
+        (3) P_hat[n], when ``enable_output_state_covariance`` is True: the
+            corrected state covariance ``P_hat[n|n]`` of ``x_hat[n]``.
+        The numbers are those with both options on: the enabled optional ports
+        follow x_hat in this order. With the innovation and its covariance,
+        :func:`innovation_consistency` tests the filter's consistency.
 
     Parameters (apart from those defined by child classes)
         dt: float
@@ -71,6 +80,11 @@ class KalmanFilterBase(LeafSystem, ABC):
             Initial state estimate
         P_hat_0: ndarray
             Initial state covariance matrix estimate
+        enable_output_innovation: bool
+            Add the ``innovation`` and ``innovation_covariance`` outputs.
+            Default False.
+        enable_output_state_covariance: bool
+            Add the ``P_hat`` output. Default False.
     """
 
     class DiscreteStateType(NamedTuple):
@@ -86,6 +100,10 @@ class KalmanFilterBase(LeafSystem, ABC):
         x_hat_plus: npa.ndarray
         P_hat_plus: npa.ndarray
 
+    # A filter that implements ``_measurement_update`` reports its innovation
+    # and covariance; one that only implements ``_correct`` cannot.
+    _reports_innovation = False
+
     def __init__(
         self,
         dt,
@@ -93,9 +111,20 @@ class KalmanFilterBase(LeafSystem, ABC):
         P_hat_0,
         is_feedthrough,
         name=None,
+        enable_output_innovation=False,
+        enable_output_state_covariance=False,
         **kwargs,
     ):
         super().__init__(name=name, **kwargs)
+
+        if (
+            enable_output_innovation or enable_output_state_covariance
+        ) and not self._reports_innovation:
+            raise ValueError(
+                f"{type(self).__name__} reports neither an innovation nor a "
+                "state covariance; use KalmanFilter, ExtendedKalmanFilter or "
+                "UnscentedKalmanFilter for these outputs"
+            )
 
         self.dt = dt
 
@@ -137,7 +166,46 @@ class KalmanFilterBase(LeafSystem, ABC):
             prerequisites_of_calc=prereqs,
         )
 
-    @abstractmethod
+        # Held on the x_hat tick, from the same correct step.
+        held = dict(
+            period=dt,
+            offset=0.0,
+            requires_inputs=required_inputs,
+            prerequisites_of_calc=prereqs,
+        )
+        self.innovation_output_index = None
+        self.innovation_covariance_output_index = None
+        self.state_covariance_output_index = None
+        if enable_output_innovation:
+            self.innovation_output_index = self.declare_output_port(
+                self._output_innovation, name="innovation", **held
+            )
+            self.innovation_covariance_output_index = self.declare_output_port(
+                self._output_innovation_covariance,
+                name="innovation_covariance",
+                **held,
+            )
+        if enable_output_state_covariance:
+            self.state_covariance_output_index = self.declare_output_port(
+                self._output_state_covariance,
+                name="P_hat",
+                default_value=P_hat_0,
+                **held,
+            )
+
+    def _measurement_update(self, time, x_hat_minus, P_hat_minus, *inputs):
+        """
+        The correct step and what it is computed from:
+
+            `x_hat_plus, P_hat_plus, innovation, S = update(x_hat_minus,
+                                                            P_hat_minus, u[n], y[n])`
+
+        where `innovation = y[n] - y_hat[n|n-1]` and `S` is its predicted
+        covariance. A filter implements this or `_correct`; only one that
+        implements this has the innovation and covariance outputs.
+        """
+        raise NotImplementedError
+
     def _correct(self, time, x_hat_minus, P_hat_minus, *inputs):
         """
         Implements the correct step:
@@ -155,7 +223,10 @@ class KalmanFilterBase(LeafSystem, ABC):
         and returns:
             x_hat_plus, P_hat_plus
         """
-        pass
+        x_hat_plus, P_hat_plus, _, _ = self._measurement_update(
+            time, x_hat_minus, P_hat_minus, *inputs
+        )
+        return x_hat_plus, P_hat_plus
 
     @abstractmethod
     def _propagate(self, time, x_hat_plus, P_hat_plus, *inputs):
@@ -210,3 +281,20 @@ class KalmanFilterBase(LeafSystem, ABC):
         )  # n|n
 
         return x_hat_plus
+
+    def _corrected(self, state, time, *inputs):
+        return self._measurement_update(
+            time,
+            state.discrete_state.x_hat_minus,
+            state.discrete_state.P_hat_minus,
+            *inputs,
+        )
+
+    def _output_innovation(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[2]
+
+    def _output_innovation_covariance(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[3]
+
+    def _output_state_covariance(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[1]

@@ -56,6 +56,13 @@ class AugmentedStateEKF(LeafSystem):
     Output ports:
         (0) x_hat     : state estimate, shape ``(nx,)``
         (1) theta_hat : parameter estimate, shape ``(n_params,)``
+        (2) innovation, when ``enable_output_innovation`` is True: the
+            measurement residual ``y[n] - h(z_hat[n|n-1], u[n])``, shape ``(ny,)``
+        (3) innovation_covariance, when ``enable_output_innovation`` is True:
+            its predicted covariance ``S[n] = C P[n|n-1] C' + R``, shape ``(ny, ny)``
+        (4) P_hat, when ``enable_output_state_covariance`` is True: the
+            corrected covariance of ``z = [x; theta]``, shape ``(nz, nz)``
+        Enabled optional ports follow in this order.
 
     Parameters:
         dt : float
@@ -88,6 +95,11 @@ class AugmentedStateEKF(LeafSystem):
             Initial parameter estimate, shape ``(n_params,)``.
         P_hat_0_theta : array_like
             Initial parameter covariance, shape ``(n_params, n_params)``.
+        enable_output_innovation : bool
+            Add the ``innovation`` and ``innovation_covariance`` outputs.
+            Default False.
+        enable_output_state_covariance : bool
+            Add the ``P_hat`` output. Default False.
 
     Example::
 
@@ -162,6 +174,8 @@ class AugmentedStateEKF(LeafSystem):
         theta_hat_0,
         P_hat_0_theta,
         name=None,
+        enable_output_innovation=False,
+        enable_output_state_covariance=False,
         **kwargs,
     ):
         super().__init__(name=name, **kwargs)
@@ -225,6 +239,32 @@ class AugmentedStateEKF(LeafSystem):
             prerequisites_of_calc=prereqs,
         )
 
+        held = dict(
+            period=dt,
+            offset=0.0,
+            requires_inputs=required_inputs,
+            prerequisites_of_calc=prereqs,
+        )
+        self.innovation_output_index = None
+        self.innovation_covariance_output_index = None
+        self.state_covariance_output_index = None
+        if enable_output_innovation:
+            self.innovation_output_index = self.declare_output_port(
+                self._output_innovation, name="innovation", **held
+            )
+            self.innovation_covariance_output_index = self.declare_output_port(
+                self._output_innovation_covariance,
+                name="innovation_covariance",
+                **held,
+            )
+        if enable_output_state_covariance:
+            self.state_covariance_output_index = self.declare_output_port(
+                self._output_state_covariance,
+                name="P_hat",
+                default_value=P_z_0,
+                **held,
+            )
+
     def initialize(
         self,
         dt,
@@ -283,6 +323,13 @@ class AugmentedStateEKF(LeafSystem):
 
     def _correct(self, time, z_hat_minus, P_hat_minus, u, y):
         """Update estimate using current measurement."""
+        z_hat_plus, P_hat_plus, _, _ = self._measurement_update(
+            time, z_hat_minus, P_hat_minus, u, y
+        )
+        return z_hat_plus, P_hat_plus
+
+    def _measurement_update(self, time, z_hat_minus, P_hat_minus, u, y):
+        """The correct step, its innovation and the innovation's covariance."""
         y = jnp.atleast_1d(jnp.asarray(y, dtype=float))
         u = jnp.atleast_1d(jnp.asarray(u, dtype=float))
 
@@ -300,7 +347,7 @@ class AugmentedStateEKF(LeafSystem):
         # Covariance update
         P_hat_plus = (self.eye_z - K @ C) @ P_hat_minus
 
-        return z_hat_plus, P_hat_plus
+        return z_hat_plus, P_hat_plus, innovation, S
 
     # ──────────────────────────────────────────────────────────────────────────
     # EKF propagate step
@@ -366,3 +413,21 @@ class AugmentedStateEKF(LeafSystem):
         P_hat_minus = state.discrete_state.P_hat_minus
         z_hat_plus, _ = self._correct(time, z_hat_minus, P_hat_minus, u, y)
         return z_hat_plus[self.nx:]
+
+    def _corrected(self, state, time, u, y):
+        return self._measurement_update(
+            time,
+            state.discrete_state.z_hat_minus,
+            state.discrete_state.P_hat_minus,
+            u,
+            y,
+        )
+
+    def _output_innovation(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[2]
+
+    def _output_innovation_covariance(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[3]
+
+    def _output_state_covariance(self, time, state, *inputs, **params):
+        return self._corrected(state, time, *inputs)[1]

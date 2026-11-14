@@ -340,6 +340,8 @@ if not IS_JAXLITE:
         RecursiveLeastSquares,
         AugmentedStateEKF,
         Luenberger,
+        InnovationConsistency,
+        innovation_consistency,
     )
 
     from .predictor import (
@@ -409,6 +411,8 @@ else:
     UnscentedKalmanFilter = _invalid("UnscentedKalmanFilter")
     RecursiveLeastSquares = _invalid("RecursiveLeastSquares")
     AugmentedStateEKF = _invalid("AugmentedStateEKF")
+    InnovationConsistency = _invalid("InnovationConsistency")
+    innovation_consistency = _invalid("innovation_consistency")
     PyTorch = _invalid("PyTorch")
     TensorFlow = _invalid("TensorFlow")
     PyTorchPredictor = _invalid("PyTorchPredictor")
@@ -608,6 +612,8 @@ __all__ = [
     "UnscentedKalmanFilter",
     "RecursiveLeastSquares",
     "AugmentedStateEKF",
+    "InnovationConsistency",
+    "innovation_consistency",
     "LinearQuadraticRegulator",
     "DiscreteTimeLinearQuadraticRegulator",
     "FiniteHorizonLinearQuadraticRegulator",
