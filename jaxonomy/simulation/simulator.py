@@ -1624,7 +1624,7 @@ def simulate(
     ):
         atol = getattr(options, "per_signal_timestamps_atol", 1e-12)
         mode = getattr(options, "per_signal_timestamps_mode", "auto")
-        if mode == "buffers" and _per_signal_times_from_buffers is not None:
+        if mode in ("buffers", "ticks") and _per_signal_times_from_buffers is not None:
             # T-013a-followup-mode-a-buffers: in-JIT per-signal buffers
             # already produced trimmed arrays during ``finalize_per_signal``
             # — promote them straight to the result.  No post-finalize
@@ -2223,11 +2223,13 @@ class Simulator:
         per_signal_buffers_classifications = None
         if (
             psts_enabled
-            and psts_mode == "buffers"
+            and psts_mode in ("buffers", "ticks")
             and options.recorded_signals is not None
         ):
             per_signal_buffers_classifications = (
-                ResultsRecorder.classify_signal_cadence(options.recorded_signals)
+                ResultsRecorder.classify_signal_cadence(
+                    options.recorded_signals, once_per_tick=psts_mode == "ticks"
+                )
             )
 
         # T-012a-followup: thread record_solver_states through to the

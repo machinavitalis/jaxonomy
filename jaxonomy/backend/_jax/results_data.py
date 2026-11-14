@@ -125,6 +125,9 @@ class PerSignalBuffer(NamedTuple):
         valid_count: ``jnp.int32`` count of how many slots have been
             populated.  Used as the write index AND as the trim length
             in ``finalize``.
+        last_tick: for a signal recorded once per tick
+            (``per_signal_timestamps_mode="ticks"``), the index of the last
+            tick recorded, -1 before the first; ``None`` otherwise.
 
     Registered as a JAX pytree via NamedTuple's automatic registration —
     no manual flatten/unflatten needed.
@@ -133,6 +136,7 @@ class PerSignalBuffer(NamedTuple):
     times: "Array"
     values: "Array"
     valid_count: "Array"
+    last_tick: Optional["Array"] = None
 
 
 def _make_empty_solution(
@@ -174,12 +178,16 @@ def _make_empty_solution(
 
     per_signal_buffers: Optional[dict[str, PerSignalBuffer]] = None
     if per_signal_classifications is not None:
+        from ...framework.event import IntegerTime
+
         per_signal_buffers = {}
         for key, value_buf in signals.items():
+            once = per_signal_classifications.get(key, {}).get("once_per_tick")
             per_signal_buffers[key] = PerSignalBuffer(
                 times=jnp.full((buffer_length,), jnp.inf),
                 values=value_buf,
                 valid_count=jnp.int32(0),
+                last_tick=jnp.asarray(-1, dtype=IntegerTime.dtype) if once else None,
             )
 
     # T-012a-followup: optional per-step interpolant buffer.  Allocated
@@ -343,6 +351,31 @@ def _signal_fired_this_step(
         is_initial = time == 0.0
         return jnp.logical_or(is_tick, is_initial)
     return jnp.bool_(True)
+
+
+def _latest_tick(classification: dict, time: "Array") -> tuple["Array", "Array"]:
+    """The index and the time of the latest tick of a periodic signal at or
+    before ``time``.
+
+    Ticks are counted on the simulator's integer clock, where a periodic
+    event falls at ``offset + k * period``, and a tick's time is that instant
+    converted back the way the simulator converts it, so a step that starts
+    at a tick has exactly that time. A step a few ulps short of a tick (an
+    ODE step that ended just before the major step's end) is before it: it
+    precedes the tick's discrete update. The index is negative before the
+    first tick.
+    """
+    from ...framework.event import IntegerTime
+
+    period = IntegerTime.from_decimal(float(classification["period"]))
+    offset = IntegerTime.from_decimal(float(classification.get("offset", 0.0)))
+    int_time = jnp.round(time * IntegerTime.inv_time_scale).astype(IntegerTime.dtype)
+    k = (int_time - offset) // period
+    tick = IntegerTime.as_decimal(offset + k * period)
+    early = time < tick
+    k = jnp.where(early, k - 1, k)
+    tick = jnp.where(early, IntegerTime.as_decimal(offset + k * period), tick)
+    return k, tick
 
 
 # Inherits docstring from `AbstractResultsData`
@@ -550,12 +583,21 @@ class JaxResultsData(AbstractResultsData):
                 cls = self.per_signal_classifications.get(
                     key, {"kind": "default"},
                 )
-                fired = _signal_fired_this_step(cls, t)
+                last_tick = buf.last_tick
+                if last_tick is None:
+                    fired = _signal_fired_this_step(cls, t)
+                    row_time = t
+                else:
+                    # Once per tick: the first save at or after a new tick,
+                    # which follows its update, written at the tick's time.
+                    tick, row_time = _latest_tick(cls, t)
+                    fired = tick > last_tick
+                    last_tick = jnp.where(fired, tick, last_tick)
                 # Where to write: the current valid_count.
                 write_idx = buf.valid_count
                 new_t = jnp.where(
                     fired,
-                    buf.times.at[write_idx].set(t),
+                    buf.times.at[write_idx].set(row_time),
                     buf.times,
                 )
                 new_v = jnp.where(
@@ -570,7 +612,10 @@ class JaxResultsData(AbstractResultsData):
                 # silent-overflow semantics.
                 new_count = jnp.minimum(new_count, jnp.int32(self.buffer_length))
                 new_per_signal[key] = PerSignalBuffer(
-                    times=new_t, values=new_v, valid_count=new_count,
+                    times=new_t,
+                    values=new_v,
+                    valid_count=new_count,
+                    last_tick=last_tick,
                 )
         else:
             new_per_signal = per_signal_buffers

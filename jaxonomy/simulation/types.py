@@ -610,6 +610,16 @@ class SimulatorOptions:
     #     Falls back transparently to ``"auto"`` semantics for the global
     #     ``outputs`` shape; the storage saving lives in
     #     ``SimulationResults.outputs[name]`` and ``per_signal_times[name]``.
+    #   - ``"ticks"``: the in-JIT rings of ``"buffers"``, with each signal of a
+    #     sample-and-hold port (one declared with a ``period``: a discrete
+    #     filter's outputs, a ``ZeroOrderHold``, a sampled source) written
+    #     once per tick of that port: the first recorded step at or after
+    #     the tick, which follows its update, at the tick's own time. A
+    #     discrete block in a continuous diagram then reads one row per
+    #     sample (``outputs[name]``, ``time_for(name)``), at any solver step
+    #     size; continuous and other signals are recorded at every step, as
+    #     in ``"buffers"``. Ticks are counted on the simulator's integer
+    #     clock, so a step a few ulps before a tick is not taken for it.
     #
     # ``per_signal_timestamps_atol`` is the absolute tolerance used when
     # detecting "the signal changed since the last sample" (Mode B) or "the

@@ -527,6 +527,7 @@ class ResultsRecorder:
     @staticmethod
     def classify_signal_cadence(
         recorded_signals: dict[str, "OutputPort"] | None,
+        once_per_tick: bool = False,
     ) -> dict[str, dict]:
         """T-013a Mode A: classify each recorded signal's natural cadence.
 
@@ -545,12 +546,16 @@ class ResultsRecorder:
 
         Args:
             recorded_signals: Mapping of name → OutputPort (or None).
+            once_per_tick: Mark the periodic signals to be recorded once
+                per tick of their port (``"once_per_tick": True``), as
+                ``per_signal_timestamps_mode="ticks"`` records them.
 
         Returns:
             Mapping of name → cadence info, where each value is one of:
               - ``{"kind": "continuous"}`` — sampled every major step.
               - ``{"kind": "periodic", "period": float, "offset": float}``
-                — sampled on a schedule.
+                — sampled on a schedule (with ``"once_per_tick": True``
+                when ``once_per_tick``).
               - ``{"kind": "default"}`` — no usable cadence metadata; the
                 schedule path will fall back to value-diff dedup.
         """
@@ -575,6 +580,8 @@ class ResultsRecorder:
                                     "period": period_f,
                                     "offset": offset_f,
                                 }
+                                if once_per_tick:
+                                    cls["once_per_tick"] = True
                         except (TypeError, ValueError):
                             pass
                 else:
