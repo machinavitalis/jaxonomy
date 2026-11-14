@@ -42,6 +42,8 @@ def batch_scan(forward, *batch_data):
     return J_sum / N
 
 
+from ..library.state_machine import raise_if_unsettled, unsettled_charts
+
 class Trainer:
     """Base class for optimizing model parameters via simulation.
 
@@ -101,6 +103,8 @@ class Trainer:
             context = self.context.with_time(start_time)
             context = self.prepare_context(context, *data, key=key)
             results = self.simulator.advance_to(stop_time, context)
+            # A chart that did not settle raises, as from ``simulate``.
+            raise_if_unsettled(self.simulator.system, unsettled_charts(results.context))
             return self.evaluate_cost(results.context)
 
         return _simulate

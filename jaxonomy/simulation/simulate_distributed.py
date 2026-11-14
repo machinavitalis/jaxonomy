@@ -36,6 +36,7 @@ import numpy as np
 
 from ..framework.diagram import Diagram
 from ..framework.port import OutputPort
+from ..library.state_machine import raise_if_unsettled, unsettled_charts
 from .batch import (
     BatchSimulationResults,
     _infer_batch_size,
@@ -206,6 +207,8 @@ def simulate_distributed(
         return jax.vmap(_kernel_single, axis_name="batch")(ctx_shard)
 
     batch_state = jax.pmap(_per_device, devices=devices)(sharded_ctx)
+    # A chart that did not settle raises, as from ``simulate_batch``.
+    raise_if_unsettled(diagram, unsettled_charts(batch_state.context))
     results_data_pmap = batch_state.results_data
 
     # Collapse (n_devices, per_dev, ...) -> (N, ...) for host-side finalize.

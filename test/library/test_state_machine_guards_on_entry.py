@@ -457,3 +457,56 @@ def test_guard_loop_raises_under_an_outer_jit():
     with pytest.raises((BlockRuntimeError, RuntimeError)) as e:
         jax.block_until_ready(final_time(d.create_context()))
     _assert_names_the_loop(e.value)
+
+
+def test_guard_loop_raises_in_a_parameter_tuning():
+    """The optimizer's runs raise as ``simulate`` does, under its jit and
+    grad, rather than going on with a frozen chart."""
+    from jaxonomy.optimization import tune_parameters
+
+    d, sm = _loop_diagram()
+    step = d["u"]
+    with pytest.raises((BlockRuntimeError, RuntimeError)) as e:
+        tune_parameters(
+            d, d.create_context(), (0.0, 2.0), {"e": jnp.array(1.0)},
+            set_params=lambda ctx, p: ctx.with_subcontext(
+                step.system_id, ctx[step.system_id].with_parameter("end_value", p["e"])
+            ),
+            objective_fn=lambda ctx: (ctx.time - 2.0) ** 2,
+            n_iter=1, sim_options=SimulatorOptions(max_major_steps=50), verbose=False,
+        )
+    _assert_names_the_loop(e.value)
+
+
+_DISTRIBUTED_LOOP = r"""
+import json, jax
+jax.config.update("jax_num_cpu_devices", 2)
+import jax.numpy as jnp
+import test.library.test_state_machine_guards_on_entry as t
+from jaxonomy.simulation import SimulatorOptions
+from jaxonomy.simulation.simulate_distributed import simulate_distributed
+d, sm = t._loop_diagram()
+try:
+    simulate_distributed(d, (0.0, 2.0), {"u.end_value": jnp.array([0.0, 1.0])},
+                         options=SimulatorOptions(max_major_steps=50),
+                         recorded_signals={"n": sm.output_ports[0]})
+    print("RESULT " + json.dumps({"raised": None}))
+except Exception as e:
+    print("RESULT " + json.dumps({"raised": str(e)}))
+"""
+
+
+def test_guard_loop_raises_in_a_distributed_run():
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    proc = subprocess.run([sys.executable, "-c", _DISTRIBUTED_LOOP], capture_output=True,
+                          text=True, timeout=600, cwd=root)
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT ")]
+    assert lines, proc.stdout[-2000:] + proc.stderr[-4000:]
+    raised = json.loads(lines[-1][len("RESULT "):])["raised"]
+    assert raised is not None
+    _assert_names_the_loop(raised)

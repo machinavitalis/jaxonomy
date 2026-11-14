@@ -18,6 +18,17 @@ import jax.random as jr
 import numpy as np
 from jax.flatten_util import ravel_pytree
 
+
+def _raise_if_unsettled(diagram, context):
+    """Raise the error of a chart whose transitions did not settle in the
+    run that ended in ``context``, as ``simulate`` does (through a callback
+    when traced, as under the optimizer's jit and grad)."""
+    if context is None:
+        return
+    from ....library.state_machine import raise_if_unsettled, unsettled_charts
+
+    raise_if_unsettled(diagram, unsettled_charts(context))
+
 from jaxonomy.backend.typing import Array
 from jaxonomy.simulation import Simulator, SimulatorOptions, estimate_max_major_steps
 from jaxonomy.logging import logger
@@ -349,8 +360,11 @@ class Optimizable(OptimizableBase):
         context = self.base_context.with_time(self.start_time)
         context = self.prepare_context(context, params)
         if self._record is not None:
-            return self._record(context)
+            trajectory = self._record(context)
+            _raise_if_unsettled(self.diagram, getattr(trajectory, "context", None))
+            return trajectory
         results = self.simulator.advance_to(self.stop_time, context)
+        _raise_if_unsettled(self.diagram, results.context)
         return results.context
 
     def objective_flat(self, params: Array):
@@ -468,6 +482,7 @@ class OptimizableWithStochasticVars(OptimizableBase):
         context = self.base_context.with_time(self.start_time)
         context = self.prepare_context(context, params, vars)
         results = self.simulator.advance_to(self.stop_time, context)
+        _raise_if_unsettled(self.diagram, results.context)
         return results.context
 
     def objective_flat(self, params: Array, vars: Array):
