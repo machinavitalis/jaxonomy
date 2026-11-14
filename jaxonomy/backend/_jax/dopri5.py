@@ -125,6 +125,7 @@ class Dopri5State(ODESolverState):
     # one is kept in ``y_finite``.
     failed: bool = False
     t_window: float = None  # Time at the start of the current progress window
+    n_window: int = 0  # Accepted steps at the start of that window
     # Index of the state whose error estimate was largest relative to its
     # tolerance on the last accepted step (kept only when the solver's
     # ``track_limit`` is set, for a step-size profile), and whether that step
@@ -199,6 +200,7 @@ class Dopri5State(ODESolverState):
             t_finite=self.t_finite,
             failed=self.failed,
             t_window=self.t_window,
+            n_window=self.n_window,
             limit=self.limit,
             forced=self.forced,
             steps=self.steps,
@@ -228,6 +230,7 @@ class Dopri5State(ODESolverState):
             self.t_finite,
             self.failed,
             self.t_window,
+            self.n_window,
             self.limit,
             self.forced,
             self.steps,
@@ -238,7 +241,7 @@ class Dopri5State(ODESolverState):
     @classmethod
     def tree_unflatten(cls, aux_data, children):
         (unravel,) = aux_data
-        return cls(*children[:-7], unravel, *children[-7:])
+        return cls(*children[:-8], unravel, *children[-8:])
 
 
 jax.tree_util.register_pytree_node(
@@ -391,11 +394,17 @@ class Dopri5Solver(ODESolverImpl):
         # between numbers"), instead of force-accepting steps of ~eps*t that
         # may never reach the boundary.
         collapsed = dt_underflow & ~at_step_floor & ~nan_error & (error_ratio > 1.0)
-        stopped = dataclasses.replace(
-            solver_state, accepted=True, failed=True,
-            y=jnp.full_like(solver_state.y, jnp.nan),
+        # A collapsed step is a rejected one, so ``stepped`` holds the previous
+        # state but for these scalars; ``step`` sets the state to NaN once the
+        # attempts end. Selecting only these, not the whole solver state, keeps
+        # an attempt's cost independent of the record and of the state's size.
+        return dataclasses.replace(
+            stepped,
+            dt=jnp.where(collapsed, solver_state.dt, stepped.dt),
+            n_rej=jnp.where(collapsed, solver_state.n_rej, stepped.n_rej),
+            accepted=stepped.accepted | collapsed,
+            failed=jnp.asarray(stepped.failed, dtype=bool) | collapsed,
         )
-        return jax.tree.map(partial(jnp.where, collapsed), stopped, stepped)
 
     # Accepted steps can meet the tolerances and still make no progress: next
     # to a singularity the solution may chatter across it with steps far above
@@ -416,17 +425,55 @@ class Dopri5Solver(ODESolverImpl):
             partial(self.attempt_rk_step, func, boundary_time),
             dataclasses.replace(solver_state, accepted=False),
         )
-        if self.enable_autodiff:
+        if self.enable_autodiff or not self.progress_in_step:
             return new
         failed = jnp.asarray(new.failed, dtype=bool)
         check = (new.n_acc > 0) & (new.n_acc % self.STALL_WINDOW == 0) & ~failed
-        t_window = jnp.asarray(new.t_window, dtype=jnp.result_type(new.t))
-        stalled = check & (
-            new.t - t_window < self.STALL_FRACTION * (boundary_time - t_window)
-        )
+        return self._progress(new, boundary_time, check)
+
+    def check_progress(self, state, boundary_time):
+        """The stall check above, once per window of steps when the simulator
+        runs its step loop a window at a time (``progress_in_step`` off): it
+        falls on the first window that ends STALL_WINDOW or more accepted
+        steps after the last check."""
+        failed = jnp.asarray(state.failed, dtype=bool)
+        n_window = jnp.asarray(state.n_window, dtype=jnp.result_type(state.n_acc))
+        check = (state.n_acc - n_window >= self.STALL_WINDOW) & ~failed
+        state = self._progress(state, boundary_time, check)
         return dataclasses.replace(
-            new,
-            y=jnp.where(stalled, jnp.full_like(new.y, jnp.nan), new.y),
-            t_window=jnp.where(check, new.t, t_window),
+            state, n_window=jnp.where(check, state.n_acc, n_window)
+        )
+
+    def _progress(self, state, boundary_time, check):
+        failed = jnp.asarray(state.failed, dtype=bool)
+        t_window = jnp.asarray(state.t_window, dtype=jnp.result_type(state.t))
+        stalled = check & (
+            state.t - t_window < self.STALL_FRACTION * (boundary_time - t_window)
+        )
+        # A step that collapsed (``attempt_rk_step``) or stalled stops the run
+        # with its state set to NaN (a failed state is NaN already).
+        return dataclasses.replace(
+            state,
+            y=jnp.where(failed | stalled, jnp.full_like(state.y, jnp.nan), state.y),
+            t_window=jnp.where(check, state.t, t_window),
             failed=failed | stalled,
+        )
+
+    # A step's dense interpolant keeps the state it started from as its
+    # constant term (``interp_fit_dopri``), and ``t_prev`` its time.
+    defers_last_finite = True
+
+    def last_finite(self, state, entered_finite):
+        ok = jnp.all(jnp.isfinite(state.y)) & jnp.isfinite(state.t)
+        moved = ~ok & entered_finite
+        t_dtype = jnp.result_type(state.t_finite)
+        return dataclasses.replace(
+            state,
+            y_finite=jnp.where(
+                ok, state.y,
+                jnp.where(moved, state.interp_coeff[-1], state.y_finite),
+            ),
+            t_finite=jnp.where(
+                ok, state.t, jnp.where(moved, state.t_prev, state.t_finite)
+            ).astype(t_dtype),
         )

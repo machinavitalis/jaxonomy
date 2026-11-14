@@ -2570,6 +2570,17 @@ class Simulator:
             and results_data is not None
         )
 
+        # Without zero crossings, the windowed step loop below brings the last
+        # finite state up to date once per window when the solver can recover
+        # it (``ODESolverImpl.last_finite``), not on every step.
+        windowed = getattr(solver_state, "steps", None) is not None and not self.batched
+        defer_finite = (
+            windowed and not has_zero_crossings
+            and getattr(solver, "defers_last_finite", False)
+            and getattr(solver_state, "y_finite", None) is not None
+        )
+        track_finite = (lambda prev, new: new) if defer_finite else track_last_finite
+
         def _ode_step(carry):
             _, solver_state, context_t0, results_data, zc_events = carry
 
@@ -2606,7 +2617,7 @@ class Simulator:
             # Advance ODE solver
             solver_state = track_steps(
                 solver_state,
-                track_last_finite(solver_state, solver.step(_func, tf, solver_state)),
+                track_finite(solver_state, solver.step(_func, tf, solver_state)),
                 self._step_recorder, track_forced=getattr(solver, "hmin", 0.0) > 0,
             )
             xc = solver_state.unraveled_state
@@ -2692,16 +2703,46 @@ class Simulator:
             and results_data is not None
             else backend.while_loop
         )
-        if getattr(solver_state, "steps", None) is not None and not self.batched:
+        if windowed:
             # The step loop runs a window of steps at a time and the step
             # record is closed between windows, so per step it only counts.
+            # Without zero crossings, whose guards must not see a stopped
+            # step's state, the solver's progress check runs between windows
+            # too.
             def _window(carry):
-                carry = loop(
-                    lambda c: _cond_fun(c) & window_open(c[1]), _ode_step, carry
-                )
-                return (carry[0], close_window(carry[1], h_ref), *carry[2:])
+                if defer_finite:
+                    # Stop right after a step that goes non-finite, so the
+                    # last finite state is the one that step started from.
+                    entered = jnp.all(jnp.isfinite(carry[1].y))
 
-            carry = backend.while_loop(_cond_fun, _window, carry)
+                    def _inner(c):
+                        return (
+                            _cond_fun(c) & window_open(c[1])
+                            & (~entered | jnp.all(jnp.isfinite(c[1].y)))
+                        )
+                else:
+                    def _inner(c):
+                        return _cond_fun(c) & window_open(c[1])
+
+                carry = loop(_inner, _ode_step, carry)
+                state = carry[1]
+                if defer_finite:
+                    state = solver.last_finite(state, entered)
+                state = close_window(state, h_ref)
+                if not has_zero_crossings:
+                    state = solver.check_progress(state, tf)
+                # The same port values the last step left, refreshed here so
+                # that the inner loop's own refresh after each step is dead and
+                # XLA drops it: across the nested loops it would otherwise be
+                # computed on every step.
+                return (carry[0], state, carry[2].refresh_port_cache(), *carry[3:])
+
+            in_step = solver.progress_in_step
+            solver.progress_in_step = has_zero_crossings
+            try:
+                carry = backend.while_loop(_cond_fun, _window, carry)
+            finally:
+                solver.progress_in_step = in_step
         else:
             carry = loop(_cond_fun, _ode_step, carry)
         triggered, solver_state, context, results_data, zc_events = carry

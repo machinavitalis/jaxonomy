@@ -391,11 +391,14 @@ def _concrete(tree) -> bool:
 def diagnose_steps(system, options, context, stats) -> tuple:
     """``(StepCollapse or None, MinStep or None)`` from the solver's step
     record, diagnosed in ``context`` (for the discrete state and modes)."""
-    if stats is None or context is None or not _concrete(stats):
+    if stats is None or context is None or not _concrete(stats.i):
         return None, None
-    s = stats.view()
-    if int(s.n_forced) == 0 and max(int(s.best.n), int(s.run.n)) * WINDOW_STEPS < COLLAPSE_STEPS:
+    from ..backend._jax.ode_solver_impl import BEST_N, N_FORCED, RUN_N
+
+    i = np.asarray(stats.i)
+    if int(i[N_FORCED]) == 0 and max(int(i[BEST_N]), int(i[RUN_N])) * WINDOW_STEPS < COLLAPSE_STEPS:
         return None, None  # nothing to report: a run that succeeds stops here
+    s = stats.view()
     labels = state_labels(system, context)
     f = _flat_rhs(system, context)
 

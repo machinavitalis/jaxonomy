@@ -328,6 +328,8 @@ def _event_bursts(system, stats) -> tuple:
     if stats is None:
         return ()
     count = np.asarray(stats.count)
+    if not count.any():
+        return ()  # no event fired: the common case, without the event lookup
     first, last = np.asarray(stats.first), np.asarray(stats.last)
     events = system.zero_crossing_events.events
     leaves = {leaf.system_id: leaf for leaf in getattr(system, "leaf_systems", None) or [system]}
@@ -470,6 +472,8 @@ def diagnose(
     initial_context: Optional["ContextBase"] = None,
 ) -> Optional[EarlyStop]:
     """Build the early-stop report from the kernel's facts, or ``None``."""
+    if _finished_normally(t_span, facts):
+        return None
     report = _diagnose(system, options, t_span, final_context, facts)
     try:
         collapse, min_step = diagnose_steps(
@@ -513,6 +517,36 @@ def diagnose(
     )
 
 
+def _finished_normally(t_span, facts) -> bool:
+    """Whether the facts leave nothing to report: the run reached its horizon
+    (or stopped at a terminal event) with a finite state, no event fired and
+    its steps neither collapsed nor were forced. Reads only these scalars, so
+    a run that succeeds pays little for the report."""
+    if not _is_concrete(facts["time"]):
+        return True  # traced: nothing to read (as ``_diagnose``)
+    if bool(np.asarray(facts["failed"])) or not bool(np.asarray(facts["finite"])):
+        return False
+    tf = float(t_span[1])
+    if (
+        float(np.asarray(facts["time"])) < tf - 1e-9 * max(1.0, abs(tf))
+        and int(np.asarray(facts["reason"])) != 4
+    ):
+        return False
+    stats = facts.get("event_stats")
+    if stats is not None and np.asarray(stats.count).any():
+        return False
+    steps = facts.get("steps")
+    if steps is not None:
+        from ..backend._jax.ode_solver_impl import (
+            BEST_N, COLLAPSE_STEPS, N_FORCED, RUN_N, WINDOW_STEPS,
+        )
+
+        i = np.asarray(steps.i)
+        if int(i[N_FORCED]) or max(int(i[BEST_N]), int(i[RUN_N])) * WINDOW_STEPS >= COLLAPSE_STEPS:
+            return False
+    return True
+
+
 def _insert(message: str, extra: str) -> str:
     """``extra`` after the specific part of ``message``, before its generic
     hints (``" Also: ..."``)."""
@@ -521,7 +555,8 @@ def _insert(message: str, extra: str) -> str:
 
 
 def _diagnose(system, options, t_span, final_context, facts) -> Optional[EarlyStop]:
-    if not _is_concrete(facts):
+    # The facts come out of one kernel: concrete together or traced together.
+    if not _is_concrete(facts["time"]):
         return None
     t0, tf = float(t_span[0]), float(t_span[1])
     t_end = float(np.asarray(facts["time"]))

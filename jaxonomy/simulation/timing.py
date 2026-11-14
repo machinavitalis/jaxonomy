@@ -134,7 +134,12 @@ class CallClock:
             return None
         t1 = time.time()
         k0, k1 = self._kernel
-        spans = [s for s in _spans() if s[1] > self._t0]
+        # Spans are appended as they end: read back from the newest one.
+        spans = []
+        for s in reversed(_spans()):
+            if s[1] <= self._t0:
+                break
+            spans.append(s)
         return SimulateTimings(
             compile=_covered(spans, self._t0, t1),
             run=(k1 - k0) - _covered(spans, k0, k1),

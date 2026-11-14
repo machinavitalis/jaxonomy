@@ -139,7 +139,10 @@ def track_steps(prev, new, recorder=None, track_forced=False):
     step to it. A no-op for solver states that do not track steps."""
     if getattr(new, "steps", None) is None or getattr(prev, "steps", None) is None:
         return new
-    s = prev.steps
+    # A solver step carries the record through unchanged, so read it from
+    # ``new``: reading ``prev``'s after the step keeps the step loop's input
+    # alive, and XLA copies the record on every step.
+    s = new.steps
     if recorder is not None:
         jax.debug.callback(recorder.update, prev.t, new.t, jnp.asarray(getattr(new, "limit", -1)))
     # Only Dopri5 force-accepts a step at its minimum step size.
@@ -260,11 +263,14 @@ def track_last_finite(prev, new):
     """
     if getattr(new, "y_finite", None) is None or getattr(prev, "y_finite", None) is None:
         return new
+    # The step leaves ``y_finite`` / ``t_finite`` as they were, so ``new``
+    # holds ``prev``'s: reading them from ``prev`` would keep the step loop's
+    # input alive and cost a copy on every step.
     ok = jnp.all(jnp.isfinite(new.y)) & jnp.isfinite(new.t)
     return dataclasses.replace(
         new,
-        y_finite=jnp.where(ok, new.y, prev.y_finite),
-        t_finite=jnp.where(ok, new.t, prev.t_finite).astype(jnp.result_type(prev.t_finite)),
+        y_finite=jnp.where(ok, new.y, new.y_finite),
+        t_finite=jnp.where(ok, new.t, new.t_finite).astype(jnp.result_type(new.t_finite)),
     )
 
 
@@ -414,10 +420,30 @@ class ODESolverImpl(ODESolverBase):
     and a method for computing the initial step size.
     """
 
+    # Whether ``step`` runs the solver's per-step progress check itself. The
+    # simulator turns it off while it runs the step loop a window of steps at
+    # a time and calls ``check_progress`` between windows instead.
+    progress_in_step = True
+
     def _finalize(self):
         self.hmin = self.min_step_size or 0.0
         self.hmax = self.max_step_size or jnp.inf
         self.initialize = self._override_initialize_vjp()
+
+    def check_progress(self, state, boundary_time):
+        """A check of the run's progress, if the solver has one (Dopri5)."""
+        return state
+
+    # Whether ``last_finite`` can recover the last finite state after a step
+    # loop that stops right after its first non-finite step, so the simulator
+    # need not track it on every step (``track_last_finite``).
+    defers_last_finite = False
+
+    def last_finite(self, state, entered_finite):
+        """``state`` with its last finite ``(y, t)`` brought up to date after a
+        step loop that started finite (``entered_finite``) and stopped right
+        after its first non-finite step, if it took one."""
+        raise NotImplementedError
 
     def initialize(self, context: ContextBase, dt: float = None) -> ODESolverImpl:
         # The abstract base class requires an implementation of this method.
