@@ -34,12 +34,19 @@ authoring the returning-booster tutorial series:
 ``chart_coverage`` measures, over a set of runs, the states a state chart
 visited, the transitions it took and the outcomes each of its guards had,
 with :class:`Waiver` records for what is accepted as not covered.
+
+``check_rules`` runs the static checks of a diagram (units, types, shapes,
+algebraic loops, unconnected inputs, dead outputs, naming, custom block
+scripts) as one rule set, before any simulation, and reports every failure at
+the path of the element at fault, with :class:`Waiver` records for the
+failures accepted.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
+import re
 import warnings
 
 import numpy as np
@@ -53,11 +60,17 @@ __all__ = [
     "Waiver",
     "CoverageItem",
     "ChartCoverageReport",
+    "Rule",
+    "RuleFailure",
+    "RuleNotRun",
+    "RuleReport",
+    "DEFAULT_RULES",
     "analyze_saturation",
     "analyze_phase_activity",
     "analyze_control_oscillation",
     "analyze_horizon_completion",
     "chart_coverage",
+    "check_rules",
 ]
 
 
@@ -411,10 +424,12 @@ class Waiver:
 
     Attributes:
         kind: For :func:`chart_coverage`, ``"state"``, ``"transition"`` or
-            ``"decision"``.
-        item: The state's name or the transition's label
+            ``"decision"``; for :func:`check_rules`, a rule id.
+        item: For coverage, the state's name or the transition's label
             (:class:`~jaxonomy.library.state_machine.ChartTransition`; a
-            decision is named by its transition).
+            decision is named by its transition). For a rule, the path of
+            the element at fault; a block's path also covers its ports and,
+            for a subsystem, everything in it.
         reason: Why the item is accepted; required, a report lists it.
     """
 
@@ -839,4 +854,395 @@ def analyze_horizon_completion(
         completion_ratio=ratio,
         warning_triggered=triggered,
         message=msg,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Modelling rules
+# ---------------------------------------------------------------------------
+
+
+class RuleNotRun(Exception):
+    """Raised by a rule's check when the diagram stops it from running (the
+    message says why); :func:`check_rules` lists the rule as not run."""
+
+
+@dataclass(frozen=True)
+class Rule:
+    """A modelling rule.
+
+    Attributes:
+        id: What reports and waivers call it.
+        severity: ``"error"`` or ``"warning"``.
+        description: What the rule asks of a diagram.
+        check: ``check(diagram)`` returns an iterable of ``(path, message)``,
+            one per failure, ``path`` the dot path of the element at fault (a
+            block, or a block's port as ``block.port``); it raises
+            :class:`RuleNotRun` when the diagram stops it from running.
+    """
+
+    id: str
+    severity: str
+    description: str
+    check: Callable
+
+    def __post_init__(self):
+        if self.severity not in ("error", "warning"):
+            raise ValueError(
+                f"Rule {self.id!r}: severity must be 'error' or 'warning', "
+                f"got {self.severity!r}"
+            )
+
+
+@dataclass
+class RuleFailure:
+    """One failure of a rule: the rule, its severity, the element's path, what
+    is wrong, and the reason it is accepted when a waiver covers it."""
+
+    rule: str
+    severity: str
+    path: str
+    message: str
+    waiver: Optional[str] = None
+
+
+@dataclass
+class RuleReport:
+    """Result of :func:`check_rules`.
+
+    Attributes:
+        rules: The ids of the rules run, in order.
+        failures: Every failure, waived ones included, in rule order.
+        not_run: ``{rule id: why}`` for each rule the diagram stopped.
+        unused_waivers: Waivers that covered no failure.
+    """
+
+    rules: list
+    failures: list
+    not_run: dict = field(default_factory=dict)
+    unused_waivers: list = field(default_factory=list)
+
+    @property
+    def open(self) -> list:
+        """Failures no waiver covers."""
+        return [f for f in self.failures if f.waiver is None]
+
+    @property
+    def waived(self) -> list:
+        """Failures a waiver covers, each with its reason."""
+        return [f for f in self.failures if f.waiver is not None]
+
+    @property
+    def passed(self) -> bool:
+        """Every rule ran and every failure is waived."""
+        return not self.open and not self.not_run
+
+    def summary(self) -> str:
+        lines = [
+            f"{len(self.rules)} rules: {len(self.open)} open failure(s), "
+            f"{len(self.waived)} waived, {len(self.not_run)} not run"
+        ]
+        for f in self.open:
+            lines.append(f"  {f.severity.upper()} [{f.rule}] {f.path}: {f.message}")
+        for f in self.waived:
+            lines.append(f"  WAIVED [{f.rule}] {f.path}: {f.message} ({f.waiver})")
+        for rule, why in self.not_run.items():
+            lines.append(f"  not run [{rule}]: {why}")
+        for w in self.unused_waivers:
+            lines.append(f"  waiver [{w.kind}] {w.item!r} covered no failure")
+        return "\n".join(lines)
+
+
+def _diagrams(diagram) -> list:
+    """``diagram`` and every subsystem inside it, outermost first."""
+    from .framework.diagram import Diagram
+
+    found = [diagram]
+    for node in diagram.nodes:
+        if isinstance(node, Diagram):
+            found += _diagrams(node)
+    return found
+
+
+def _systems(diagram) -> list:
+    """Every block and subsystem inside ``diagram``."""
+    return [node for d in _diagrams(diagram) for node in d.nodes]
+
+
+def _port_path(port) -> str:
+    return f"{port.system.name_path_str}.{port.name}"
+
+
+def _located(diagram, name_path, direction=None, index=None) -> str:
+    """The dot path of the block at ``name_path``, and of its port when one
+    is named."""
+    path = ".".join(name_path or [])
+    if index is None or direction not in ("in", "out"):
+        return path
+    for system in _systems(diagram):
+        if list(system.name_path) == list(name_path):
+            ports = system.input_ports if direction == "in" else system.output_ports
+            if 0 <= index < len(ports):
+                return _port_path(ports[index])
+    return path
+
+
+def _check_units(diagram):
+    # The propagation without stamping its result on the ports.
+    from .framework.unit_propagation import _solve_units
+    from .framework.units import UnitMismatchError
+
+    try:
+        _solve_units(diagram)
+    except UnitMismatchError as exc:
+        where = _located(diagram, exc.name_path, exc.port_direction, exc.port_index)
+        return [(where, str(exc.message or exc))]
+    return []
+
+
+def _type_check_errors(diagram) -> list:
+    """What ``create_context(check_types=True)`` collects: every block's
+    ``check_types`` and every port evaluated once. A loop or an open input
+    stops the context it needs."""
+    from .framework.diagram import AlgebraicLoopError
+    from .framework.error import ErrorCollector, InputNotConnectedError, JaxonomyError
+
+    collector = ErrorCollector()
+    try:
+        diagram.create_context(check_types=True, error_collector=collector)
+    except AlgebraicLoopError:
+        raise RuleNotRun(
+            "the diagram has an algebraic loop (rule algebraic_loops), so the "
+            "context the check evaluates cannot be created"
+        ) from None
+    except InputNotConnectedError:
+        raise RuleNotRun(
+            "an input is not connected (rule unconnected_inputs), so the "
+            "context the check evaluates cannot be created"
+        ) from None
+    except JaxonomyError as exc:
+        collector.errors.append(exc)
+    found, seen = [], set()
+    for exc in collector.errors:
+        # the wrapped cause is collected too; keep the error that names a block
+        if not isinstance(exc, JaxonomyError) or isinstance(exc, InputNotConnectedError):
+            continue
+        key = (type(exc), tuple(exc.name_path or ()), str(exc))
+        if key not in seen:
+            seen.add(key)
+            found.append(exc)
+    return found
+
+
+def _is_shape_error(exc) -> bool:
+    """A ``ShapeMismatchError``, or a block whose evaluation failed on
+    incompatible shapes (an array operation's broadcasting error)."""
+    from .framework.error import ShapeMismatchError
+
+    cause = exc.__cause__
+    return isinstance(exc, ShapeMismatchError) or (
+        cause is not None and "shape" in str(cause)
+    )
+
+
+def _check_types(diagram):
+    return [
+        (_located(diagram, exc.name_path, exc.port_direction, exc.port_index), str(exc))
+        for exc in _type_check_errors(diagram)
+        if not _is_shape_error(exc)
+    ]
+
+
+def _check_shapes(diagram):
+    return [
+        (_located(diagram, exc.name_path, exc.port_direction, exc.port_index), str(exc))
+        for exc in _type_check_errors(diagram)
+        if _is_shape_error(exc)
+    ]
+
+
+def _check_algebraic_loops(diagram):
+    from .framework.diagram import AlgebraicLoopError
+
+    found = []
+    for d in _diagrams(diagram):
+        try:
+            d.check_no_algebraic_loops()
+        except AlgebraicLoopError as exc:
+            for loop in exc.loops:
+                ports = [
+                    _located(diagram, i.name_path, i.port_direction, i.port_index)
+                    for i in loop
+                ]
+                found.append((ports[0], "algebraic loop: " + " -> ".join(ports)))
+    return found
+
+
+def _check_unconnected_inputs(diagram):
+    found = []
+    for d in _diagrams(diagram):
+        exported = d.exported_input_ports
+        for node in d.nodes:
+            for port in node.input_ports:
+                if port.locator in d.connection_map or port.is_fixed:
+                    continue
+                if port.locator in exported:
+                    # Driven from outside `d`: checked where `d` sits, unless
+                    # `d` is the root, whose inputs nothing drives.
+                    outer = d.input_ports[exported[port.locator]]
+                    if d.parent is None and not outer.is_fixed:
+                        found.append((
+                            _port_path(port),
+                            f"exported as the input {outer.name!r} of the root "
+                            "diagram, which nothing drives",
+                        ))
+                    continue
+                found.append((_port_path(port), "input is not connected"))
+    return found
+
+
+def _check_dead_outputs(diagram):
+    found = []
+    for d in _diagrams(diagram):
+        used = set(d.connection_map.values()) | set(d.exported_output_ports)
+        for node in d.nodes:
+            for port in node.output_ports:
+                if port.locator not in used:
+                    found.append(
+                        (_port_path(port), "output feeds nothing and is not exported")
+                    )
+    return found
+
+
+def _check_naming(diagram):
+    found = []
+    for system in _systems(diagram):
+        if re.fullmatch(rf"{re.escape(type(system).__name__)}_\d+_", system.name):
+            found.append((
+                system.name_path_str,
+                f"{system.name!r} is the name an unnamed block is given",
+            ))
+    return found
+
+
+# Static parameters of a custom block that are not the script's own.
+_CUSTOM_BLOCK_SETTINGS = frozenset({
+    "dt", "init_script", "user_statements", "finalize_script",
+    "accelerate_with_jax", "time_mode",
+})
+
+
+def _check_scripts(diagram):
+    # The checks a custom block runs at construction with strict=True:
+    # names a script reads that nothing defines (with the empty-inputs hint)
+    # and a dead store that looks like a typo of an output.
+    from .framework.error import BlockParameterError
+    from .library.custom import CustomJaxBlock, _validate_custom_block_signature
+
+    found = []
+    for system in _systems(diagram):
+        if not isinstance(system, CustomJaxBlock):
+            continue
+        static = {k: p.get() for k, p in system.static_parameters.items()}
+        try:
+            _validate_custom_block_signature(
+                system,
+                init_script=static.get("init_script") or "",
+                user_statements=static.get("user_statements") or "",
+                finalize_script=static.get("finalize_script") or "",
+                inputs=list(system.input_names),
+                outputs=list(system.output_names),
+                parameter_names=[
+                    n for n in [*system.dynamic_parameters, *static]
+                    if n not in _CUSTOM_BLOCK_SETTINGS
+                ],
+                has_time_binding=True,
+            )
+        except BlockParameterError as exc:
+            found.append((system.name_path_str, str(exc.message or exc)))
+    return found
+
+
+DEFAULT_RULES = (
+    Rule("units", "error",
+         "units agree through every block that carries them", _check_units),
+    Rule("types", "error",
+         "every block accepts the data types it is given", _check_types),
+    Rule("shapes", "error",
+         "every block accepts the shapes it is given", _check_shapes),
+    Rule("algebraic_loops", "error",
+         "no cycle of direct feedthrough", _check_algebraic_loops),
+    Rule("unconnected_inputs", "error",
+         "every input is driven", _check_unconnected_inputs),
+    Rule("dead_outputs", "warning",
+         "every output feeds something or is exported", _check_dead_outputs),
+    Rule("naming", "warning",
+         "no block keeps the name an unnamed block is given", _check_naming),
+    Rule("scripts", "warning",
+         "custom block scripts read only names they can see and store no "
+         "unread look-alike of an output", _check_scripts),
+)
+"""The built-in rule set, in the order :func:`check_rules` runs it."""
+
+
+def check_rules(
+    diagram,
+    *,
+    rules: Sequence[Rule] = DEFAULT_RULES,
+    waivers: Sequence[Waiver] = (),
+) -> RuleReport:
+    """Check a built diagram against a rule set, before any simulation.
+
+    Every rule runs, whatever the others find, and every failure is reported
+    with the path of the element at fault. The built-in rules
+    (:data:`DEFAULT_RULES`) are the engine's own checks: ``units`` is unit
+    propagation (it stops at its first mismatch, and stamps nothing on the
+    ports), ``types`` and ``shapes`` are ``create_context(check_types=True)``
+    with every error collected, ``algebraic_loops`` is
+    :meth:`~jaxonomy.framework.Diagram.check_no_algebraic_loops` on every
+    level of the diagram, ``scripts`` the strict-mode checks of custom
+    blocks; ``unconnected_inputs``, ``dead_outputs`` and ``naming`` read the
+    connections and names. The type and shape checks need a context, which
+    an algebraic loop or an open input prevents: they are then listed as not
+    run, not as passed.
+
+    Args:
+        diagram: A built diagram.
+        rules: The :class:`Rule` set to run; add rules of one's own with a
+            ``check`` function.
+        waivers: :class:`Waiver` records, ``kind`` a rule id and ``item`` the
+            path of the element (a block's path covers its ports and what is
+            inside it). A waived failure is listed with the reason.
+
+    Returns:
+        A :class:`RuleReport`.
+    """
+    rules = list(rules)
+    ids = [r.id for r in rules]
+    for w in waivers:
+        if w.kind not in ids:
+            raise ValueError(
+                f"check_rules: the waiver of {w.item!r} names no rule {w.kind!r}; "
+                f"the rules are {ids}"
+            )
+    failures, not_run, used = [], {}, set()
+    for rule in rules:
+        try:
+            found = list(rule.check(diagram))
+        except RuleNotRun as exc:
+            not_run[rule.id] = str(exc)
+            continue
+        for path, message in found:
+            reason = None
+            for i, w in enumerate(waivers):
+                if w.kind == rule.id and (path == w.item or path.startswith(w.item + ".")):
+                    reason = w.reason
+                    used.add(i)
+                    break
+            failures.append(RuleFailure(rule.id, rule.severity, path, message, reason))
+    return RuleReport(
+        rules=ids,
+        failures=failures,
+        not_run=not_run,
+        unused_waivers=[w for i, w in enumerate(waivers) if i not in used],
     )

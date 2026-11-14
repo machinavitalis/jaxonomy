@@ -1019,15 +1019,23 @@ class Diagram(SystemBase):
         # the parameter could be used in multiple places.
         self._dynamic_parameters[name] = parameter
 
-    # TODO: move this to context? it can't be called without the context first
-    # being created (which creates the dependency graph)
     def check_no_algebraic_loops(self):
         """Check for algebraic loops in the diagram.
 
         This is a more or less direct port of the Drake method
         DiagramBuilder::ThrowIfAlgebraicLoopExists. Some comments are verbatim
         explanations of the algorithm implemented there.
+
+        Feedthrough is read from each block's dependency graph; a block that
+        has none yet (no context was created) is configured and given one
+        first, as ``create_context`` does.
+
+        Raises:
+            AlgebraicLoopError: naming every loop at this level.
         """
+        for leaf in self.leaf_systems or ():
+            if leaf.dependency_graph is None:
+                leaf.context_factory.create_node_context()
 
         # The nodes in the graph are the input/output ports defined as part of
         # the diagram's internal connections.  Ports that are not internally

@@ -326,10 +326,21 @@ class Gain(FeedthroughBlock):
         dtype (optional, T-038a-followup-other-blocks):
             If set, the block's output is cast to this dtype.  See
             ``LookupTable1d`` for the per-block dtype contract.
+        gain_units (optional):
+            The unit of ``gain``, a :class:`~jaxonomy.framework.units.Unit`
+            or its text (``"N/m"``): unit propagation gives the output
+            ``gain_units * units(u)``. Without it the gain is a pure number
+            (or takes the unit the diagram fixes; see
+            ``propagate_diagram_units``).
     """
 
     @parameters(dynamic=["gain"])
-    def __init__(self, gain, *args, dtype=None, **kwargs):
+    def __init__(self, gain, *args, dtype=None, gain_units=None, **kwargs):
+        if isinstance(gain_units, str):
+            from ..framework.units import parse_unit
+
+            gain_units = parse_unit(gain_units)
+        self.gain_units = gain_units
         # T-038a-followup-other-blocks: dtype is stored outside the
         # @parameters dynamic list so it does not round-trip through
         # model JSON or get JAX-traced.
