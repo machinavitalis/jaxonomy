@@ -858,8 +858,9 @@ def tune_gain_schedule(
     from ``input_port`` to ``output_port`` at each trim
     (:func:`~jaxonomy.linearize`, vmapped over the trims), and an
     :class:`AutoTuner` with the given peaks designs the PID on each linear
-    model, starting from the previous point's gains. Each design is checked
-    with :func:`~jaxonomy.library.loop_margins` on its own point's loop.
+    model, each from ``pid_gains_0`` (so a point's design does not depend
+    on the others). Each design is checked with
+    :func:`~jaxonomy.library.loop_margins` on its own point's loop.
 
     Args:
         plant: The plant, a system with ``input_port`` (the command) and
@@ -909,14 +910,13 @@ def tune_gain_schedule(
         plants = jax.vmap(lin)(trims.x, trims.u)
 
     gains, results, margins = [], [], []
-    start = list(pid_gains_0)
     for i in range(points.size):
         model = LTISystem(
             *[np.asarray(M)[i] for M in (plants.A, plants.B, plants.C, plants.D)],
             name="plant",
         )
         tuner = AutoTuner(
-            model, n=n, sim_time=sim_time, metric=metric, pid_gains_0=start,
+            model, n=n, sim_time=sim_time, metric=metric, pid_gains_0=list(pid_gains_0),
             pid_gains_upper_bounds=pid_gains_upper_bounds, Ms=Ms, Mt=Mt,
             method=method,
         )
@@ -925,7 +925,6 @@ def tune_gain_schedule(
         gains.append(g)
         results.append(res)
         margins.append(loop_margins(tuner._loop(g)))
-        start = list(g)
     return GainSchedule(
         points=points, gains=np.stack(gains), trims=trims, plants=plants,
         results=tuple(results), margins=tuple(margins), Ms=float(Ms), Mt=float(Mt),
