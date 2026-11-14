@@ -55,7 +55,7 @@ from .provenance import (
     ResultsWithProvenance,
     verify_manifest,
 )
-from .sliding_mode import SlidingMode
+from .sliding_mode import SlidingMode, SlidingModeWarning
 from .step_sizes import MinStep, StepCollapse, StepSizeProfile, step_size_profile
 from .seeding import (
     derive_block_seed,
@@ -114,6 +114,7 @@ __all__ = [
     "SimulationResults",
     "simulate",
     "SlidingMode",
+    "SlidingModeWarning",
     "MinStep",
     "StepCollapse",
     "StepSizeProfile",

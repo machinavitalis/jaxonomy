@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-"""Sliding motion of a chattering switch (``SimulatorOptions(sliding_mode=True)``).
+"""Sliding motion of a chattering switch (``SimulatorOptions.sliding_mode``).
 
 A relay-type switch (a block whose two zero-crossing transitions only change
 its mode, A to B and back) in a feedback loop with no hysteresis chatters:
@@ -17,11 +17,25 @@ where ``s'_M`` is the rate of change of ``s`` along ``f_M`` (Filippov,
 equivalent control gives the same motion when the switch acts linearly).
 ``lam`` is the fraction of time the switch spends in mode B.
 
-With the option on, a switch starts sliding when it switches at a point where
-its two transitions share the surface (no hysteresis: the reverse guard is
-within what the state travels in ``SimulatorOptions.zeno_tolerance`` seconds)
-and both vector fields point at it (``s'_A > 0 > s'_B``, Filippov's test for
-sliding as opposed to crossing). The simulator then integrates the sliding
+A switch starts sliding when it switches at a point where its two
+transitions share the surface (no hysteresis: the reverse guard is within what
+the state travels in ``SimulatorOptions.zeno_tolerance`` seconds) and both
+vector fields point at it (``s'_A > 0 > s'_B``, Filippov's test for sliding as
+opposed to crossing).
+
+``sliding_mode="chattering"`` engages a switch only once it has also been
+found chattering there: ``CHATTER_SWITCHES`` switchings in a row, each less
+than ``zeno_tolerance`` seconds after the one before; the run then warns
+(:class:`SlidingModeWarning`) with the block, the time and the switchings
+before it engaged. The default, ``sliding_mode=None``, runs without the
+sliding motion, which costs nothing, and when the run's early-stop diagnosis
+names a relay-type switch that chattered (its events consumed the major steps,
+or its switching was dropped or frozen), ``simulate`` runs it again with
+``"chattering"`` and returns that run: up to the switch's engagement the two
+are the same, from then on the answer is the sliding solution. (Not under an
+outer ``jit`` or ``vmap``, where the diagnosis is not available, nor in
+``simulate_batch``.) ``sliding_mode=True`` engages at the first such
+switching; ``sliding_mode=False`` keeps every switching event. The simulator then integrates the sliding
 motion with the switch's own events masked, and releases the switch when
 ``lam`` leaves ``[0, 1]`` (localized on the step's dense output, as an event
 is) or when the state is off the surface by more than it travels in
@@ -46,7 +60,23 @@ import jax.numpy as jnp
 if TYPE_CHECKING:
     from ..framework import SystemBase
 
-__all__ = ["SlidingMode", "SlidingModes", "find_switch_pairs", "make_sliding_modes"]
+__all__ = [
+    "CHATTER_SWITCHES",
+    "SlidingMode",
+    "SlidingModeWarning",
+    "SlidingModes",
+    "find_switch_pairs",
+    "make_sliding_modes",
+]
+
+# Switchings in a row, each within ``zeno_tolerance`` of the one before, that
+# find a switch chattering (``sliding_mode=None``).
+CHATTER_SWITCHES = 4
+
+
+class SlidingModeWarning(UserWarning):
+    """A chattering switch was held on its switching surface by default:
+    from then on the run follows the sliding solution, not the switching."""
 
 _DIRECTIONS = ("negative_then_non_negative", "positive_then_non_positive")
 
@@ -66,6 +96,10 @@ class SlidingMode:
         entries: how many times it started sliding.
         duty: the fraction of time in mode ``B`` (Filippov's ``lam``) when it
             was last evaluated: a zero-hysteresis relay's average duty cycle.
+        chattering: whether it was found chattering first (the default,
+            ``sliding_mode=None``, or ``"chattering"``) rather than engaged at
+            its first switching (``sliding_mode=True``).
+        switchings: how many times it switched before it first slid.
     """
 
     block: str
@@ -75,6 +109,8 @@ class SlidingMode:
     duration: float
     entries: int
     duty: float
+    chattering: bool = False
+    switchings: int = 0
 
 
 class SwitchPair(NamedTuple):
@@ -109,6 +145,10 @@ class SlidingState(NamedTuple):
     entries: Any  # int32[P]
     duration: Any  # float[P], total time spent sliding
     duty: Any  # float[P], lam at the last evaluation
+    last_switch: Any  # float[P], time of the last switching (-inf if none)
+    rapid: Any  # int32[P], switchings in a row within the chatter window
+    switches: Any  # int32[P], switchings so far
+    before: Any  # int32[P], switchings before it first slid (-1 if never)
 
 
 def _leaves(system):
@@ -151,10 +191,46 @@ def find_switch_pairs(system: "SystemBase") -> tuple:
     return tuple(pairs)
 
 
+def chattered(system, options, t_span, final_context, facts, initial_context=None) -> bool:
+    """Whether a run without the sliding motion (``sliding_mode=None``) had a
+    relay-type switch chatter: its early-stop diagnosis names a switch whose
+    events consumed the major steps or whose switching was dropped or frozen.
+    ``False`` when the facts are traced (under ``jit`` or ``vmap``)."""
+    from .early_stop import diagnose
+
+    if (
+        getattr(options, "enable_autodiff", False)
+        or getattr(options, "math_backend", "jax") != "jax"
+        or not getattr(options, "enable_tracing", True)
+    ):
+        return False  # where the sliding motion cannot be followed
+    try:
+        report = diagnose(system, options, t_span, final_context, facts,
+                          initial_context=initial_context)
+        if report is None or report.reason not in ("max_major_steps", "switching"):
+            return False  # a run that went well returns here, cheaply
+        pairs = find_switch_pairs(system)
+    except Exception:
+        return False
+    return bool({p.block for p in pairs} & set(report.blocks))
+
+
 def make_sliding_modes(system, options) -> Optional["SlidingModes"]:
     """The sliding-mode treatment ``options`` asks for, or ``None``."""
-    if not getattr(options, "sliding_mode", False):
-        return None
+    mode = getattr(options, "sliding_mode", None)
+    if mode is None or mode is False:
+        return None  # the default runs without it, and again if a switch chattered
+    if mode == "chattering":
+        sliding = SlidingModes(
+            system, getattr(options, "zeno_tolerance", 1e-6), options.rtol,
+            options.atol, chattering=True,
+        )
+        return sliding if sliding.pairs else None
+    if mode is not True:
+        raise ValueError(
+            "SimulatorOptions(sliding_mode=...) takes None (the default), True, "
+            f"False or 'chattering'; got {mode!r}."
+        )
     if getattr(options, "enable_autodiff", False):
         raise ValueError(
             "SimulatorOptions(sliding_mode=True) does not support "
@@ -180,9 +256,12 @@ class SlidingModes:
     """The sliding-mode treatment for one simulator: static switch data and
     the traced functions the major- and minor-step loops call."""
 
-    def __init__(self, system: "SystemBase", window: float, rtol=1e-6, atol=1e-8):
+    def __init__(self, system: "SystemBase", window: float, rtol=1e-6, atol=1e-8,
+                 chattering: bool = False):
         self.system = system
         self.window = float(window)
+        # Engage only a switch found chattering (``sliding_mode=None``).
+        self.chattering = bool(chattering)
         self.rtol, self.atol = float(rtol), float(atol)
         self.pairs = find_switch_pairs(system)
         events = system.zero_crossing_events.events
@@ -212,6 +291,10 @@ class SlidingModes:
             entries=jnp.zeros((n,), dtype=jnp.int32),
             duration=jnp.zeros((n,)),
             duty=jnp.full((n,), jnp.nan),
+            last_switch=jnp.full((n,), -jnp.inf),
+            rapid=jnp.zeros((n,), dtype=jnp.int32),
+            switches=jnp.zeros((n,), dtype=jnp.int32),
+            before=jnp.full((n,), -1, dtype=jnp.int32),
         )
 
     # -- the Filippov weight ------------------------------------------------
@@ -389,9 +472,20 @@ class SlidingModes:
         active = state.active
         duration = state.duration + jnp.where(active, t_end - t_start, 0.0)
         entered, entries, duty = state.entered, state.entries, state.duty
+        last_switch, rapid, switches, before = (
+            state.last_switch, state.rapid, state.switches, state.before,
+        )
         fired = jnp.asarray(fired, dtype=jnp.bool_)
         for p, pair in enumerate(self.pairs):
             switched = (fired[pair.i_ab] | fired[pair.i_ba]) & ~active[p]
+            # Chattering: switchings in a row, each within the window of the
+            # one before.
+            close = (t_end - last_switch[p]) <= self.window
+            rapid = rapid.at[p].set(
+                jnp.where(switched, jnp.where(close, rapid[p] + 1, 1), rapid[p])
+            )
+            switches = switches.at[p].add(switched.astype(switches.dtype))
+            last_switch = last_switch.at[p].set(jnp.where(switched, t_end, last_switch[p]))
 
             def evaluate(_, pair=pair):
                 w = self._weight(func, unravel, y, t_end, context, pair)
@@ -401,16 +495,27 @@ class SlidingModes:
                 shared = jnp.abs(w.s - s_ba) <= w.near
                 return w.lam, self._stays(w.holds, w.s, w.near) & shared
 
+            # By default the test runs only for a switch found chattering,
+            # so a switch that merely switches costs no evaluation.
+            candidate = switched
+            if self.chattering:
+                candidate = candidate & (rapid[p] >= CHATTER_SWITCHES)
             nan = jnp.asarray(jnp.nan, dtype=y.dtype)
             lam, ok = jax.lax.cond(
-                switched, evaluate, lambda _: (nan, jnp.asarray(False)), None
+                candidate, evaluate, lambda _: (nan, jnp.asarray(False)), None
             )
-            enter = switched & ok
+            enter = candidate & ok
+            before = before.at[p].set(
+                jnp.where(enter & (before[p] < 0), switches[p], before[p])
+            )
             active = active.at[p].set(active[p] | enter)
             entered = entered.at[p].set(jnp.where(enter, jnp.minimum(entered[p], t_end), entered[p]))
             entries = entries.at[p].add(enter.astype(entries.dtype))
             duty = duty.at[p].set(jnp.where(enter, jnp.clip(lam, 0.0, 1.0), duty[p]))
-        return SlidingState(active, entered, state.left, entries, duration, duty)
+        return SlidingState(
+            active, entered, state.left, entries, duration, duty,
+            last_switch, rapid, switches, before,
+        )
 
     # -- after the run ---------------------------------------------------------
 
@@ -436,6 +541,39 @@ class SlidingModes:
                     duration=duration,
                     entries=int(s.entries[p]),
                     duty=float(s.duty[p]),
+                    chattering=self.chattering,
+                    switchings=max(int(s.before[p]), 0),
                 )
             )
         return tuple(out)
+
+    def warn(self, records, options, stacklevel=3) -> None:
+        """One :class:`SlidingModeWarning` for the switches the default
+        engaged: the block, when, the switchings before, and what the answer
+        is from then on."""
+        engaged = [r for r in records if r.chattering]
+        if not engaged:
+            return
+        import warnings
+
+        parts = []
+        for r in engaged:
+            a, b = r.modes
+            parts.append(
+                f"{r.block} chattered between {a} and {b} ({r.switchings} "
+                f"switchings, the last {CHATTER_SWITCHES} less than "
+                f"zeno_tolerance={self.window:g} s apart) and was held on its "
+                f"switching surface from t = {r.start:.8g} s"
+                + (f" to t = {r.end:.8g} s" if r.end is not None else "")
+                + f", where it spends a fraction {r.duty:.3g} of the time in {b}"
+            )
+        warnings.warn(
+            "Sliding mode: " + "; ".join(parts) + ". From then on the answer is "
+            "the sliding solution (Filippov's average of the two modes), not "
+            "the switching, and the switch's own events do not fire while it "
+            "slides; results.sliding lists it. Set SimulatorOptions("
+            "sliding_mode=False) to keep the switching instead, or give the "
+            "switch hysteresis.",
+            SlidingModeWarning,
+            stacklevel=stacklevel,
+        )

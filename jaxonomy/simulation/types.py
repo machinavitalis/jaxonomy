@@ -565,9 +565,16 @@ class SimulatorOptions:
     # vector fields that keeps the guard at zero. A switch slides from a
     # switching where both fields point at its surface and its two guards
     # share it (no hysteresis), and is released when that stops holding.
-    # Each switch that slid is listed on ``SimulationResults.sliding``. See
+    # ``"chattering"`` engages a switch only once it is found chattering
+    # there (``sliding_mode.CHATTER_SWITCHES`` switchings in a row less than
+    # ``zeno_tolerance`` apart) and warns (``SlidingModeWarning``). ``None``
+    # (the default) runs without the sliding motion and, if a switch
+    # chattered, runs again as ``"chattering"`` (``simulate`` only, not
+    # under an outer jit / vmap). ``True`` engages at a switch's first such
+    # switching; ``False`` keeps every switching event. Each switch that slid
+    # is listed on ``SimulationResults.sliding``. See
     # :mod:`jaxonomy.simulation.sliding_mode`. Not with ``enable_autodiff``.
-    sliding_mode: bool = False
+    sliding_mode: Optional[Any] = None
 
     # Record every accepted ODE step (start time, length, the state whose error
     # estimate limited it) on ``SimulationResults.step_sizes``, a

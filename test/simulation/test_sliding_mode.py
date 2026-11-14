@@ -77,21 +77,55 @@ def test_relay_thermostat_slides_at_its_set_point_to_the_horizon(method, band):
     assert rec.duty == pytest.approx(0.2, abs=band)
 
 
-def test_default_chattering_run_stops_and_names_the_sliding_option():
+@pytest.mark.parametrize("method, band", [("dopri5", 1e-6), ("bdf", 1e-4)])
+def test_default_holds_a_chattering_switch_and_reports_it(method, band):
+    """By default a switch found chattering slides from then on: the run
+    reaches its horizon at the set point, with a bounded number of events,
+    and one warning names the block, the time and the switchings before."""
+    from jaxonomy.simulation import SlidingModeWarning
+    from jaxonomy.simulation.sliding_mode import CHATTER_SWITCHES
+
     d, T = _thermostat()
-    res, stops = _run(d, T)
-    assert res.time[-1] < 5.0  # the default behaviour is unchanged
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = jaxonomy.simulate(
+            d, d.create_context(), (0.0, 60.0),
+            options=SimulatorOptions(ode_solver_method=method, record_event_times=True),
+            recorded_signals={"T": T.output_ports[0]},
+        )
+    t, temp = np.asarray(res.time), np.asarray(res.outputs["T"])
+    assert t[-1] == 60.0 and res.early_stop is None
+    assert np.max(np.abs(temp[t >= 4.06] - 20.0)) < band
+    (rec,) = res.sliding
+    assert rec.chattering and rec.block == "thermostat"
+    assert rec.switchings == CHATTER_SWITCHES
+    assert rec.start == pytest.approx(4.0546, abs=1e-3)
+    assert rec.duty == pytest.approx(0.2, abs=band)
+    # Every switching that fired is a counted one: no event was dropped.
+    fired = sum(len(v) for v in res.event_times.values())
+    assert fired <= CHATTER_SWITCHES + 1
+    (warning,) = [w for w in caught if issubclass(w.category, SlidingModeWarning)]
+    msg = str(warning.message)
+    assert "thermostat" in msg and "4.0546" in msg and f"{CHATTER_SWITCHES} switchings" in msg
+    assert "sliding solution" in msg and "sliding_mode=False" in msg
+    assert not [w for w in caught if issubclass(w.category, EarlyStopWarning)]
+
+
+def test_without_sliding_the_chattering_run_stops_and_names_the_default():
+    d, T = _thermostat()
+    res, stops = _run(d, T, sliding_mode=False)
+    assert res.time[-1] < 5.0
     assert res.sliding is None
     assert len(stops) == 1
-    assert "SimulatorOptions(sliding_mode=True)" in str(stops[0].message)
+    assert "sliding_mode=...) at its default" in str(stops[0].message)
     assert res.early_stop.reason == "max_major_steps"
 
 
 def test_frozen_switch_report_names_the_sliding_option():
     d, T = _thermostat()
-    res, stops = _run(d, T, zeno_protection_enabled=True)
+    res, stops = _run(d, T, zeno_protection_enabled=True, sliding_mode=False)
     assert res.early_stop.reason == "switching"
-    assert "SimulatorOptions(sliding_mode=True)" in res.early_stop.message
+    assert "sliding_mode=...) at its default" in res.early_stop.message
 
 
 def test_sliding_switch_is_released_when_its_set_point_steps():
@@ -157,3 +191,33 @@ def test_sliding_mode_refuses_reverse_mode_autodiff():
             options=SimulatorOptions(sliding_mode=True, enable_autodiff=True,
                                      max_major_steps=100),
         )
+
+
+def test_default_runs_a_switch_that_does_not_chatter_without_the_sliding_motion():
+    """A relay with hysteresis never chatters: the default run is the plain
+    one, with no sliding record and no warning."""
+    from jaxonomy.simulation import SlidingModeWarning
+
+    d, T = _thermostat(hysteresis=0.5)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = jaxonomy.simulate(
+            d, d.create_context(), (0.0, 60.0),
+            options=SimulatorOptions(max_major_steps=2000),
+            recorded_signals={"T": T.output_ports[0]},
+        )
+    plain = jaxonomy.simulate(
+        d, d.create_context(), (0.0, 60.0),
+        options=SimulatorOptions(max_major_steps=2000, sliding_mode=False),
+        recorded_signals={"T": T.output_ports[0]},
+    )
+    assert res.sliding is None and res.early_stop is None
+    assert not [w for w in caught if issubclass(w.category, SlidingModeWarning)]
+    np.testing.assert_array_equal(np.asarray(res.outputs["T"]), np.asarray(plain.outputs["T"]))
+
+
+def test_sliding_mode_refuses_an_unknown_value():
+    d, T = _thermostat()
+    with pytest.raises(ValueError, match="sliding_mode"):
+        jaxonomy.simulate(d, d.create_context(), (0.0, 1.0),
+                          options=SimulatorOptions(sliding_mode="always"))

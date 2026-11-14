@@ -374,9 +374,9 @@ def _remedy(cause: str) -> str:
     if cause == "chattering":
         return (
             "Model the switch with a zero-crossing event (a Relay, or "
-            "declare_zero_crossing), which SimulatorOptions(sliding_mode=True) "
-            "can then hold on its switching surface, or smooth it (e.g. "
-            "tanh(v / eps) for sign(v))."
+            "declare_zero_crossing), which the simulator then holds on its "
+            "switching surface once it chatters (SimulatorOptions.sliding_mode), "
+            "or smooth it (e.g. tanh(v / eps) for sign(v))."
         )
     return (
         "Declare a zero-crossing event at the switch (declare_zero_crossing) "

@@ -270,9 +270,11 @@ def _thermostat():
 
 
 def test_chattering_relay_is_reported_with_count_and_window():
+    """With its switching kept (``sliding_mode=False``)."""
     d, T = _thermostat()
     results, reports = _simulate(
         d, d.create_context(), (0.0, 60.0),
+        options=SimulatorOptions(sliding_mode=False),
         recorded_signals={"T": T.output_ports[0]},
     )
     assert len(reports) == 1
@@ -293,7 +295,7 @@ def test_relay_switching_dropped_is_reported():
     d, T = _thermostat()
     results, reports = _simulate(
         d, d.create_context(), (0.0, 60.0),
-        options=SimulatorOptions(max_major_steps=1000),
+        options=SimulatorOptions(max_major_steps=1000, sliding_mode=False),
         recorded_signals={"T": T.output_ports[0]},
     )
     assert float(results.context.time) == pytest.approx(60.0)
@@ -310,7 +312,7 @@ def test_relay_switching_frozen_by_zeno_protection_is_reported():
     d, T = _thermostat()
     results, reports = _simulate(
         d, d.create_context(), (0.0, 60.0),
-        options=SimulatorOptions(zeno_protection_enabled=True),
+        options=SimulatorOptions(zeno_protection_enabled=True, sliding_mode=False),
         recorded_signals={"T": T.output_ports[0]},
     )
     assert len(reports) == 1

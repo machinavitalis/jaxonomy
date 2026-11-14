@@ -67,7 +67,7 @@ from .results_recorder import (
     fixed_results_grid_spec,
 )
 from .early_stop import EventStats, report_early_stop, stop_facts
-from .sliding_mode import make_sliding_modes
+from .sliding_mode import chattered, make_sliding_modes
 from .step_sizes import StepSizeRecorder, state_labels
 from ..backend._jax.ode_solver_impl import (
     close_window, keep_steps, place_failure, track_last_finite, track_steps,
@@ -1078,6 +1078,13 @@ def simulate(
     if t_span is None:
         raise TypeError("simulate() missing required argument: 't_span'")
 
+    # As called, for a run again with a chattering switch held on its
+    # switching surface (``sliding_mode=None``, below).
+    as_called = dict(
+        context=context, options=options, results_options=results_options,
+        recorded_signals=recorded_signals, postprocess=postprocess,
+        flatten=flatten, seed=seed, require_seed=require_seed,
+    )
     options = _check_options(system, options, t_span, recorded_signals)
 
     import warnings
@@ -1447,6 +1454,17 @@ def simulate(
     # non-finite, a major-step budget that ran out, or a switching frozen or
     # dropped on the way. Host-side, once, from facts the kernel returned
     # (skipped when traced, e.g. under an outer jit or vmap).
+    if options.sliding_mode is None and chattered(
+        system, options, t_span, final_context, stop, initial_context=context
+    ):
+        # The default: a run in which a relay-type switch chattered is run
+        # again, the switch held on its switching surface once it is found
+        # chattering; up to that point the two runs are the same.
+        again = dict(as_called)
+        again["options"] = dataclasses.replace(
+            again["options"] or SimulatorOptions(), sliding_mode="chattering"
+        )
+        return simulate(system, t_span=t_span, **again)
     early_stop = report_early_stop(
         system, options, t_span, final_context, stop, initial_context=context
     )
@@ -1455,6 +1473,8 @@ def simulate(
         if getattr(sim, "_step_recorder", None) is not None else None
     )
     sliding = sim._sliding.records(stop.get("sliding")) if sim._sliding else None
+    if sliding:
+        sim._sliding.warn(sliding, options, stacklevel=4)
     if sliding is None and getattr(options, "sliding_mode", False):
         sliding = ()
 

@@ -445,12 +445,12 @@ def _slid_blocks(system, facts) -> set:
 
 def _remedy(system, options, bursts) -> str:
     tips = []
-    if not getattr(options, "sliding_mode", False) and any(
+    if getattr(options, "sliding_mode", None) is False and any(
         b.block in _switch_blocks(system) for b in bursts
     ):
         tips.append(
-            "set SimulatorOptions(sliding_mode=True) (the switch then follows "
-            "the sliding motion its switching averages to)"
+            "leave SimulatorOptions(sliding_mode=...) at its default, None (the "
+            "switch then follows the sliding motion its switching averages to)"
         )
     if any(_is_relay(system, b.block) for b in bursts):
         tips.append(
@@ -664,12 +664,12 @@ def _diagnose(system, options, t_span, final_context, facts) -> Optional[EarlySt
                     " A zero-hysteresis relay in a feedback loop chatters; give "
                     "it hysteresis (on_threshold above off_threshold)."
                 )
-            if not getattr(options, "sliding_mode", False) and (
+            if getattr(options, "sliding_mode", None) is False and (
                 set(blocks) & _switch_blocks(system)
             ):
                 msg += (
                     " To follow the sliding motion the switching averages to, "
-                    "set SimulatorOptions(sliding_mode=True)."
+                    "leave SimulatorOptions(sliding_mode=...) at its default, None."
                 )
             return EarlyStop(
                 "switching", last, tf, blocks, events=bursts, message=msg
