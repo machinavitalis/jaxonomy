@@ -900,6 +900,15 @@ class SimulationResults(NamedTuple):
         Falls back to ``self.time`` when ``per_signal_times`` is None
         or does not contain ``signal`` — matching the legacy behaviour
         where all recorded signals share one timeline.
+
+        With ``SimulatorOptions(per_signal_timestamps=True,
+        per_signal_timestamps_mode="ticks")`` each signal of a port declared
+        with a ``period`` (a discrete filter's outputs, a ``ZeroOrderHold``)
+        is recorded once per tick, after its update, at the tick's own time,
+        and this is its tick times; other signals are recorded at every
+        step. Each signal's record holds at most ``buffer_length`` entries
+        and keeps its first ones when full: size ``buffer_length`` for the
+        signal with the most rows (``T / dt + 1`` for a sampled one).
         """
         if self.per_signal_times is not None and signal in self.per_signal_times:
             return self.per_signal_times[signal]

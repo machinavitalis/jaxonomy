@@ -388,8 +388,10 @@ class Sensor(LeafSystem):
     step. Each measurement is delivered ``latency`` seconds after it is taken
     and held until the next one. A sample is lost with probability
     ``dropout_probability``: the output then holds the last measurement
-    delivered and ``valid`` is False, which a Kalman filter's validity input
-    takes as is.
+    delivered and ``valid`` is False. ``valid`` is held between ticks like
+    ``y``, so a Kalman filter's validity input takes it as is only at the
+    sensor's own rate; a filter that samples faster reads the same
+    measurement as valid on every one of its ticks until the next arrives.
 
     The three noise figures are the coefficients of IEEE Std 952-1997
     (Annex C), in the units of the measured quantity ("units" below). At rest

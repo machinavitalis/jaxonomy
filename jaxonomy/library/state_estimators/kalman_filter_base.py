@@ -156,14 +156,14 @@ class KalmanFilterBase(LeafSystem, ABC):
         ) and not self._reports_innovation:
             raise ValueError(
                 f"{type(self).__name__} reports neither an innovation nor a "
-                "state covariance; use KalmanFilter, ExtendedKalmanFilter or "
-                "UnscentedKalmanFilter for these outputs"
+                "state covariance; use KalmanFilter, ExtendedKalmanFilter, "
+                "UnscentedKalmanFilter or AugmentedStateEKF for these outputs"
             )
         if enable_validity and not self._reports_innovation:
             raise ValueError(
                 f"{type(self).__name__} cannot leave a measurement out of an "
-                "update; use KalmanFilter, ExtendedKalmanFilter or "
-                "UnscentedKalmanFilter for a validity input"
+                "update; use KalmanFilter, ExtendedKalmanFilter, "
+                "UnscentedKalmanFilter or AugmentedStateEKF for a validity input"
             )
 
         self.dt = dt
