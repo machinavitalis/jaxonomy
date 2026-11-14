@@ -243,3 +243,16 @@ def test_a_delay_off_the_loop_or_inside_an_inner_loop_is_left_to_the_caller():
         inner = jaxonomy.linearize(d, d.create_context(), open_at=d["k_inner"].output_ports[0])
     assert outer.delay == 0.0 and "delay" in outer.delays
     assert inner.delay == pytest.approx(0.01)
+
+
+def test_openings_read_an_inner_loop_with_the_outer_loops_open():
+    """With the speed loop also opened (held at its trim value), the inner
+    loop's transfer is the one a cascade is designed on: 8/(s + 2) alone."""
+    d = _cascade()
+    ctx = d.create_context()
+    w = np.logspace(-1, 2, 30)
+    inner = jaxonomy.linearize(
+        d, ctx, open_at=d["k_inner"].output_ports[0], openings=[d["k_outer"].output_ports[0]]
+    )
+    np.testing.assert_allclose(_response(inner, w), 8.0 / (1j * w + 2.0), rtol=1e-9)
+    assert not d["e_inner"].input_ports[0].is_fixed

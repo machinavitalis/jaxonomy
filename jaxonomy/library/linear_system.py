@@ -667,6 +667,7 @@ def linearize(
     input_value=None,
     discrete_blocks: str = "hold",
     open_at=None,
+    openings=(),
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
 
@@ -679,7 +680,10 @@ def linearize(
     ``base_context``, the trim of the closed loop, with the injected input
     at the signal's value there, so the opened loop stays at that trim; no
     second diagram is built. ``input_port``, ``output_port`` and
-    ``input_value`` do not apply.
+    ``input_value`` do not apply. ``openings`` (more output ports) opens
+    other loops at the same time: the inputs each of those signals feeds are
+    held at its value at the trim, so a cascade's inner loop is read with
+    the loops outside it open, as it is designed.
 
     ``input_value`` is the input at the operating point; by default, what
     ``input_port`` evaluates to in ``base_context``.  Passing it (e.g. the
@@ -731,8 +735,14 @@ def linearize(
                 "linearize(): discrete_blocks must be 'hold' or 'tustin'; got "
                 f"{discrete_blocks!r}."
             )
-        with _restore_input_ports(system):
+        with _restore_input_ports(system), contextlib.ExitStack() as held:
             opened = _OpenedLoop(system, open_at)
+            others = [_OpenedLoop(system, sig) for sig in openings]
+            # Each other loop is held open at its signal's value at the trim.
+            values = [other.eval(base_context) for other in others]
+            for other, value in zip(others, values):
+                held.enter_context(other.fixed(value))
+            opened.cuts = tuple(other.source for other in others)
             T = _linearize(
                 system, base_context, opened, opened.measured, pade_order,
                 None, discrete_blocks, opened=opened,
@@ -805,6 +815,7 @@ class _OpenedLoop:
         self.system = signal.system
         self.name = signal.name
         self.label = label
+        self.cuts = ()  # the other loops opened with it (``openings``)
 
     def eval(self, context):
         return self.measured.eval(context)
@@ -820,12 +831,12 @@ class _OpenedLoop:
                 port.unfix()
 
 
-def _series_delay(system, passed, base_context, entry, exit_id, connections, cut=None):
+def _series_delay(system, passed, base_context, entry, exit_id, connections, cuts=()):
     """The sum of the TransportDelay blocks in ``passed`` when each lies on
     every path from the ``entry`` leaves to the ``exit_id`` leaf and on no
     cycle (so their delays factor out of the transfer), else ``0.0``.
-    ``cut`` drops the connections out of that output locator (an opened
-    loop)."""
+    ``cuts`` drops the connections out of those output locators (opened
+    loops)."""
     from .dynamics import TransportDelay
 
     delays = [b for b in passed if isinstance(b, TransportDelay)]
@@ -833,7 +844,7 @@ def _series_delay(system, passed, base_context, entry, exit_id, connections, cut
         return 0.0
     edges = {}
     for (in_sys, _), (out_sys, j) in connections:
-        if cut is not None and out_sys is cut[0] and j == cut[1]:
+        if any(out_sys is c[0] and j == c[1] for c in cuts):
             continue
         edges.setdefault(out_sys.system_id, set()).add(in_sys.system_id)
 
@@ -1029,11 +1040,12 @@ def _linearize(
 
         if opened is not None:
             entry = {p.system.system_id for p in opened.consumers}
-            exit_id, connections, cut = (
-                opened.source[0].system_id, opened.connections, opened.source,
+            exit_id, connections, cuts = (
+                opened.source[0].system_id, opened.connections,
+                (opened.source, *opened.cuts),
             )
         elif isinstance(system, Diagram):
-            connections, cut = leaf_connections(system), None
+            connections, cuts = leaf_connections(system), ()
             if input_port.system is system:
                 entry = {
                     leaf.system_id
@@ -1047,7 +1059,7 @@ def _linearize(
             entry = None
         if entry is not None:
             delay = _series_delay(
-                system, passed, base_context, entry, exit_id, connections, cut
+                system, passed, base_context, entry, exit_id, connections, cuts
             )
 
     return LinearizedSystem(
