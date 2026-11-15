@@ -25,6 +25,9 @@ diagram, held under `submodels` and referenced by the node's uuid as a
 `for_continuous_plant` (`ExtendedKalmanFilter`, `UnscentedKalmanFilter`) is
 written the same way, its plant as the sub-diagram and the arguments it was
 built from as the node's parameters.
+
+A `TruthTable`'s rows are written as JSON text in its `rows` parameter, which
+the loader parses with `json` and never evaluates.
 """
 
 import dataclasses
@@ -77,6 +80,7 @@ from jaxonomy.library import (
     StateMachine,
     TransferFunction,
     TransferFunctionDiscrete,
+    TruthTable,
     VideoSink,
 )
 
@@ -128,6 +132,10 @@ class ContainerExportError(Exception):
 class PlantExportError(Exception):
     """A nonlinear Kalman filter was built from Python functions, not from a
     plant diagram and literal noise arrays."""
+
+
+class TruthTableExportError(Exception):
+    """A TruthTable row output or its default output is a Python callable."""
 
 
 def _derive_uuid(*path: str) -> str:
@@ -214,6 +222,34 @@ def _ros2_port_parameters(block) -> dict[str, dict[str, Parameter]]:
     }
 
 
+def _truth_table_parameters(block: TruthTable) -> dict[str, Parameter]:
+    """The rows as JSON text, one ``{"pattern": [true, "X", false], "output":
+    1.0}`` per row (an array output as a nested list), and the default output
+    as a literal; the inputs are the node's ports."""
+    path = block.name_path_str
+    if block._default_output_is_callable:
+        raise TruthTableExportError(
+            f"TruthTable {path!r} default_output is a Python callable, which "
+            f"has no document form; give it a constant default to export it"
+        )
+    rows = []
+    for i, (pattern, output, is_callable) in enumerate(block._rows):
+        if is_callable:
+            raise TruthTableExportError(
+                f"TruthTable {path!r} row {i} outputs a Python callable, which "
+                f"has no document form; give the row a constant output to "
+                f"export it"
+            )
+        rows.append({
+            "pattern": [p if isinstance(p, str) else bool(p) for p in pattern],
+            "output": np.asarray(output).tolist(),
+        })
+    return {
+        "rows": Parameter(value=json.dumps(rows), is_string=True),
+        "default_output": _api_parameter(block._default_output),
+    }
+
+
 def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     """Parse parameters of a jaxonomy block to a Jaxonomy-compatible format"""
 
@@ -242,6 +278,8 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
             if name in block.parameters:
                 params[name] = _api_parameter(block.parameters[name])
         return params
+    elif isinstance(block, TruthTable):
+        return _truth_table_parameters(block)
     elif block_interface.kind_for_class(type(block)) in block_interface.PLANT_KINDS:
         # its parameters are the functions derived from these literals
         return {k: _api_parameter(v) for k, v in block.plant_arguments.items()}

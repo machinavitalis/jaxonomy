@@ -772,6 +772,12 @@ FACTORIES = _single_kinds({
         lambda: library.Sensor(0.05, noise_density=0.01, bias_instability=0.002, quantization_step=0.001, latency=0.1, dropout_probability=0.05, seed=3, name="blk")
     ),
     "core.Trigonometric": (lambda: library.Trigonometric(function="sin", name="blk")),
+    "core.TruthTable": (
+        lambda: library.TruthTable(
+            rows=[((True, "X"), 1.0), ((False, True), 2.0)],
+            n_inputs=2, default_output=0.0, input_names=("a", "b"), name="blk",
+        )
+    ),
     "core.UnitDelay": (lambda: library.UnitDelay(dt=0.05, initial_state=0.0, name="blk")),
     "core.UnscentedKalmanFilter": (
         lambda: _pendulum_filter(library.UnscentedKalmanFilter, alpha=0.5, beta=2.0)

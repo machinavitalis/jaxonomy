@@ -297,8 +297,10 @@ def test_report_dict_has_expected_keys_and_types():
         "total_combinations",
         "missing_patterns",
         "overlapping_pairs",
+        "overlapping_combinations",
     }
     assert isinstance(report["covered_combinations"], int)
     assert isinstance(report["total_combinations"], int)
     assert isinstance(report["missing_patterns"], list)
     assert isinstance(report["overlapping_pairs"], list)
+    assert isinstance(report["overlapping_combinations"], list)

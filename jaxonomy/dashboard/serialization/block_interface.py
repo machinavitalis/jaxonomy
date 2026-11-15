@@ -4,12 +4,14 @@ import ast
 import importlib
 from importlib.util import find_spec as try_import
 import inspect
+import json
 from types import MappingProxyType
 
 import numpy as np
 
 from jaxonomy import Parameter, library, LeafSystem
 from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
+from jaxonomy.framework.error import BlockParameterError
 from jaxonomy.dashboard.serialization import model_json
 import jaxonomy.library.state_machine as sm_lib
 from jaxonomy.dashboard.serialization import strict_state_machine
@@ -1157,6 +1159,71 @@ def SindyBlock(
     return _wrap(library.Sindy)(**kwargs)
 
 
+def _truth_table_rows(rows, n_inputs: int, name: str) -> list[tuple]:
+    """A core.TruthTable node's rows: JSON text holding a list of
+    ``{"pattern": [true, "X", false], "output": 1.0}``, one pattern entry per
+    input port, an array output as a nested list. Parsed with ``json``, never
+    evaluated, so the strict loader reads it as the permissive one does."""
+
+    def _refused(what):
+        return BlockParameterError(
+            message=f"core.TruthTable {name!r}: {what}", parameter_name="rows"
+        )
+
+    if not isinstance(rows, str):
+        raise _refused(
+            "rows must be a string parameter holding the rows as JSON text, "
+            f"got {rows!r}"
+        )
+    try:
+        entries = json.loads(rows)
+    except json.JSONDecodeError as exc:
+        raise _refused(f"rows is not JSON ({exc})") from None
+    if not isinstance(entries, list):
+        raise _refused(f"rows must be a JSON list of rows, got {json.dumps(entries)}")
+
+    parsed = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or set(entry) != {"pattern", "output"}:
+            raise _refused(
+                f"row {i} must be an object with the keys pattern and output, "
+                f"got {json.dumps(entry)}"
+            )
+        pattern, output = entry["pattern"], entry["output"]
+        if not (
+            isinstance(pattern, list)
+            and len(pattern) == n_inputs
+            and all(p is True or p is False or p == "X" for p in pattern)
+        ):
+            raise _refused(
+                f"row {i} pattern must list {n_inputs} entries, one per input "
+                f'port, each true, false or "X"; got {json.dumps(pattern)}'
+            )
+        try:
+            kind = np.asarray(output).dtype.kind
+        except (TypeError, ValueError):  # a ragged nested list
+            kind = None
+        if kind not in ("b", "i", "f"):
+            raise _refused(
+                f"row {i} output must be a number or a nested list of numbers, "
+                f"got {json.dumps(output)}"
+            )
+        parsed.append((tuple(pattern), output))
+    return parsed
+
+
+@_loads(library.TruthTable)
+def TruthTableBlock(block_spec: model_json.Node, rows, default_output, **kwargs):
+    input_names = [port.name for port in block_spec.inputs]
+    return _wrap(library.TruthTable)(
+        rows=_truth_table_rows(rows, len(input_names), kwargs.get("name")),
+        n_inputs=len(input_names),
+        default_output=default_output,
+        input_names=input_names,
+        **kwargs,
+    )
+
+
 def CustomLeafSystemBlock(
     block_spec: model_json.Node,
     inline: bool = False,
@@ -1402,6 +1469,7 @@ _fcn_map = MappingProxyType(
         "core.TransportDelay": TransportDelayBlock,
         "core.TriggeredSubsystem": _wrap_container(library.TriggeredSubsystem),
         "core.Trigonometric": _wrap(library.Trigonometric),
+        "core.TruthTable": TruthTableBlock,
         "core.UnitDelay": _wrap_discrete(library.UnitDelay),
         "core.VideoSink": VideoSinkBlock,
         "core.VideoSource": _wrap(library.VideoSource),

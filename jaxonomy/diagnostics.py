@@ -65,6 +65,7 @@ __all__ = [
     "RuleNotRun",
     "RuleReport",
     "DEFAULT_RULES",
+    "TRUTH_TABLE_RULE",
     "analyze_saturation",
     "analyze_phase_activity",
     "analyze_control_oscillation",
@@ -1185,6 +1186,57 @@ DEFAULT_RULES = (
 """The built-in rule set, in the order :func:`check_rules` runs it."""
 
 
+def _listed(indices) -> str:
+    *head, last = [str(i) for i in indices]
+    return f"{', '.join(head)} and {last}"
+
+
+def _combination(ports, values) -> str:
+    return "(" + ", ".join(f"{p.name}={v}" for p, v in zip(ports, values)) + ")"
+
+
+def _check_truth_tables(diagram):
+    from .library.logic import TruthTable
+
+    found = []
+    for system in _systems(diagram):
+        if not isinstance(system, TruthTable):
+            continue
+        report = system.validate()
+        ports = system.input_ports
+        for values in report["missing_patterns"]:
+            found.append((
+                system.name_path_str,
+                f"no row matches {_combination(ports, values)}; it falls "
+                "through to default_output",
+            ))
+        for values, rows in report["overlapping_combinations"]:
+            found.append((
+                system.name_path_str,
+                f"rows {_listed(rows)} {'both' if len(rows) == 2 else 'all'} "
+                f"match {_combination(ports, values)}; row {rows[0]} wins",
+            ))
+    return found
+
+
+TRUTH_TABLE_RULE = Rule(
+    "truth_tables", "warning",
+    "every input combination of a truth table matches exactly one row",
+    _check_truth_tables,
+)
+"""Runs :meth:`~jaxonomy.library.TruthTable.validate` on every truth table in
+a diagram: one failure per input combination no row matches and per
+combination two or more rows claim, at the table's path.
+
+Not in :data:`DEFAULT_RULES`: the rule set has no informational severity, a
+warning fails :attr:`RuleReport.passed`, and a gap (which takes
+``default_output``) or an overlap (the first row wins) is defined behaviour
+that ``validate`` itself only reports unless asked to be strict, so a table
+listing only the rows that differ from its default would fail every check.
+Ask for it with ``check_rules(diagram, rules=(*DEFAULT_RULES,
+TRUTH_TABLE_RULE))``."""
+
+
 def check_rules(
     diagram,
     *,
@@ -1209,7 +1261,8 @@ def check_rules(
     Args:
         diagram: A built diagram.
         rules: The :class:`Rule` set to run; add rules of one's own with a
-            ``check`` function.
+            ``check`` function, or :data:`TRUTH_TABLE_RULE`, which the
+            default set leaves out.
         waivers: :class:`Waiver` records, ``kind`` a rule id and ``item`` the
             path of the element (a block's path covers its ports and what is
             inside it). A waived failure is listed with the reason.

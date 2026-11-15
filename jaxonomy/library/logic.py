@@ -1068,12 +1068,11 @@ class MultiPortSwitch(LeafSystem):
 # through the dashboard model serializer. Full @parameters wiring would
 # require ``declare_static_parameters`` to accept arbitrary nested
 # Python (it currently coerces lists to ``np.array`` which would
-# clobber the ``[(pattern, output)]`` structure); plumbing that into
-# the dashboard's ``to_model_json``/``from_model_json`` pair is left as
-# a deeper followup.
+# clobber the ``[(pattern, output)]`` structure), so the model format
+# writes a ``core.TruthTable`` node's rows as JSON text of their own (see
+# ``to_model_json`` and ``block_interface.TruthTableBlock``).
 #
-# The static-completeness checker described in the spec
-# is also deferred — see T-119-followup-completeness-checker.
+# ``validate()`` below is the static completeness/overlap check.
 # ---------------------------------------------------------------------------
 
 
@@ -1155,10 +1154,12 @@ class TruthTable(LeafSystem):
     Notes:
         Earlier rows take precedence: if multiple patterns would match
         the same input combination, the one listed first in ``rows`` wins.
-        The static-completeness/ambiguity checker is deferred
-        (see ``T-119-followup-completeness-checker``); JSON serialization
-        of the rows table is deferred (see
-        ``T-119-followup-serialization``).
+        :meth:`validate` lists the combinations no row matches and those
+        two or more rows claim (``jaxonomy.diagnostics.TRUTH_TABLE_RULE``
+        runs it on every table in a diagram). A table whose outputs and
+        default are constants is written to the model format as a
+        ``core.TruthTable`` node and loads back, strictly too; one with a
+        callable output has no document form.
     """
 
     def __init__(self, rows, n_inputs, default_output, input_names=None, **kwargs):
@@ -1396,9 +1397,10 @@ class TruthTable(LeafSystem):
           are reported as ``missing_patterns``; without coverage they
           silently hit ``default_output`` at runtime.
         * **Disjointness** — no two rows match the same input vector.
-          Overlaps are reported as ``(earlier_idx, later_idx)`` pairs.
-          Jaxonomy's runtime resolves overlaps by earlier-row-wins, so
-          this is informational unless ``strict_disjointness=True``.
+          Overlaps are reported as ``(earlier_idx, later_idx)`` pairs and
+          as the vectors two or more rows claim, with the rows that claim
+          each. Jaxonomy's runtime resolves overlaps by earlier-row-wins,
+          so this is informational unless ``strict_disjointness=True``.
 
         Args:
             strict_completeness: if True, raise :class:`BlockParameterError`
@@ -1418,6 +1420,10 @@ class TruthTable(LeafSystem):
             * ``overlapping_pairs`` (list[tuple[int, int]]) — sorted
               ``(i, j)`` row-index pairs (``i < j``) where row ``i`` and
               row ``j`` both match at least one common input vector.
+            * ``overlapping_combinations`` (list[tuple[tuple[bool, ...],
+              tuple[int, ...]]]) — each input vector two or more rows
+              match, with the indices of those rows in order (the first
+              is the row that wins at runtime).
 
         Notes:
             For ``n_inputs > 10`` (i.e. > 1024 enumerated combinations)
@@ -1458,6 +1464,7 @@ class TruthTable(LeafSystem):
         # Track row-pairs that overlap on at least one vector. Use a set
         # to dedupe across enumerated vectors, then sort for stability.
         overlapping: set[tuple[int, int]] = set()
+        overlapping_combinations: list[tuple[tuple[bool, ...], tuple[int, ...]]] = []
 
         for vec in itertools.product((False, True), repeat=n):
             matching_indices = [
@@ -1467,6 +1474,7 @@ class TruthTable(LeafSystem):
             if matching_indices:
                 covered += 1
                 if len(matching_indices) > 1:
+                    overlapping_combinations.append((vec, tuple(matching_indices)))
                     for a in range(len(matching_indices)):
                         for b in range(a + 1, len(matching_indices)):
                             overlapping.add(
@@ -1482,6 +1490,7 @@ class TruthTable(LeafSystem):
             "total_combinations": total,
             "missing_patterns": missing,
             "overlapping_pairs": overlapping_pairs,
+            "overlapping_combinations": overlapping_combinations,
         }
 
         if strict_completeness and missing:
@@ -1536,9 +1545,8 @@ class TruthTable(LeafSystem):
     # ``declare_static_parameters`` coerces list-typed values to
     # ``np.array`` (see system_base.py), which would clobber the
     # ``[(pattern, output)]`` nested structure on first declaration.
-    # Wiring this into the dashboard model serializer is a deeper
-    # followup; the dict round-trip here lets callers persist /
-    # reload TruthTable rows on their own.
+    # The dict round-trip here lets callers persist / reload TruthTable
+    # rows on their own; the model format has its own row spelling.
     # -----------------------------------------------------------------
 
     @staticmethod
