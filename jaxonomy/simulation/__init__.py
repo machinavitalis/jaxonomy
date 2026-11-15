@@ -21,7 +21,7 @@ from .simulator import (
 )
 from .simulate_variants import simulate_variant_sweep
 from .trajectory import Trajectory, record_trajectory, trajectory_grid
-from .static_sweep import simulate_static_sweep
+from .static_sweep import SweepKernel, simulate_static_sweep
 from .cloud_runner import simulate_cloud
 from .testing_systems import Decay
 from ..backend import ODESolver, ODESolverOptions
@@ -139,6 +139,7 @@ __all__ = [
     "Trajectory",
     "trajectory_grid",
     "simulate_static_sweep",
+    "SweepKernel",
     "simulate_variant_sweep",
     "simulate_with_event_time_grad",
     "Simulator",

@@ -10,9 +10,11 @@ exposed via the context tree and patchable through
 diagram from scratch for every grid point.
 
 This module ships the "helper" form of T-028: a thin Python loop that, given a
-user-supplied ``diagram_factory(**static_params)``, builds a fresh diagram for
-each grid point, calls :func:`simulate`, and stacks results into the same
-:class:`BatchSimulationResults` shape that ``simulate_batch`` returns.
+user-supplied ``diagram_factory(**static_params)``, builds a diagram for each
+grid point, calls :func:`simulate`, and stacks results into the same
+:class:`BatchSimulationResults` shape that ``simulate_batch`` returns. A point
+whose diagram differs from an earlier one only in dynamic parameter values runs
+on that one's compiled kernel; a kernel is compiled per distinct structure.
 
 The harder "lift the restriction" form — promoting static params to dynamic ones
 and threading them through every block's evaluation path — is left for future
@@ -26,14 +28,104 @@ import warnings
 from typing import Any, Callable, Sequence
 
 import jax.numpy as jnp
+import numpy as np
 
 from ..framework.diagram import Diagram
 from .batch import BatchSimulationResults, _interp_on_time
 from .errors import remap_simulation_errors
+from .provenance import diff_models
 from .simulator import simulate
 from .types import ResultsOptions, SimulatorOptions
 
-__all__ = ["simulate_static_sweep"]
+__all__ = ["simulate_static_sweep", "SweepKernel"]
+
+
+@dataclasses.dataclass(frozen=True)
+class SweepKernel:
+    """One kernel a static sweep compiled: the points that ran on it, and why
+    they could not run on an earlier one.
+
+    Attributes:
+        points: Indices of the grid points that ran on it, in grid order.
+        values: The first of them, as the keyword arguments of the factory.
+        reason: ``"the first point"``, or which swept arguments forced the
+            compile and what they change in the diagram.
+    """
+
+    points: tuple
+    values: dict
+    reason: str
+
+
+def _differs(a, b) -> bool:
+    try:
+        return not np.array_equal(np.asarray(a), np.asarray(b))
+    except Exception:
+        return a != b
+
+
+def _paths(diagram) -> dict:
+    """``id(system) -> name path`` for every system in ``diagram``."""
+    out = {id(diagram): ""}
+
+    def visit(node, path):
+        for child in getattr(node, "nodes", ()):
+            sub = f"{path}.{child.name}" if path else child.name
+            out[id(child)] = sub
+            visit(child, sub)
+
+    visit(diagram, "")
+    return out
+
+
+def _connections(diagram) -> frozenset:
+    """Every connection of ``diagram`` and its subdiagrams, by name path."""
+    paths = _paths(diagram)
+    out = set()
+
+    def visit(node):
+        for (dst, i), (src, j) in getattr(node, "connection_map", {}).items():
+            out.add((paths.get(id(dst)), i, paths.get(id(src)), j))
+        for child in getattr(node, "nodes", ()):
+            visit(child)
+
+    visit(diagram)
+    return frozenset(out)
+
+
+def _shared_copy(base, base_key, base_values, diagram, values):
+    """``base`` with the parameter values of ``diagram`` when the two differ
+    in dynamic parameter values only, else ``None``; and why not."""
+    diff = diff_models(base, diagram)
+    if diff.added or diff.removed or diff.retyped:
+        changed = [*diff.added, *diff.removed, *(p for p, _, _ in diff.retyped)]
+        return None, f"changes the blocks ({', '.join(changed)})"
+    if _connections(base) != _connections(diagram):
+        return None, "changes the connections"
+    rows = {row.path: row for row in base.parameter_table()}
+    new = {row.path: row.value for row in diagram.parameter_table()}
+    changes, static = {}, []
+    for c in diff.changed:
+        path = f"{c.block}.{c.parameter}" if c.block else c.parameter
+        row = rows.get(path)
+        if row is None or row.static or path not in new:
+            static.append(path)
+        else:
+            changes[path] = new[path]
+    if static:
+        return None, (
+            f"changes the static parameter(s) {', '.join(static)}, which are "
+            f"compiled into the program"
+        )
+    if not changes and any(_differs(values[k], base_values[k]) for k in values):
+        return None, (
+            "changes no parameter of the diagram (a value a block keeps outside "
+            "its parameters cannot share a kernel)"
+        )
+    copy = base.with_parameters(changes) if changes else base
+    if copy.create_context().static_key != base_key:
+        return None, "configures its blocks differently (which inputs a block reads)"
+    return copy, None
 
 
 # ---------------------------------------------------------------------------
@@ -111,24 +203,33 @@ def simulate_static_sweep(
     recorded_signals_factory: Callable[[Diagram], dict],
     results_options: ResultsOptions | None = None,
     mode: str = "zip",
+    share_kernels: bool = True,
 ) -> BatchSimulationResults:
     """Sweep over **static** parameters by rebuilding the diagram per element.
 
     Unlike :func:`simulate_batch`, which patches a single diagram's context with
     different dynamic parameter values, this helper accepts a factory that
-    produces a *fresh* :class:`Diagram` for each combination of static param
-    values.  Each element is simulated independently in a Python loop; outputs
-    are stacked into a :class:`BatchSimulationResults`-shaped struct.
+    produces a :class:`Diagram` for each combination of static param values.
+    Each element is simulated in a Python loop; outputs are stacked into a
+    :class:`BatchSimulationResults`-shaped struct.
 
-    Because each diagram is fresh, port references are also per-diagram;
-    ``recorded_signals_factory`` is invoked with the freshly-built diagram and
-    must return the same kind of ``{name: OutputPort}`` dict that
-    :func:`simulate` accepts.
+    **One kernel per structure.** A static parameter (the coefficients of a
+    :class:`TransferFunction`, a step time) is compiled into the program, so
+    a point that changes one compiles a kernel of its own. A point whose
+    diagram differs from an earlier kernel's only in dynamic parameter values
+    (the same blocks, connections and static parameters, by
+    :func:`diff_models`) runs instead as that kernel's diagram with its
+    values (``with_parameters``), on the kernel already compiled. The result
+    lists each kernel with its points and, for every kernel after the first,
+    which swept arguments forced it and what they change; a sweep that
+    compiles more than one says so in a ``UserWarning``. A value a block
+    keeps outside its parameters is not seen: a swept argument that changes
+    no parameter compiles its own kernel, and ``share_kernels=False``
+    compiles one per point, as a fresh diagram each.
 
-    No ``vmap`` or shared JIT cache: static parameters change the diagram's
-    structure (e.g. state-space dimensions of a :class:`TransferFunction`) and
-    cannot compose with ``jax.vmap`` by definition. Each element pays a JIT
-    compilation cost.
+    ``recorded_signals_factory`` is invoked with the diagram each point runs
+    (its own, or the kernel's diagram with its values) and must return the
+    same kind of ``{name: OutputPort}`` dict that :func:`simulate` accepts.
 
     Args:
         diagram_factory: Callable taking the static-param keyword arguments
@@ -145,14 +246,18 @@ def simulate_static_sweep(
             :func:`simulate`.
         mode: ``"zip"`` (default — pair lists element-wise) or ``"product"``
             (cartesian product over all keys).
+        share_kernels: Run points that differ only in dynamic parameter
+            values on one kernel (default). ``False`` compiles every point.
 
     Returns:
         :class:`BatchSimulationResults` with ``outputs[name].shape == (N, T)``
         and ``time.shape == (T,)`` where ``N`` is the number of grid elements
         and ``T`` is the time-vector length of the first run (other runs are
-        linearly interpolated onto this grid). The ``contexts`` attribute is
-        attached to the returned object as a list of per-element final
-        contexts.
+        linearly interpolated onto this grid), and ``manifests`` (one per
+        point) with ``record_provenance=True``. Attached as attributes:
+        ``contexts``, the per-element final contexts; ``points``, each
+        element's factory arguments; and ``kernels``, a :class:`SweepKernel`
+        per kernel compiled.
 
     Raises:
         ValueError: empty grid, mismatched zip lengths, unknown mode, or
@@ -178,7 +283,9 @@ def simulate_static_sweep(
     time_ref = None
     out_lists: dict[str, list] = {}
     contexts: list = []
+    manifests: list = []
     signal_names: list[str] | None = None
+    kernels: list[dict] = []  # base, its context's static key, values, points, reason
 
     for i, combo in enumerate(grid):
         d = diagram_factory(**combo)
@@ -187,6 +294,29 @@ def simulate_static_sweep(
                 f"simulate_static_sweep: diagram_factory(**{combo!r}) returned "
                 f"{type(d)}, expected a Diagram."
             )
+        why = None  # why the point needs a kernel of its own; None once shared
+        if share_kernels:
+            for kernel in kernels:
+                copy, why_not = _shared_copy(kernel["base"], kernel["key"], kernel["values"], d, combo)
+                if copy is not None:
+                    d, why = copy, None
+                    kernel["points"].append(i)
+                    break
+                if why is None:
+                    why = why_not  # measured against the first kernel
+            else:
+                why = why or "the first point"
+        else:
+            why = "the first point" if not kernels else "share_kernels=False"
+        if why is not None:
+            if kernels:
+                first = kernels[0]["values"]
+                swept = ", ".join(
+                    f"{k}={combo[k]!r}" for k in combo if _differs(combo[k], first[k])
+                )
+                why = f"{swept}: {why}" if swept else why
+            kernels.append(dict(base=d, key=d.create_context().static_key, values=combo,
+                                points=[i], reason=why))
         sig = recorded_signals_factory(d)
         if not isinstance(sig, dict) or not sig:
             raise ValueError(
@@ -219,6 +349,7 @@ def simulate_static_sweep(
                 f"element {i} (combo={combo!r})."
             )
         contexts.append(res.context)
+        manifests.append(res.provenance)
 
         if time_ref is None:
             time_ref = res.time
@@ -256,9 +387,25 @@ def simulate_static_sweep(
                     )
 
     stacked = {k: jnp.stack(vs, axis=0) for k, vs in out_lists.items()}
-    result = BatchSimulationResults(time=time_ref, outputs=stacked, used_vmap=False)
+    result = BatchSimulationResults(
+        time=time_ref, outputs=stacked, used_vmap=False,
+        manifests=manifests if all(m is not None for m in manifests) else None,
+    )
     # Attach per-element final contexts as a public attribute (dataclass with
     # default_factory would require redefining BatchSimulationResults; a simple
     # post-hoc attribute is sufficient and documented in the docstring).
     object.__setattr__(result, "contexts", contexts)
+    object.__setattr__(result, "points", grid)
+    compiled = [
+        SweepKernel(points=tuple(k["points"]), values=k["values"], reason=k["reason"])
+        for k in kernels
+    ]
+    object.__setattr__(result, "kernels", compiled)
+    if len(compiled) > 1 and share_kernels:
+        warnings.warn(
+            f"simulate_static_sweep: {n} points compiled {len(compiled)} kernels: "
+            + "; ".join(f"{k.reason} ({len(k.points)} point(s))" for k in compiled[1:]),
+            UserWarning,
+            stacklevel=2,
+        )
     return result
