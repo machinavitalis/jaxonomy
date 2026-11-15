@@ -2952,10 +2952,19 @@ class Simulator:
             and self.n_zero_crossing_events > 0
         ):
             event_mask = self._extract_per_event_triggered(zc_events)
-            jax.debug.callback(
-                self._event_time_recorder.update,
-                context.time,
-                event_mask,
+
+            # The host is called only for a major step on which an event
+            # fired: an unconditional callback would make a host round trip
+            # on every major step. Under ``vmap`` the cond may run the
+            # callback for lanes where nothing fired; the recorder ignores
+            # an all-False mask.
+            def _record(t, mask):
+                jax.debug.callback(self._event_time_recorder.update, t, mask)
+                return 0
+
+            jax.lax.cond(
+                jnp.any(event_mask), _record, lambda t, mask: 0,
+                context.time, event_mask,
             )
 
         return cdata._replace(
