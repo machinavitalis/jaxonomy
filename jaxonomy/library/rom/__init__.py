@@ -53,9 +53,11 @@ from .dmd import (
     DMDResult,
     DMDcResult,
     ERAResult,
+    OutputErrorResult,
     dmd,
     dmdc,
     era,
+    refine_output_error,
     DMDForecaster,
 )
 from .koopman import (
@@ -108,9 +110,11 @@ __all__ = [
     "DMDResult",
     "DMDcResult",
     "ERAResult",
+    "OutputErrorResult",
     "dmd",
     "dmdc",
     "era",
+    "refine_output_error",
     "DMDForecaster",
     "identity_dictionary",
     "polynomial_dictionary",

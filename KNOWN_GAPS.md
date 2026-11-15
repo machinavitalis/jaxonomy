@@ -615,15 +615,19 @@ Each entry has the same shape:
 
 ### Validation scoring — scope
 
-- **Area**: `jaxonomy.optimization.free_run`, `whiteness_test`
+- **Area**: `jaxonomy.optimization.free_run`, `whiteness_test`,
+  `validation_report`
 - **Status**: known limitation
 - **What works**: fit percentage per channel, a free run from an initial
-  state fitted to the start of a uniformly sampled record, and the
-  residual autocorrelation and Ljung–Box test
-  (`test/optimization/test_validation.py`)
-- **What doesn't**: `free_run` estimates continuous states only and needs
-  a uniform time grid; `whiteness_test` does not test the cross-correlation
-  of residuals and input; none of it is differentiable
+  state fitted to the start of a uniformly sampled record (the continuous
+  state, or the discrete state of a model that has no continuous one), and
+  the residual autocorrelation and Ljung–Box test
+  (`test/optimization/test_validation_scoring.py`,
+  `test/optimization/test_discrete_fit_validation.py`)
+- **What doesn't**: `free_run` needs a uniform time grid, and on a model
+  with both kinds of state it estimates the continuous state only;
+  `whiteness_test` does not test the cross-correlation of residuals and
+  input; none of it is differentiable
 - **Workaround**: `resample` a record onto a uniform grid first
 
 ### PX4 ULog reader

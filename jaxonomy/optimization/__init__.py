@@ -29,6 +29,8 @@ from .validation import (
     FreeRunResult,
     whiteness_test,
     WhitenessResult,
+    validation_report,
+    ValidationReport,
     detrend,
     resample,
 )
@@ -103,6 +105,8 @@ __all__ = [
     "FreeRunResult",
     "whiteness_test",
     "WhitenessResult",
+    "validation_report",
+    "ValidationReport",
     "detrend",
     "resample",
     "ise_objective",

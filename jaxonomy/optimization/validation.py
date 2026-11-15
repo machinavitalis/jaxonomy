@@ -14,6 +14,8 @@ system-identification tools do it:
   initial state that best explains the start of the record, and score it.
 * :func:`whiteness_test` — are the residuals white? Normalised
   autocorrelation with its confidence band, and the Ljung–Box test.
+* :func:`validation_report` — the two together: the free run on held-out
+  data, its fit against a target and the whiteness of its residuals.
 * :func:`detrend` and :func:`resample` — bring an imported record to the
   form the functions above expect (offsets removed, uniform sampling).
 
@@ -36,6 +38,7 @@ import warnings
 from dataclasses import dataclass
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax.flatten_util import ravel_pytree
@@ -48,6 +51,8 @@ __all__ = [
     "FreeRunResult",
     "whiteness_test",
     "WhitenessResult",
+    "validation_report",
+    "ValidationReport",
     "detrend",
     "resample",
 ]
@@ -404,6 +409,32 @@ class _RecordPlayer(LeafSystem):
         return state.discrete_state
 
 
+class _SampledRecordPlayer(LeafSystem):
+    """Outputs sample ``k`` of a uniformly sampled record at ``t_k``, read
+    from the time rather than held in a state.
+
+    For a discrete-time model: its update at ``t_k`` reads its input before
+    any update at ``t_k`` takes effect, so a player that held the sample in
+    a state of its own would hand it sample ``k - 1``.
+    """
+
+    def __init__(self, t0, period, values, **kwargs):
+        super().__init__(**kwargs)
+        self._t0 = float(t0)
+        self._period = float(period)
+        self._values = jnp.asarray(values)
+        self.declare_output_port(
+            self._output,
+            requires_inputs=False,
+            prerequisites_of_calc=[DependencyTicket.time],
+        )
+
+    def _output(self, time, state, *inputs, **params):
+        # Sample times are uniform to 1e-6 of a period (checked by free_run).
+        k = jnp.floor((time - self._t0) / self._period + 1e-6).astype(int)
+        return self._values[jnp.clip(k, 0, self._values.shape[0] - 1)]
+
+
 @dataclass
 class FreeRunResult:
     """Result of :func:`free_run`.
@@ -413,9 +444,10 @@ class FreeRunResult:
         prediction: Simulated output at those times, shaped like ``y``.
         residuals: ``y − prediction``.
         fit: :func:`fit_percent` of the prediction over the whole record.
-        initial_state: The estimated continuous state at ``time[0]``,
-            flattened in the order of ``context.continuous_state``.
-        context: The given context with that continuous state.
+        initial_state: The estimated state at ``time[0]``, flattened in the
+            order of ``context.continuous_state`` (or of
+            ``context.discrete_state`` for a model with no continuous state).
+        context: The given context with that state.
         init_window: Length of the start of the record the initial state was
             fitted on, in the units of ``time``.
     """
@@ -478,12 +510,19 @@ def free_run(
     the context as they are. Scale output channels to comparable units
     beforehand if they differ.
 
+    **Discrete-time models.** A model with no continuous state, such as an
+    ``LTISystemDiscrete`` built from a :func:`~jaxonomy.library.dmdc` fit,
+    has its discrete state at ``time[0]`` estimated the same way. Its
+    updates must fall on the sample times: its update at ``time[k]`` reads
+    input sample ``k``, and its output there is compared with ``y[k]``
+    (``y_k = C x_k + D u_k`` for a linear model).
+
     Then the model runs freely over the whole record from that state, and
     the result carries the prediction, the residuals and the fit.
 
     Args:
         system: The model, a ``LeafSystem`` or ``Diagram`` with continuous
-            state.
+            state, or with discrete state only.
         context: Its context, created by ``system.create_context()``
             (parameters set as they should be scored).
         time: Sample times, shape ``(N,)``, uniformly spaced (use
@@ -573,6 +612,17 @@ def free_run(
     rcond = max(1e-6, 1e3 * float(options.rtol))
     x_tol = max(_X_TOL, 1e2 * float(options.rtol))
 
+    # A model with no continuous state has its discrete state estimated.
+    discrete = ravel_pytree(context.continuous_state)[0].size == 0
+    if discrete:
+        state_of = lambda c: c.discrete_state  # noqa: E731
+        with_state = lambda c, x: c.with_discrete_state(x)  # noqa: E731
+        Player = _SampledRecordPlayer
+    else:
+        state_of = lambda c: c.continuous_state  # noqa: E731
+        with_state = lambda c, x: c.with_continuous_state(x)  # noqa: E731
+        Player = _RecordPlayer
+
     old_parent = system.parent
     fixed = u is not None and input_port.is_fixed
     fixed_value = input_port.default_value if fixed else None
@@ -582,8 +632,8 @@ def free_run(
         builder = DiagramBuilder()
         builder.add(system)
         player = builder.add(
-            _RecordPlayer(t[0], period, np.zeros(N) if u is None else u_arr,
-                          name=f"{system.name}_free_run_input")
+            Player(t[0], period, np.zeros(N) if u is None else u_arr,
+                   name=f"{system.name}_free_run_input")
         )
         if u is not None:
             builder.connect(player.output_ports[0], input_port)
@@ -599,18 +649,26 @@ def free_run(
             wctx = wctx.with_subcontext(
                 sid, dataclasses.replace(wctx[sid], state=src.state, parameters=src.parameters)
             )
-        x, unravel = ravel_pytree(wctx.continuous_state)
+        x, unravel = ravel_pytree(state_of(wctx))
         n = x.size
         if n == 0:
             raise ValueError(
-                f"free_run: {system.name!r} has no continuous state to estimate. "
-                f"free_run estimates continuous states only; simulate a "
-                f"discrete-state model directly and score it with fit_percent."
+                f"free_run: {system.name!r} has no state to estimate; simulate "
+                f"it directly and score it with fit_percent."
+            )
+        if discrete and not all(
+            jnp.issubdtype(jnp.result_type(leaf), jnp.floating)
+            for leaf in jax.tree_util.tree_leaves(state_of(wctx))
+        ):
+            raise ValueError(
+                f"free_run: {system.name!r} has a discrete state that is not "
+                f"floating-point (a counter or a mode); its initial state "
+                f"cannot be estimated by least squares."
             )
         x_dtype = x.dtype
 
         def predict(x_flat):
-            ctx = wctx.with_continuous_state(unravel(jnp.asarray(x_flat, dtype=x_dtype)))
+            ctx = with_state(wctx, unravel(jnp.asarray(x_flat, dtype=x_dtype)))
             res = simulate(wrapper, ctx, (t[0], t[-1]), options=options,
                            recorded_signals={"y": output_port})
             tt = np.asarray(res.time, dtype=float)
@@ -662,7 +720,7 @@ def free_run(
                 stacklevel=2,
             )
         y_pred = predict(x)
-        wctx_est = wctx.with_continuous_state(unravel(jnp.asarray(x, dtype=x_dtype)))
+        wctx_est = with_state(wctx, unravel(jnp.asarray(x, dtype=x_dtype)))
     finally:
         system.parent = old_parent
         if fixed:
@@ -670,9 +728,9 @@ def free_run(
 
     estimated = context
     for sid, src in sources.items():
-        if src.has_continuous_state:
+        if src.has_discrete_state if discrete else src.has_continuous_state:
             estimated = estimated.with_subcontext(
-                sid, src.with_continuous_state(wctx_est[sid].continuous_state)
+                sid, with_state(src, state_of(wctx_est[sid]))
             )
     prediction = y_pred[:, 0] if y_one_d else y_pred
     residuals = np.asarray(y, dtype=float) - prediction
@@ -681,7 +739,88 @@ def free_run(
         prediction=prediction,
         residuals=residuals,
         fit=fit_percent(y, prediction),
-        initial_state=np.asarray(ravel_pytree(estimated.continuous_state)[0], dtype=float),
+        initial_state=np.asarray(ravel_pytree(state_of(estimated))[0], dtype=float),
         context=estimated,
         init_window=init_window,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Validation report
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ValidationReport:
+    """Result of :func:`validation_report`: a model scored on held-out data.
+
+    Per-channel fields are scalars for a 1-D record and arrays over the
+    output channels for a 2-D one.
+
+    Attributes:
+        free_run: The :class:`FreeRunResult` on the record.
+        fit: Fit percent of the free run (``free_run.fit``).
+        whiteness: :func:`whiteness_test` of the free-run residuals.
+        fit_target: The fit asked for, in percent, or ``None``.
+        fit_met: ``fit >= fit_target``, or ``None`` with no target.
+        white: ``whiteness.passed``.
+        passed: Every channel white and, with a target, meeting it.
+    """
+
+    free_run: FreeRunResult
+    fit: Any
+    whiteness: WhitenessResult
+    fit_target: float | None
+    fit_met: Any
+    white: Any
+    passed: bool
+
+
+def validation_report(
+    system,
+    context,
+    time,
+    u,
+    y,
+    *,
+    fit_target: float | None = None,
+    max_lag: int = 25,
+    confidence: float = 0.95,
+    **free_run_options,
+) -> ValidationReport:
+    """Score a model on a record it was not fitted to: fit and whiteness.
+
+    Runs :func:`free_run` (the initial state estimated from the start of the
+    record, continuous or, for a discrete-time model, discrete), then
+    :func:`fit_percent` and :func:`whiteness_test` of its residuals. A model
+    is validated when its residuals are white (nothing left that the input
+    or the past explains) and, with ``fit_target``, its fit reaches it on
+    every output channel.
+
+    Args:
+        system, context, time, u, y: As for :func:`free_run`.
+        fit_target: Fit in percent each channel must reach; ``None`` to
+            report the fit without judging it.
+        max_lag, confidence: As for :func:`whiteness_test`.
+        **free_run_options: ``input_port``, ``output_port``,
+            ``init_window``, ``options`` and ``max_iterations`` for
+            :func:`free_run`.
+
+    Returns:
+        :class:`ValidationReport`.
+    """
+    run = free_run(system, context, time, u, y, **free_run_options)
+    white = whiteness_test(run.residuals, max_lag=max_lag, confidence=confidence)
+    fit_met = None if fit_target is None else np.asarray(run.fit) >= float(fit_target)
+    passed = bool(np.all(white.passed) and (fit_met is None or np.all(fit_met)))
+    if fit_met is not None and np.ndim(run.fit) == 0:
+        fit_met = bool(fit_met)
+    return ValidationReport(
+        free_run=run,
+        fit=run.fit,
+        whiteness=white,
+        fit_target=None if fit_target is None else float(fit_target),
+        fit_met=fit_met,
+        white=white.passed,
+        passed=passed,
     )

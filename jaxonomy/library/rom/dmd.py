@@ -36,9 +36,11 @@ __all__ = [
     "DMDResult",
     "DMDcResult",
     "ERAResult",
+    "OutputErrorResult",
     "dmd",
     "dmdc",
     "era",
+    "refine_output_error",
     "DMDForecaster",
 ]
 
@@ -289,6 +291,158 @@ def era(markov, n_inputs, n_outputs, num_rows=None, num_cols=None, rank=None):
     C = Obs[:n_outputs, :]
 
     return ERAResult(A=A, B=B, C=C, D=D, singular_values=s)
+
+
+# ---------------------------------------------------------------------------
+# Output-error refinement
+# ---------------------------------------------------------------------------
+@dataclass
+class OutputErrorResult:
+    """A discrete linear model refined by output error (:func:`refine_output_error`).
+
+    Attributes:
+        A: Refined ``n×n`` state matrix.
+        B: Refined ``n×m`` input matrix.
+        C: Output matrix, as given (not refined).
+        D: Feedthrough, as given (not refined).
+        x0: Initial state fitted with them, at the record's first sample.
+        weights: Weight of each output channel's residual.
+        rms: RMS of the free-run residual per output channel, at the solution.
+        success: Whether the least-squares solver reported convergence.
+        message: The solver's message.
+        nfev: Free-run evaluations used.
+    """
+
+    A: Any
+    B: Any
+    C: Any
+    D: Any
+    x0: Any
+    weights: Any
+    rms: Any
+    success: bool
+    message: str
+    nfev: int
+
+
+def refine_output_error(A, B, u, y, *, C=None, D=None, x0=None, weights=None,
+                        max_evaluations=200):
+    """Refine an equation-error fit by minimising its free-run error.
+
+    :func:`dmdc` (and :func:`~jaxonomy.library.rom.edmd` or a discrete-time
+    SINDy fit) regresses the next measured state on the measured state, so
+    noise on the measurements is noise on the regressors: the fit is biased,
+    and the residual of its free run is coloured. Output error minimises
+    instead ``Σ_k ‖w ⊙ (y_k − ŷ_k)‖²``, with ``ŷ`` the model's free run
+    ``x_{k+1} = A x_k + B u_k``, ``ŷ_k = C x_k + D u_k`` from ``x0`` on the
+    recorded input, over ``A``, ``B`` and ``x0`` together (Ljung, *System
+    Identification*, §7.3). It starts from the given ``A`` and ``B`` and
+    needs them close enough that the free run stays bounded; with white
+    measurement noise and the right model order it removes the bias.
+
+    Levenberg–Marquardt (``scipy.optimize.least_squares``) on the exact
+    Jacobian of the free run (JAX forward mode).
+
+    Args:
+        A: Starting ``n×n`` state matrix (e.g. ``dmdc(...).A``).
+        B: Starting ``n×m`` input matrix.
+        u: Input record, shape ``(N,)`` or ``(N, m)``; sample ``k`` drives
+            step ``k``.
+        y: Measured outputs, shape ``(N,)`` or ``(N, p)``, sample ``k`` at
+            the same instant as ``u``'s.
+        C: Output matrix ``(p, n)``; default the identity (every state
+            measured, as :func:`dmdc` assumes).
+        D: Feedthrough ``(p, m)``; default zero.
+        x0: Starting initial state; default the least-squares solution of
+            ``C x0 = y_0 − D u_0``.
+        weights: Weight of each output channel, shape ``(p,)``, ideally one
+            over its noise level. Default: one over the RMS of the starting
+            model's free-run residual per channel.
+        max_evaluations: Free-run evaluations at most (default 200).
+
+    Returns:
+        :class:`OutputErrorResult`.
+    """
+    import jax
+    from scipy.optimize import least_squares
+
+    A0 = np.asarray(A, dtype=float)
+    if A0.ndim != 2 or A0.shape[0] != A0.shape[1]:
+        raise ValueError(f"refine_output_error: A must be square; got shape {A0.shape}.")
+    n = A0.shape[0]
+    B0 = np.asarray(B, dtype=float)
+    B0 = B0.reshape(n, -1) if B0.ndim < 2 else B0
+    if B0.shape[0] != n:
+        raise ValueError(f"refine_output_error: B must have {n} rows; got shape {B0.shape}.")
+    m = B0.shape[1]
+    u2 = np.asarray(u, dtype=float)
+    u2 = u2[:, None] if u2.ndim == 1 else u2
+    y2 = np.asarray(y, dtype=float)
+    y2 = y2[:, None] if y2.ndim == 1 else y2
+    N, p = y2.shape
+    if u2.shape != (N, m):
+        raise ValueError(
+            f"refine_output_error: u must have shape ({N}, {m}) to match y and B; "
+            f"got {u2.shape}."
+        )
+    if C is None:
+        if p != n:
+            raise ValueError(
+                f"refine_output_error: y has {p} channel(s) and the model {n} "
+                f"state(s); pass C to say what is measured."
+            )
+        C = np.eye(n)
+    C = np.asarray(C, dtype=float).reshape(p, n)
+    D = np.zeros((p, m)) if D is None else np.asarray(D, dtype=float).reshape(p, m)
+    if x0 is None:
+        x0 = np.linalg.lstsq(C, y2[0] - D @ u2[0], rcond=None)[0]
+    x0 = np.asarray(x0, dtype=float).reshape(n)
+
+    uj, yj, Cj, Dj = (jnp.asarray(a) for a in (u2, y2, C, D))
+    nA, nB = n * n, n * m
+
+    def errors(theta):
+        A_, B_ = theta[:nA].reshape(n, n), theta[nA:nA + nB].reshape(n, m)
+        _, xs = jax.lax.scan(lambda x, uk: (A_ @ x + B_ @ uk, x), theta[nA + nB:], uj)
+        return yj - xs @ Cj.T - uj @ Dj.T
+
+    theta0 = np.concatenate([A0.ravel(), B0.ravel(), x0])
+    errors_jit = jax.jit(errors)
+    e0 = np.asarray(errors_jit(jnp.asarray(theta0)))
+    if not np.all(np.isfinite(e0)):
+        raise ValueError(
+            "refine_output_error: the starting model's free run is not finite "
+            "over the record (an eigenvalue of A outside the unit circle?); "
+            "start from a stable fit."
+        )
+    if weights is None:
+        rms0 = np.sqrt(np.mean(e0 ** 2, axis=0))
+        weights = 1.0 / np.where(rms0 > 0, rms0, 1.0)
+    w = np.asarray(weights, dtype=float).reshape(p)
+    wj = jnp.asarray(w)
+    residual = jax.jit(lambda th: (errors(th) * wj).ravel())
+    jacobian = jax.jit(jax.jacfwd(lambda th: (errors(th) * wj).ravel()))
+    sol = least_squares(
+        lambda th: np.asarray(residual(jnp.asarray(th))),
+        theta0,
+        jac=lambda th: np.asarray(jacobian(jnp.asarray(th))),
+        method="lm",
+        max_nfev=int(max_evaluations),
+    )
+    th = sol.x
+    rms = np.sqrt(np.mean(np.asarray(errors_jit(jnp.asarray(th))) ** 2, axis=0))
+    return OutputErrorResult(
+        A=th[:nA].reshape(n, n),
+        B=th[nA:nA + nB].reshape(n, m),
+        C=C,
+        D=D,
+        x0=th[nA + nB:],
+        weights=w,
+        rms=rms,
+        success=bool(sol.success),
+        message=str(sol.message),
+        nfev=int(sol.nfev),
+    )
 
 
 # ---------------------------------------------------------------------------
