@@ -169,6 +169,24 @@ Each entry has the same shape:
 - **Workaround**: change the value through the context, or use
   `simulate_batch`.
 
+### PID tuning on the plant — a bounded search, a phase margin checked
+
+- **Area**: `AutoTuner(step=...)`, `AutoTuner.search`, `phase_margin=`
+- **Status**: known limitation
+- **What works**: the design minimises a step's error on the plant itself
+  (limits and anti-windup included), and a design whose step or linear
+  loop misses a target fails; the search runs every gain set on a
+  logarithmic grid that meets the linear constraints on the plant, and
+  refines the three fastest by Nelder-Mead
+  (`test/optimization/test_autotuner_on_the_plant.py`)
+- **What doesn't**: the search is a grid and a local refinement, not a
+  proof: a feasible design faster than its best can sit between grid
+  points. The phase margin is checked on each design, not imposed in the
+  solve, which keeps only the peaks `Ms` and `Mt`; a phase margin alone
+  admits loops with a large sensitivity peak and a small gain margin
+- **Workaround**: raise `points` or narrow `bounds` around the best
+  design; ask for `Ms` as well as `phase_margin` for a robust loop
+
 ### Linearization — no sampled-data linearization
 
 - **Area**: `jaxonomy.linearize` on diagrams with discrete-time blocks

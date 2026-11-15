@@ -24,10 +24,14 @@ import numpy as np
 
 import jaxonomy
 from jaxonomy.lazy_loader import LazyLoader, LazyModuleAccessor
+from jax.flatten_util import ravel_pytree
+
+from jaxonomy.framework import Diagram
 from jaxonomy.library import (
     PID,
     Abs,
     Adder,
+    Constant,
     Integrator,
     LTISystem,
     Step,
@@ -87,6 +91,135 @@ class OptResults:
     Mt_realized: float = float("nan")
 
 
+@dataclass
+class StepTarget:
+    """A reference step of the loop the PID will run, and what it must meet.
+
+    With ``AutoTuner(step=StepTarget(...))`` the tuner closes the plant it
+    was given (not its linearisation) with the PID it designs, output limits
+    and anti-windup included::
+
+        ref --(+)--> PID --(+ bias)--> plant --> y
+              ^-                               |
+              +--------------------------------+
+
+    and steps the reference from ``initial_value`` to ``final_value`` at
+    ``t = 0``, the plant starting in state ``x0`` and the PID's integrator at
+    zero. The design minimises this step's integrated absolute error, keeps
+    the peaks on the linear loop, and fails unless its step meets the
+    targets given (``None``: not checked).
+
+    Attributes:
+        final_value: The reference after the step.
+        initial_value: The reference before it; the plant's output at
+            ``x0`` by default.
+        x0: The plant's state at ``t = 0``, flattened as ``x_op`` is:
+            ``x_op`` by default (zeros for an ``LTISystem`` plant).
+        bias: Added to the PID's output to make the plant's input (a
+            feedforward, such as the input at the operating point). The
+            PID's output limits apply to the input, bias included.
+        duration: The run, in seconds; ``sim_time`` by default.
+        overshoot: Largest overshoot, in percent of the step.
+        settling_time: Latest settling time, in seconds.
+        settling_band: The settling band, a fraction of the step.
+        rise_time: Latest 10-90 % rise time, in seconds.
+        rtol, atol: Solver tolerances of the step's runs.
+        sample_interval: The step's metrics are read on this grid (s).
+    """
+
+    final_value: float
+    initial_value: float | None = None
+    x0: object = None
+    bias: float = 0.0
+    duration: float | None = None
+    overshoot: float | None = None
+    settling_time: float | None = None
+    settling_band: float = 0.02
+    rise_time: float | None = None
+    rtol: float = 1e-6
+    atol: float = 1e-8
+    sample_interval: float = 1e-3
+
+
+@dataclass
+class StepCheck:
+    """A design checked on the loop it will run; see :meth:`AutoTuner.check`.
+
+    Attributes:
+        gains: ``[kp, ki, kd]``.
+        margins: :func:`~jaxonomy.library.loop_margins` of the linear loop.
+        step: :func:`~jaxonomy.library.step_metrics` of the step on the
+            plant itself, limits and anti-windup included; ``None`` without
+            a :class:`StepTarget`.
+        linear_step: The same step's metrics on the linear loop, which
+            knows no limit.
+        windup_overshoot: How far ``step``'s overshoot exceeds the linear
+            loop's own, in percent of the step (0 when it does not).
+        problems: Each target the design misses, in words; empty when it
+            meets them all.
+    """
+
+    gains: np.ndarray
+    margins: object
+    step: object = None
+    linear_step: object = None
+    windup_overshoot: float = float("nan")
+    problems: list = None
+
+    @property
+    def met(self) -> bool:
+        return not self.problems
+
+
+@dataclass
+class FilterChoice:
+    """The derivative filter chosen against measurement noise; see
+    :meth:`AutoTuner.filter_for_noise`.
+
+    Attributes:
+        n: The chosen filter coefficient (rad/s), or None when no ``n``
+            tried meets the budgets.
+        met: True when one does.
+        effort_rms: ``{n: RMS of the plant input}`` under the noise.
+        phase_margin: ``{n: phase margin}`` of the linear loop (degrees).
+        phase_margin_ideal: The same gains' phase margin with an
+            unfiltered derivative.
+        phase_margin_loss: ``phase_margin_ideal - phase_margin[n]``.
+    """
+
+    n: float | None
+    met: bool
+    effort_rms: dict
+    phase_margin: dict
+    phase_margin_ideal: float
+    phase_margin_loss: float
+
+
+@dataclass
+class StepSearch:
+    """The tuner's search for the fastest step; see :meth:`AutoTuner.search`.
+
+    Attributes:
+        best: The :class:`StepCheck` of the design that settles first among
+            those meeting the linear constraints and the overshoot target.
+        met: True when ``best`` meets every target.
+        evaluated: Gain sets tried.
+        feasible: Of those, how many meet the linear constraints (stable,
+            peaks, phase margin), each run on the plant.
+        gains: ``(feasible, 3)`` array of those gain sets.
+        settling_times, overshoots: Their step's settling time (s) and
+            overshoot (%).
+    """
+
+    best: StepCheck
+    met: bool
+    evaluated: int
+    feasible: int
+    gains: np.ndarray
+    settling_times: np.ndarray
+    overshoots: np.ndarray
+
+
 # The constraints are imposed this far (relative) below the requested Ms / Mt,
 # so that the peak verified on the dense grid, which may sit between the
 # constraint grid's points or carry the solver's constraint tolerance, still
@@ -97,6 +230,35 @@ _PEAK_MARGIN = 1e-4
 # Rounds of constraint-grid refinement after a solve whose verified peak
 # exceeds the request (an exchange method for the semi-infinite constraint).
 _MAX_GRID_REFINEMENTS = 3
+
+
+class _PlantStates:
+    """A plant's continuous states as ``x_op`` flattens them, read before the
+    plant joins a diagram (a child diagram does not list its leaves)."""
+
+    def __init__(self, plant, u):
+        self.plant, self.u = plant, 0.0 if u is None else u
+        with plant.input_ports[0].fixed(self.u):
+            self.context = plant.create_context()
+        flat, self._unravel = ravel_pytree(self.context.continuous_state)
+        self.size = int(np.size(flat))
+        if isinstance(plant, Diagram):
+            self.leaves = [s for s in plant.leaf_systems if s.has_continuous_state]
+        else:
+            self.leaves = [plant] if self.size else []
+
+    def split(self, x):
+        if not self.size:
+            return []
+        parts = self._unravel(jnp.asarray(x, dtype=float).ravel())
+        return list(parts) if isinstance(parts, (list, tuple)) else [parts]
+
+    def output_at(self, x):
+        ctx = self.context
+        if self.size:
+            ctx = ctx.with_continuous_state(self._unravel(jnp.asarray(x, dtype=float).ravel()))
+        with self.plant.input_ports[0].fixed(self.u):
+            return float(np.asarray(self.plant.output_ports[0].eval(ctx)).reshape(-1)[0])
 
 
 def make_closed_loop_pid_system(system, metric, kp=0.1, ki=0.1, kd=0.1, n=100):
@@ -189,6 +351,30 @@ class AutoTuner:
             initial gains and at the upper bounds, spanning two decades
             beyond them; after each solve it is refined where the verified
             peak exceeds the request. A grid given here is used as is.
+        structure: str, optional
+            "PID" (default) tunes kp, ki and kd; "PI" holds kd at 0 and
+            tunes kp and ki.
+        output_min, output_max: float, optional
+            The PID's output limits (the actuator's), on the PID block it
+            designs and in the step it checks; `None` for none.
+        anti_windup_method: str, optional
+            The PID's anti-windup, as on :class:`~jaxonomy.library.PID`:
+            "none" (default), "back_calc" or "clamping".
+        anti_windup_gain: float, optional
+            The back-calculation time constant Tt (s); `None` (default)
+            uses Ti = kp / ki of each design.
+        step: StepTarget, optional
+            A step of the loop the PID will run, on the plant given (not its
+            linearisation): the design minimises that step's integrated
+            absolute error instead of the linear loop's, and fails unless
+            the step meets its targets. When it misses one, `tune` searches
+            the gains (see `search`) and returns the search's design if that
+            meets every target.
+        phase_margin: float, optional
+            The least phase margin (degrees) of the linear loop; a design
+            below it fails. The solve itself keeps only `Ms` and `Mt` (a
+            sensitivity peak Ms implies a phase margin of at least
+            2 asin(1 / (2 Ms))).
 
     Notes:
 
@@ -204,7 +390,12 @@ class AutoTuner:
     `res.Ms_realized` and `res.Mt_realized` (infinite when the closed loop is
     unstable). When either
     exceeds the request, or the closed loop is unstable, `res.success` is False
-    and a warning names the peaks.
+    and a warning names the peaks. With a `phase_margin` or a `step`, the
+    design is checked against them too (`check`), and `res.check` holds the
+    result: the step on the plant, its linear twin and the windup overshoot.
+
+    The solve runs in gains scaled by the starting gains (a zero starting
+    gain by 1), so that its first step is in proportion to them.
 
     """
 
@@ -223,7 +414,35 @@ class AutoTuner:
         add_filter=False,  # NOTE: add measurement filter (currently not implemented)
         method="scipy-slsqp",
         omega_grid=None,
+        structure="PID",
+        output_min=None,
+        output_max=None,
+        anti_windup_method="none",
+        anti_windup_gain=None,
+        step=None,
+        phase_margin=None,
     ):
+        if structure not in ("PID", "PI"):
+            raise ValueError(f"structure must be 'PID' or 'PI'; got {structure!r}")
+        self.structure = structure
+        if structure == "PI":
+            # kd is held at 0: two gains, or three with kd ignored
+            pid_gains_0 = [*list(pid_gains_0)[:2], 0.0]
+            if pid_gains_upper_bounds is not None:
+                pid_gains_upper_bounds = [*list(pid_gains_upper_bounds)[:2], 0.0]
+        self.output_min, self.output_max = output_min, output_max
+        self.anti_windup_method = anti_windup_method
+        self.anti_windup_gain = anti_windup_gain
+        self.step = step
+        self.phase_margin = phase_margin
+        if step is not None:
+            # Before the plant is linearised or added to any diagram: its
+            # states as x_op flattens them, for the step's initial state.
+            layout = _PlantStates(plant, u_op)
+            x0 = step.x0 if step.x0 is not None else x_op
+            x0 = np.zeros(layout.size) if x0 is None else np.asarray(x0, dtype=float).ravel()
+            self._step_plant_states = (layout, x0)
+
         if isinstance(plant, LTISystem):  # LTISystem includes TransferFunction
             linear_plant = plant
             linear_plant.create_context()
@@ -261,6 +480,7 @@ class AutoTuner:
         self.sim_time = sim_time
         self.metric = metric
         self.pid_gains_0 = pid_gains_0
+        self._u_op = u_op
         self.Ms = Ms
         self.Mt = Mt
         self.add_filter = add_filter
@@ -282,6 +502,437 @@ class AutoTuner:
         self.Ps_vectorized = jax.vmap(self.Ps, in_axes=0)
         self.Cs_vectorized = jax.vmap(self.Cs, in_axes=(None, None, None, 0))
         self.vec_absolute = jax.vmap(jnp.absolute)
+
+        if step is not None:
+            step_plant = (
+                LTISystem(self.A, self.B, self.C, self.D, name="plant")
+                if isinstance(plant, LTISystem) else plant
+            )
+            self._build_step_loop(step_plant)
+
+    # ------------------------------------------------------------------
+    # The loop the PID will run: the plant itself, limits included
+    # ------------------------------------------------------------------
+
+    def _build_step_loop(self, plant):
+        step = self.step
+        bias = float(step.bias)
+        layout, x0 = self._step_plant_states
+        self._step_y0 = layout.output_at(x0)
+        self._step_from = (
+            float(self._step_y0) if step.initial_value is None else float(step.initial_value)
+        )
+        self._step_to = float(step.final_value)
+        if self._step_to == self._step_from:
+            raise ValueError("StepTarget: final_value equals the initial value; nothing steps")
+        self._step_duration = float(self.sim_time if step.duration is None else step.duration)
+
+        builder = jaxonomy.DiagramBuilder()
+        plant = builder.add(plant)
+        lo = None if self.output_min is None else self.output_min - bias
+        hi = None if self.output_max is None else self.output_max - bias
+        aw = {}
+        if self.anti_windup_method != "none":
+            aw = dict(anti_windup_method=self.anti_windup_method, anti_windup_gain=1.0)
+        kp, ki, kd = (float(g) for g in self.pid_gains_0)
+        pid = builder.add(
+            PID(kp, ki, kd, self.n, output_min=lo, output_max=hi,
+                enable_output_integrator=True, name="pid", **aw)
+        )
+        ref = builder.add(Step(self._step_from, self._step_to, 0.0, name="ref"))
+        err = builder.add(Adder(2, operators="+-", name="err"))
+        builder.connect(ref.output_ports[0], err.input_ports[0])
+        builder.connect(plant.output_ports[0], err.input_ports[1])
+        builder.connect(err.output_ports[0], pid.input_ports[0])
+        if bias:
+            ff = builder.add(Constant(bias, name="bias"))
+            cmd = builder.add(Adder(2, operators="++", name="command"))
+            builder.connect(pid.output_ports[0], cmd.input_ports[0])
+            builder.connect(ff.output_ports[0], cmd.input_ports[1])
+            builder.connect(cmd.output_ports[0], plant.input_ports[0])
+        else:
+            builder.connect(pid.output_ports[0], plant.input_ports[0])
+        abs_err = builder.add(Abs(name="abs_err"))
+        iae = builder.add(Integrator(initial_state=0.0, name="iae"))
+        builder.connect(err.output_ports[0], abs_err.input_ports[0])
+        builder.connect(abs_err.output_ports[0], iae.input_ports[0])
+        self.step_diagram = builder.build(name="step_loop")
+        self._step_pid, self._step_plant, self._step_iae = pid, plant, iae
+
+        context = self.step_diagram.create_context()
+        for leaf, value in zip(layout.leaves, layout.split(x0)):
+            context = context.with_subcontext(
+                leaf.system_id, context[leaf.system_id].with_continuous_state(value)
+            )
+        self._step_base_context = context
+        self._step_options = SimulatorOptions(rtol=step.rtol, atol=step.atol)
+        self._step_ad_options = SimulatorOptions(
+            rtol=step.rtol, atol=step.atol, enable_autodiff=True, max_major_step_length=0.01,
+        )
+
+    def _step_context(self, pid_params):
+        kp, ki, kd = pid_params[0], pid_params[1], pid_params[2]
+        values = {"kp": kp, "ki": ki, "kd": kd}
+        if self.anti_windup_method != "none":
+            tt = self.anti_windup_gain
+            # Ti = kp / ki, finite at kp = ki = 0
+            values["anti_windup_gain"] = (kp + 1e-12) / (ki + 1e-12) if tt is None else tt
+        sub = self._step_base_context[self._step_pid.system_id].with_parameters(values)
+        return self._step_base_context.with_subcontext(self._step_pid.system_id, sub)
+
+    @partial(jax.jit, static_argnums=(0,))
+    def step_objective(self, pid_params):
+        """The step's integrated absolute error per second, per unit of step,
+        on the plant with the PID's limits and anti-windup."""
+        sol = jaxonomy.simulate(
+            self.step_diagram, self._step_context(pid_params),
+            (0.0, self._step_duration), options=self._step_ad_options,
+        )
+        size = abs(self._step_to - self._step_from)
+        return self._step_iae.output_ports[0].eval(sol.context) / (self._step_duration * size)
+
+    def step_response(self, pid_params):
+        """The step on the plant with the PID's limits and anti-windup:
+        ``(t, y, u, integral_term)`` on the step's sample grid, ``u`` the
+        plant's input (bias included) and ``integral_term`` ``ki`` times the
+        PID's integrator."""
+        from ..simulation import ResultsMode, ResultsOptions
+
+        g = jnp.asarray(pid_params, dtype=float)
+        res = jaxonomy.simulate(
+            self.step_diagram, self._step_context(g), (0.0, self._step_duration),
+            options=self._step_options,
+            results_options=ResultsOptions(
+                mode=ResultsMode.fixed_interval,
+                fixed_results_interval=self.step.sample_interval,
+            ),
+            recorded_signals={
+                "y": self._step_plant.output_ports[0],
+                "u": self._step_pid.output_ports[0],
+                "i": self._step_pid.get_output_port("integrator"),
+            },
+        )
+        u = np.asarray(res.outputs["u"]) + float(self.step.bias)
+        return (
+            np.asarray(res.time), np.asarray(res.outputs["y"]), u,
+            float(g[1]) * np.asarray(res.outputs["i"]),
+        )
+
+    def _linear_step(self, pid_params, t):
+        """The step's metrics on the linear loop (no limits)."""
+        from ..library import LinearizedSystem, step_metrics, step_response
+
+        L = self._loop(pid_params)
+        A, B, C, D = (np.asarray(m, dtype=float) for m in (L.A, L.B, L.C, L.D))
+        k = 1.0 / (1.0 + D[0, 0])
+        T = LinearizedSystem(A - k * B @ C, k * B, k * C, k * D, {})
+        size = self._step_to - self._step_from
+        y = self._step_from + size * np.asarray(step_response(T, t)).reshape(len(t), -1)[:, 0]
+        return step_metrics(
+            t, y, initial_value=self._step_from, final_value=self._step_to,
+            settling_band=self.step.settling_band,
+        )
+
+    def check(self, pid_params, margins=None) -> StepCheck:
+        """Check a design against every target: the peaks and phase margin
+        on the linear loop, and, with a `step`, its step on the plant."""
+        from ..library import loop_margins, step_metrics
+
+        g = np.asarray(self._full(pid_params), dtype=float)
+        if margins is None:
+            margins = loop_margins(self._loop(g))
+        problems = []
+        if not margins.closed_loop_stable:
+            problems.append("the closed loop is unstable")
+        else:
+            if margins.sensitivity_peak > self.Ms:
+                problems.append(f"sensitivity peak {margins.sensitivity_peak:.4g} > Ms = {self.Ms:.4g}")
+            if margins.complementary_sensitivity_peak > self.Mt:
+                problems.append(
+                    f"complementary sensitivity peak {margins.complementary_sensitivity_peak:.4g}"
+                    f" > Mt = {self.Mt:.4g}"
+                )
+            if self.phase_margin is not None and margins.phase_margin < self.phase_margin:
+                problems.append(
+                    f"phase margin {margins.phase_margin:.4g} deg < {self.phase_margin:.4g} deg"
+                )
+        out = StepCheck(gains=g, margins=margins, problems=problems)
+        if self.step is None:
+            return out
+        t, y, _, _ = self.step_response(g)
+        s = self.step
+        out.step = step_metrics(
+            t, y, initial_value=self._step_from, final_value=self._step_to,
+            settling_band=s.settling_band,
+        )
+        if margins.closed_loop_stable:
+            out.linear_step = self._linear_step(g, t)
+            out.windup_overshoot = max(0.0, out.step.overshoot - out.linear_step.overshoot)
+        for name, got, limit, unit in (
+            ("overshoot", out.step.overshoot, s.overshoot, " %"),
+            ("settling time", out.step.settling_time, s.settling_time, " s"),
+            ("rise time", out.step.rise_time, s.rise_time, " s"),
+        ):
+            if limit is not None and not got <= limit:
+                problems.append(f"step {name} {got:.4g}{unit} > {limit:.4g}{unit} on the plant")
+        return out
+
+    def search(self, bounds=None, points=12, refine=True) -> StepSearch:
+        """Search the gains for the step that settles first.
+
+        Gains on a grid (``points`` per gain, logarithmic, with 0 where a
+        bound is 0) are kept when their linear loop is stable and meets
+        ``Ms``, ``Mt`` and ``phase_margin``; each kept design runs its step
+        on the plant, and among those within the overshoot target the one
+        that settles first, and the next two, are refined by a Nelder-Mead
+        search over the logarithms of the gains (``refine``). The result shows the step
+        every feasible design reaches, which is what proves a target out of
+        reach when ``met`` is False.
+
+        Args:
+            bounds: ``[(lo, hi), ...]`` per tuned gain (kp, ki, and kd for a
+                PID); the tuner's bounds by default, which must then be
+                finite above.
+            points: Grid points per gain.
+            refine: Refine the best grid point.
+        """
+        from ..library import loop_margins
+
+        if self.step is None:
+            raise ValueError("AutoTuner.search needs a StepTarget (step=...)")
+        nvar = self._nvar
+        if bounds is None:
+            bounds = list(zip(self.lb, self.ub))[:nvar]
+        bounds = [(float(lo), float(hi)) for lo, hi in bounds]
+        if len(bounds) != nvar or not all(np.isfinite(hi) and hi > 0 for _, hi in bounds):
+            raise ValueError(
+                f"AutoTuner.search: give {nvar} finite (lo, hi) bounds, or finite "
+                "pid_gains_upper_bounds"
+            )
+        axes = []
+        for lo, hi in bounds:
+            if lo > 0:
+                axes.append(np.geomspace(lo, hi, points))
+            else:
+                axes.append(np.concatenate([[0.0], np.geomspace(hi * 1e-3, hi, points - 1)]))
+        grid = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, nvar)
+
+        os_max = np.inf if self.step.overshoot is None else self.step.overshoot
+        feasible, settle, over, checks = [], [], [], {}
+        for x in grid:
+            c = self._quick_check(x, loop_margins)
+            if c is None:
+                continue
+            feasible.append(self._full(x))
+            settle.append(c.step.settling_time)
+            over.append(c.step.overshoot)
+            checks[len(feasible) - 1] = c
+        feasible = np.asarray(feasible).reshape(-1, 3)
+        settle, over = np.asarray(settle), np.asarray(over)
+        if not len(feasible):
+            raise ValueError("AutoTuner.search: no gains on the grid meet the linear constraints")
+        within = over <= os_max
+        order = np.argsort(np.where(within, settle, np.inf)) if within.any() else np.argsort(over)
+        best = checks[int(order[0])]
+        if refine:
+            # from the three fastest grid points
+            best = self._refine([checks[int(k)] for k in order[:3]], bounds, loop_margins)
+        best = self.check(best.gains)
+        return StepSearch(
+            best=best, met=best.met, evaluated=len(grid), feasible=len(feasible),
+            gains=feasible, settling_times=settle, overshoots=over,
+        )
+
+    def _quick_check(self, x, loop_margins):
+        """The check of ``x`` with its step, or None when its linear loop
+        misses a constraint (its step is not run then)."""
+        from ..library import step_metrics
+
+        g = np.asarray(self._full(x), dtype=float)
+        m = loop_margins(self._loop(g))
+        if not m.closed_loop_stable or m.sensitivity_peak > self.Ms:
+            return None
+        if m.complementary_sensitivity_peak > self.Mt:
+            return None
+        if self.phase_margin is not None and not m.phase_margin >= self.phase_margin:
+            return None
+        t, y, _, _ = self.step_response(g)
+        if not np.all(np.isfinite(y)):
+            return None
+        metrics = step_metrics(
+            t, y, initial_value=self._step_from, final_value=self._step_to,
+            settling_band=self.step.settling_band,
+        )
+        return StepCheck(gains=g, margins=m, step=metrics, problems=[])
+
+    def _refine(self, starts, bounds, loop_margins):
+        """Nelder-Mead over the logarithms of the gains from each of
+        ``starts``: the settling time, among designs meeting the linear
+        constraints and the overshoot target. A gain at 0 starts at a
+        thousandth of its upper bound, the grid's smallest nonzero value."""
+        os_max = np.inf if self.step.overshoot is None else self.step.overshoot
+        hi = np.array([b[1] for b in bounds])
+        lo = np.array([max(b[0], b[1] * 1e-4) for b in bounds])
+        found = {"check": starts[0], "score": self._score(starts[0], os_max)}
+
+        def score(z):
+            c = self._quick_check(np.clip(np.exp(z), lo, hi), loop_margins)
+            if c is None:
+                return 1e6
+            s = self._score(c, os_max)
+            if s < found["score"]:
+                found.update(check=c, score=s)
+            return s
+
+        for start in starts:
+            x = np.clip(np.asarray(start.gains)[: self._nvar], lo, hi)
+            minimize(
+                score, np.log(x), method="Nelder-Mead",
+                options={"maxfev": 60 * self._nvar, "xatol": 1e-3, "fatol": 1e-4},
+            )
+        return found["check"]
+
+    @staticmethod
+    def _score(check, os_max):
+        """Settling time, plus a penalty for overshoot past the target."""
+        st = check.step.settling_time
+        st = 1e3 if not np.isfinite(st) else st
+        return st + max(0.0, check.step.overshoot - os_max)
+
+    def filter_for_noise(
+        self, pid_params, noise_std, effort_rms_max, *, correlation_time=1e-3,
+        n_grid=(10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0), phase_margin_loss_max=None,
+        duration=1.0, settle_time=0.2, seed=0,
+    ) -> "FilterChoice":
+        """Choose the derivative filter coefficient ``n`` against a stated
+        measurement noise.
+
+        For each ``n`` of ``n_grid`` the linear loop (the plant linearised at
+        the operating point, the PID with these gains and that filter, its
+        output limits taken about the operating point's input ``u_op``) runs
+        at rest for ``duration`` with band-limited white noise of standard
+        deviation ``noise_std`` and correlation time ``correlation_time``
+        (:class:`~jaxonomy.library.WhiteNoise`, seeded) added to the
+        measurement; the control effort is the RMS of the plant's input
+        after ``settle_time``. The phase margin of each loop is compared with
+        that of the same gains with an unfiltered derivative. The choice is
+        the largest ``n`` (the least phase lost) whose effort is within
+        ``effort_rms_max`` and, if given, whose phase margin loss is within
+        ``phase_margin_loss_max`` degrees.
+        """
+        from ..library import Gain, WhiteNoise, loop_margins
+        from ..simulation import ResultsMode, ResultsOptions
+
+        g = np.asarray(self._full(pid_params), dtype=float)
+        u_op = 0.0 if self._u_op is None else float(np.asarray(self._u_op).reshape(-1)[0])
+        lo = None if self.output_min is None else self.output_min - u_op
+        hi = None if self.output_max is None else self.output_max - u_op
+        aw = {}
+        if self.anti_windup_method != "none":
+            aw = dict(anti_windup_method=self.anti_windup_method, anti_windup_gain=self._tt(g))
+        b = jaxonomy.DiagramBuilder()
+        plant = b.add(LTISystem(self.A, self.B, self.C, self.D, name="plant"))
+        pid = b.add(PID(*g, float(n_grid[0]), output_min=lo, output_max=hi, name="pid", **aw))
+        noise = b.add(WhiteNoise(correlation_time, noise_std**2, seed=seed, name="noise"))
+        meas = b.add(Adder(2, operators="++", name="measured"))
+        err = b.add(Gain(-1.0, name="err"))
+        b.connect(plant.output_ports[0], meas.input_ports[0])
+        b.connect(noise.output_ports[0], meas.input_ports[1])
+        b.connect(meas.output_ports[0], err.input_ports[0])
+        b.connect(err.output_ports[0], pid.input_ports[0])
+        b.connect(pid.output_ports[0], plant.input_ports[0])
+        loop = b.build(name="noise_loop")
+        base = loop.create_context()
+        effort, pm = {}, {}
+        for n in n_grid:
+            ctx = base.with_subcontext(pid.system_id, base[pid.system_id].with_parameters({"n": float(n)}))
+            res = jaxonomy.simulate(
+                loop, ctx, (0.0, duration),
+                options=SimulatorOptions(rtol=1e-6, atol=1e-8, max_major_step_length=correlation_time),
+                results_options=ResultsOptions(
+                    mode=ResultsMode.fixed_interval, fixed_results_interval=correlation_time / 2,
+                ),
+                recorded_signals={"u": pid.output_ports[0]},
+            )
+            u = np.asarray(res.outputs["u"])[np.asarray(res.time) >= settle_time]
+            effort[float(n)] = float(np.sqrt(np.mean((u - u.mean()) ** 2)))
+            pm[float(n)] = float(loop_margins(self._loop(g, n)).phase_margin)
+        pm_ideal = self._ideal_derivative_phase_margin(g)
+        ok = [
+            n for n in effort
+            if effort[n] <= effort_rms_max
+            and (phase_margin_loss_max is None or pm_ideal - pm[n] <= phase_margin_loss_max)
+        ]
+        chosen = max(ok) if ok else None
+        return FilterChoice(
+            n=chosen, met=chosen is not None, effort_rms=effort, phase_margin=pm,
+            phase_margin_ideal=pm_ideal,
+            phase_margin_loss=float("nan") if chosen is None else pm_ideal - pm[chosen],
+        )
+
+    def _ideal_derivative_phase_margin(self, pid_params):
+        """The phase margin of the gains with an unfiltered derivative,
+        ``C = kp + ki/s + kd s``, from the loop's response on a dense grid."""
+        from ..library import loop_margins
+
+        kp, ki, kd = (float(v) for v in pid_params)
+        freqs = self._characteristic_frequencies([np.asarray(pid_params, dtype=float)])
+        w = self._log_grid(freqs, decades_beyond=3, points_per_decade=2000)
+        A, B, C, D = self._plant_matrices()
+        s = 1j * w
+        X = np.linalg.solve(
+            s[:, None, None] * np.eye(A.shape[0]) - A,
+            np.broadcast_to(B, (s.size,) + B.shape).astype(complex),
+        )
+        P = (C @ X)[:, 0, 0] + D[0, 0]
+        return float(loop_margins((w, P * (kp + ki / s + kd * s))).phase_margin)
+
+    def _tt(self, pid_params):
+        """The back-calculation time constant of a design: as given, or Ti."""
+        if self.anti_windup_gain is not None:
+            return float(self.anti_windup_gain)
+        kp, ki = float(pid_params[0]), float(pid_params[1])
+        return (kp + 1e-12) / (ki + 1e-12)
+
+    def block(self, pid_params, kind="PID", *, dt=None, n=None, name="pid", **kwargs):
+        """The design as a block, with the tuner's output limits and
+        anti-windup (Tt as given, or Ti = kp / ki of the design).
+
+        ``kind`` is "PID" (filter ``n``, the tuner's by default),
+        "PIDDiscrete" or "PIDController2DOF" (sample period ``dt``; with a
+        derivative gain, a backward-Euler derivative filter of coefficient
+        ``n``, which approximates the continuous one when ``n dt`` is
+        small). Further keyword arguments go to the block, such as the 2-DOF
+        PID's setpoint weights ``b`` and ``c``.
+        """
+        from ..library import PIDController2DOF, PIDDiscrete
+
+        kp, ki, kd = (float(v) for v in self._full(pid_params))
+        n = float(self.n if n is None else n)
+        limits = dict(output_min=self.output_min, output_max=self.output_max)
+        if self.anti_windup_method != "none":
+            limits.update(
+                anti_windup_method=self.anti_windup_method,
+                anti_windup_gain=self._tt([kp, ki, kd]),
+            )
+        if kind == "PID":
+            return PID(kp, ki, kd, n, name=name, **limits, **kwargs)
+        if kind not in ("PIDDiscrete", "PIDController2DOF"):
+            raise ValueError(f"kind must be 'PID', 'PIDDiscrete' or 'PIDController2DOF'; got {kind!r}")
+        if dt is None:
+            raise ValueError(f"AutoTuner.block: a {kind} needs its sample period dt")
+        filt = {} if kd == 0.0 else dict(filter_type="backward", filter_coefficient=n)
+        cls = PIDDiscrete if kind == "PIDDiscrete" else PIDController2DOF
+        return cls(dt, kp=kp, ki=ki, kd=kd, name=name, **filt, **limits, **kwargs)
+
+    @property
+    def _nvar(self):
+        return 2 if self.structure == "PI" else 3
+
+    def _full(self, x):
+        """``[kp, ki, kd]`` from the tuned gains (``kd = 0`` for a PI)."""
+        x = np.asarray(x, dtype=float).ravel()
+        return x if self._nvar == 3 else np.concatenate([x[:2], [0.0]])
 
     @partial(jax.jit, static_argnums=(0,))
     def objective(self, pid_params):
@@ -431,13 +1082,14 @@ class AutoTuner:
         )
         return np.linalg.eigvals(A_cl)
 
-    def _loop(self, pid_params):
-        """The loop ``L = P C`` with the PID block the tuner designs, as a
-        :class:`LinearizedSystem` (PID states first, then the plant's)."""
+    def _loop(self, pid_params, n=None):
+        """The loop ``L = P C`` with the PID block the tuner designs (filter
+        ``n``, the tuner's by default), as a :class:`LinearizedSystem` (PID
+        states first, then the plant's)."""
         from ..library import LinearizedSystem
 
         kp, ki, kd = (float(g) for g in np.asarray(pid_params, dtype=float))
-        n = float(self.n)
+        n = float(self.n if n is None else n)
         Ac = np.array([[0.0, 1.0], [0.0, -n]])
         Bc = np.array([[0.0], [1.0]])
         Cc = np.array([[ki * n, (kp * n + ki) - (kp + kd * n) * n]])
@@ -468,7 +1120,7 @@ class AutoTuner:
         )
 
     def tune(self):
-        x0 = jnp.array(self.pid_gains_0)
+        x0 = jnp.array(self._full(self.pid_gains_0[: self._nvar]))
         grid = np.asarray(self.omega_grid)
         rounds = _MAX_GRID_REFINEMENTS if self._refine_grid else 0
         print(f"Tuning with {self.method}")
@@ -500,6 +1152,30 @@ class AutoTuner:
                 problems.append(
                     f"complementary sensitivity peak {Mt_r:.4g} > Mt = {self.Mt:.4g}"
                 )
+        if self.phase_margin is not None or self.step is not None:
+            res.check = self.check(res.x)
+            problems = list(res.check.problems)
+            if problems and self.step is not None:
+                if np.all(np.isfinite(np.asarray(self.ub, dtype=float)[: self._nvar])):
+                    res.search = self.search()
+                    if res.search.met:
+                        note = "; ".join(problems)
+                        res.x, res.check, problems = res.search.best.gains, res.search.best, []
+                        res.Ms_realized = float(res.check.margins.sensitivity_peak)
+                        res.Mt_realized = float(res.check.margins.complementary_sensitivity_peak)
+                        res.message = (
+                            f"the solve's design missed ({note}); AutoTuner.search's "
+                            f"design meets every target (solver: {res.message})"
+                        )
+                    else:
+                        b = res.search.best.step
+                        problems.append(
+                            f"no design of AutoTuner.search's {res.search.feasible} feasible "
+                            f"ones meets the step: the fastest settles in "
+                            f"{b.settling_time:.4g} s with {b.overshoot:.4g} % overshoot"
+                        )
+                else:
+                    problems.append("give finite pid_gains_upper_bounds to search the gains")
         if problems:
             note = "AutoTuner design misses its constraints: " + "; ".join(problems)
             res.success = False
@@ -508,17 +1184,35 @@ class AutoTuner:
         return res.x, res
 
     def _solve(self, x0, omega_grid):
-        bounds = list(zip(self.lb, self.ub))
+        # The solve runs in gains scaled by the start (a zero gain by 1), so
+        # that SLSQP's first step, the objective's gradient, is in proportion
+        # to them; a PI's kd is not a variable.
+        nvar = self._nvar
+        start = np.asarray(x0, dtype=float)[:nvar]
+        scale = np.where(start != 0.0, np.abs(start), 1.0)
+        s = jnp.asarray(scale)
 
-        obj = jax.jit(self.objective)
+        def full(z):
+            g = z * s
+            return g if nvar == 3 else jnp.concatenate([g, jnp.zeros(1)])
 
-        def constraints(pid_params):
-            return self._constraints_on_grid(pid_params, omega_grid)
+        base_objective = self.objective if self.step is None else self.step_objective
+
+        def objective(z):
+            return base_objective(full(z))
+
+        bounds = [(lo / k, hi / k) for (lo, hi), k in zip(list(zip(self.lb, self.ub))[:nvar], scale)]
+        x0 = jnp.asarray(start / scale)
+
+        obj = jax.jit(objective)
+
+        def constraints(z):
+            return self._constraints_on_grid(full(z), omega_grid)
 
         cons = jax.jit(constraints)
 
-        obj_grad = jax.grad(self.objective)
-        obj_hess = jax.jit(jax.hessian(self.objective))
+        obj_grad = jax.grad(objective)
+        obj_hess = jax.jit(jax.hessian(objective))
 
         cons_jac = jax.jit(jax.jacfwd(constraints))
 
@@ -640,6 +1334,7 @@ class AutoTuner:
 
         else:
             raise ValueError("Invalid method")
+        res.x = np.asarray(full(jnp.asarray(res.x, dtype=float)))
         return res
 
     def plot_freq_response(

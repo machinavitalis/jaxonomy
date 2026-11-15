@@ -5,7 +5,7 @@
 from abc import ABC, abstractmethod
 import contextlib
 from functools import partial
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 import dataclasses
 from dataclasses import dataclass
 
@@ -75,6 +75,74 @@ def _reshape(A, B, C, D):
     assert D.shape == (p, m)
 
     return A, B, C, D, n, m, p
+
+
+_ANTI_WINDUP_METHODS = ("none", "back_calc", "clamping")
+
+
+def _check_anti_windup(block, method, gain, min_gain=0.0):
+    """Refuse an unknown anti-windup method, or a back-calculation time
+    constant at or below ``min_gain`` (0, or half the sample period for a
+    discrete block, below which the correction overshoots every tick)."""
+    if method not in _ANTI_WINDUP_METHODS:
+        raise ValueError(
+            f"{block}: anti_windup_method must be one of "
+            f"{_ANTI_WINDUP_METHODS!r}; got {method!r}"
+        )
+    if method == "back_calc" and isinstance(gain, (int, float)) and gain <= min_gain:
+        raise ValueError(
+            f"{block}: anti_windup_gain, the back-calculation time constant Tt, "
+            f"must be above {min_gain:g} s; got {gain!r}"
+        )
+
+
+def _clip(u, output_min, output_max):
+    """``u`` within the output limits that are set (``None``: no limit)."""
+    if output_max is not None:
+        u = npa.minimum(u, output_max)
+    if output_min is not None:
+        u = npa.maximum(u, output_min)
+    return u
+
+
+def _per_ki(correction, ki):
+    """``correction`` to the integral term ``ki * e_int``, as a change of
+    ``e_int``: divided by ``ki`` (no change where ``ki`` is 0, which has no
+    integral term to wind up). Written with ``min`` and ``max`` and no
+    comparison, so the update stays within the smooth operations code
+    generators take: ``m`` is exactly 1 for ``|ki| >= 1e-12``, where the
+    result is exactly ``correction / ki``, and 0 at ``ki = 0``."""
+    m = npa.minimum(1.0, npa.maximum(ki, -ki) * 1e12)
+    return m * correction / (ki + (1.0 - m))
+
+
+def _integral_rate(method, e, u_unsat, u_sat, ki, tt, layer=None):
+    """The rate of change of the error integral that ``ki`` multiplies,
+    under the anti-windup ``method``, given the output before (``u_unsat``)
+    and after (``u_sat``) the limits.
+
+    ``"back_calc"``: ``e - (u_unsat - u_sat) / (ki tt)``: while saturated,
+    the integral term ``ki * integral`` approaches the value that gives the
+    saturated output with time constant ``tt``, whatever ``ki``.
+    ``"clamping"``: 0 while the output is saturated and the integral term
+    would push it further into the limit, ``e`` otherwise. With ``layer``
+    (an output amount), the rate falls linearly from ``e`` at the limit to
+    0 at ``layer`` beyond it instead of switching: in continuous time a
+    clamped integrator slides along the limit, and a switch there would
+    hold an adaptive solver to steps of a fraction of a microsecond.
+    ``"none"``: ``e``.
+    """
+    if method == "back_calc":
+        return e - _per_ki((u_unsat - u_sat) / tt, ki)
+    if method == "clamping":
+        excess = u_unsat - u_sat
+        aligned = npa.sign(ki * e) == npa.sign(excess)
+        if layer is None:
+            pushing = npa.logical_and(excess != 0, aligned)
+            return npa.where(pushing, npa.zeros_like(e), e)
+        fade = npa.clip(1.0 - npa.abs(excess) / layer, 0.0, 1.0)
+        return e * npa.where(aligned, fade, npa.ones_like(fade))
+    return e
 
 
 class LTISystemBase(LeafSystem, ABC):
@@ -307,10 +375,29 @@ class PID(LTISystem):
             False).
         enable_output_integrator: Add output port 1, the integrator, so a
             run can record it (default: False).
+        output_min: Lower limit of the control signal; ``None`` (default)
+            for none. With either limit set, port 0 is the limited signal.
+        output_max: Upper limit of the control signal; ``None`` (default)
+            for none.
+        anti_windup_method: What the integrator does while the output is
+            limited (default ``"none"``: it integrates the error as if it
+            were not). A no-op unless ``output_min`` or ``output_max`` is
+            set.
+
+            * ``"back_calc"``: back-calculation. The integrator is fed
+              ``e - (u - u_limited) / (ki * anti_windup_gain)``, so the
+              integral term approaches the value that gives the limited
+              output with time constant ``anti_windup_gain``.
+            * ``"clamping"``: conditional integration. The integrator
+              stops while the output is limited and the error would drive
+              it further into the limit.
+        anti_windup_gain: The back-calculation time constant ``Tt``, in
+            seconds (default 1.0); a common choice is between
+            ``sqrt(Ti Td)`` and ``Ti = kp / ki``.
     """
 
     @parameters(
-        dynamic=["kp", "ki", "kd", "n"],
+        dynamic=["kp", "ki", "kd", "n", "output_min", "output_max"],
         static=["initial_state"],
     )
     def __init__(
@@ -322,11 +409,23 @@ class PID(LTISystem):
         initial_state=0.0,
         enable_external_initial_state=False,
         enable_output_integrator=False,
+        output_min: Optional[float] = None,
+        output_max: Optional[float] = None,
+        anti_windup_method: Literal["none", "back_calc", "clamping"] = "none",
+        anti_windup_gain: float = 1.0,
         **kwargs,
     ):
+        _check_anti_windup("PID", anti_windup_method, anti_windup_gain)
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         initialize_states = npa.array([initial_state, 0.0])
         super().__init__(A, B, C, D, initialize_states=initialize_states, **kwargs)
+        self._limited = output_min is not None or output_max is not None
+        self._anti_windup_method = anti_windup_method if self._limited else "none"
+        if anti_windup_method != "none":
+            # Declared only when asked for, so a PID without anti-windup keeps
+            # the parameters (and the document and fingerprint) it had.
+            self.declare_static_parameter("anti_windup_method", anti_windup_method)
+            self.declare_dynamic_parameter("anti_windup_gain", anti_windup_gain)
         self.initial_state_index = None
         if enable_external_initial_state:
             self.initial_state_index = self.declare_input_port()
@@ -357,7 +456,10 @@ class PID(LTISystem):
         A, B, C, D, _, _, _ = _reshape(A, B, C, D)
 
         # the error only; an initial-state port is not read here
-        return self._eval_output_base(C, D, state, *inputs[:1])
+        u = self._eval_output_base(C, D, state, *inputs[:1])
+        if self._limited:
+            u = _clip(u, params.get("output_min"), params.get("output_max"))
+        return u
 
     def ode(self, time, state, u, *_initial_state, **params):
         kp, ki, kd, n = params["kp"], params["ki"], params["kd"], params["n"]
@@ -365,7 +467,27 @@ class PID(LTISystem):
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         A, B, C, D, _, _, _ = _reshape(A, B, C, D)
 
-        return super().ode(time, state, u, A=A, B=B)
+        xdot = super().ode(time, state, u, A=A, B=B)
+        if self._anti_windup_method == "none":
+            return xdot
+        # The integral I = n x[0] + x[1] has I' = e; anti-windup changes that
+        # rate, through x[0] so that the derivative filter's state n x[1] is
+        # left alone (at n = 0 there is no filter and I is x[1]).
+        e = npa.reshape(u, ())
+        x = state.continuous_state
+        u_unsat = npa.reshape(npa.matmul(C, x), ()) + npa.reshape(D, ()) * e
+        lo, hi = params.get("output_min"), params.get("output_max")
+        u_sat = _clip(u_unsat, lo, hi)
+        # The clamp fades out over 0.1 % of the limits' size beyond them.
+        sizes = [npa.abs(lim) for lim in (lo, hi) if lim is not None]
+        scale = sizes[0] if len(sizes) == 1 else npa.maximum(*sizes)
+        rate = _integral_rate(
+            self._anti_windup_method, e, u_unsat, u_sat, ki,
+            params["anti_windup_gain"], layer=1e-3 * scale + 1e-12,
+        )
+        change = rate - e
+        m = npa.minimum(1.0, npa.maximum(n, -n) * 1e12)
+        return xdot + npa.stack([m * change / (n + (1.0 - m)), (1.0 - m) * change])
 
     def initialize(self, kp, ki, kd, n, initial_state, **kwargs):
         A, B, C, D = self._get_abcd(kp, ki, kd, n)

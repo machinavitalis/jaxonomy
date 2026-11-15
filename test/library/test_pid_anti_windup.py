@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+
+"""``PID`` and ``PIDDiscrete`` keep their output limits without winding up.
+
+The plant is a DC motor speed loop with a 12 V supply, quadratic drag, a
+flexible load (a shaft mode at 141 rad/s) and a 2 ms speed sensor. The
+gains are a linear design (sensitivity peak 1.307 on the plant linearised at
+40 rad/s), run from rest to 40 rad/s, where the supply saturates for the
+first ~0.1 s.
+"""
+
+import warnings
+
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+import jaxonomy
+from jaxonomy import library as lib
+
+pytestmark = pytest.mark.minimal
+
+R, L, KT, KE, J, B = 2.0, 0.01, 0.1, 0.1, 0.002, 0.001
+JL, KS, CS, BL, DRAG, TAU_SENSOR, V_MAX = 0.002, 20.0, 0.004, 0.0005, 5e-5, 0.002, 12.0
+W_REF = 40.0
+# The linear design: AutoTuner(Ms=Mt=1.307) on the motor linearised at 40 rad/s.
+KP, KI, N = 0.185137211, 2.04561187, 100.0
+DT = 1e-3
+
+
+def motor():
+    """Voltage ``v`` in (through the 12 V supply limit); the measured speed
+    ``omega_meas`` (port 0) and the load speed ``omega`` (port 1) out."""
+    b = jaxonomy.DiagramBuilder()
+    add, c = b.add, b.connect
+    v = add(lib.Saturate(upper_limit=V_MAX, lower_limit=-V_MAX, name="v_limit"))
+    volt = add(lib.Adder(3, operators="+--", name="volt_net"))
+    i = add(lib.Integrator(0.0, name="i"))
+    inv_l, r, ke, kt = (add(lib.Gain(g, name=k)) for k, g in (("inv_L", 1 / L), ("R", R), ("Ke", KE), ("Kt", KT)))
+    w, wl, twist = (add(lib.Integrator(0.0, name=k)) for k in ("w", "w_load", "twist"))
+    fb, drag, ks, cs = (add(lib.Gain(g, name=k)) for k, g in (("b", B), ("drag", DRAG), ("ks", KS), ("cs", CS)))
+    absw, ww = add(lib.Abs(name="abs_w")), add(lib.Product(2, name="w_abs_w"))
+    rate = add(lib.Adder(2, operators="+-", name="twist_rate"))
+    torque = add(lib.Adder(5, operators="+----", name="motor_torque"))
+    load = add(lib.Adder(3, operators="++-", name="load_torque"))
+    inv_j, bl, inv_jl = (add(lib.Gain(g, name=k)) for k, g in (("inv_J", 1 / J), ("bL", BL), ("inv_JL", 1 / JL)))
+    sensor = add(lib.TransferFunction([1.0], [TAU_SENSOR, 1.0], name="sensor"))
+    for src, dst in (
+        (v, (volt, 0)), (r, (volt, 1)), (ke, (volt, 2)), (volt, (inv_l, 0)), (inv_l, (i, 0)),
+        (i, (r, 0)), (i, (kt, 0)), (w, (ke, 0)), (w, (fb, 0)), (w, (absw, 0)), (w, (ww, 0)),
+        (absw, (ww, 1)), (ww, (drag, 0)), (w, (rate, 0)), (wl, (rate, 1)), (rate, (twist, 0)),
+        (rate, (cs, 0)), (twist, (ks, 0)), (kt, (torque, 0)), (fb, (torque, 1)), (drag, (torque, 2)),
+        (ks, (torque, 3)), (cs, (torque, 4)), (torque, (inv_j, 0)), (inv_j, (w, 0)), (ks, (load, 0)),
+        (cs, (load, 1)), (bl, (load, 2)), (wl, (bl, 0)), (load, (inv_jl, 0)), (inv_jl, (wl, 0)),
+        (wl, (sensor, 0)),
+    ):
+        c(src.output_ports[0], dst[0].input_ports[dst[1]])
+    b.export_input(v.input_ports[0], "v")
+    b.export_output(sensor.output_ports[0], "omega_meas")
+    b.export_output(wl.output_ports[0], "omega")
+    return b.build(name="motor")
+
+
+def trim_state(w0=W_REF):
+    """The motor's steady state at load speed ``w0``, and its voltage."""
+    i0 = (B * w0 + DRAG * w0 * w0 + BL * w0) / KT
+    x = [jnp.array(i0), jnp.array(w0), jnp.array(w0), jnp.array(BL * w0 / KS), jnp.array([w0 * TAU_SENSOR])]
+    return x, R * i0 + KE * w0
+
+
+def speed_loop(pid, ref):
+    b = jaxonomy.DiagramBuilder()
+    m, p, r = b.add(motor()), b.add(pid), b.add(ref)
+    e = b.add(lib.Adder(2, operators="+-", name="err"))
+    b.connect(r.output_ports[0], e.input_ports[0])
+    b.connect(m.output_ports[0], e.input_ports[1])
+    b.connect(e.output_ports[0], p.input_ports[0])
+    b.connect(p.output_ports[0], m.input_ports[0])
+    return b.build(name="loop"), m, p
+
+
+def run(loop, motor_block, pid_block, t_end, context=None):
+    context = loop.create_context() if context is None else context
+    res = jaxonomy.simulate(
+        loop, context, (0.0, t_end),
+        recorded_signals={
+            "omega": motor_block.output_ports[1],
+            "u": pid_block.output_ports[0],
+            "integrator": pid_block.get_output_port("integrator"),
+        },
+        options=jaxonomy.SimulatorOptions(rtol=1e-8, atol=1e-10, max_major_step_length=DT, buffer_length=50_000),
+    )
+    return np.asarray(res.time), {k: np.asarray(v) for k, v in res.outputs.items()}
+
+
+def make_pid(discrete, **kwargs):
+    if discrete:
+        return lib.PIDDiscrete(DT, kp=KP, ki=KI, kd=0.0, enable_output_integrator=True, name="pid", **kwargs)
+    return lib.PID(KP, KI, 0.0, N, enable_output_integrator=True, name="pid", **kwargs)
+
+
+def linear_overshoot(discrete):
+    """The loop's own overshoot: the same gains from the trim at 40 rad/s on a
+    0.4 rad/s step, which never reaches the limit."""
+    x0, v0 = trim_state()
+    pid = make_pid(discrete)
+    loop, m, p = speed_loop(pid, lib.Step(W_REF, W_REF + 0.4, 0.0, name="ref"))
+    # the motor at its trim, the integral term holding the trim voltage
+    motor_ctx = loop.create_context()
+    for leaf, value in zip([m[k] for k in ("i", "w", "w_load", "twist", "sensor")], x0):
+        motor_ctx = motor_ctx.with_subcontext(leaf.system_id, motor_ctx[leaf.system_id].with_continuous_state(value))
+    if discrete:
+        sub = motor_ctx[p.system_id]
+        motor_ctx = motor_ctx.with_subcontext(
+            p.system_id, sub.with_discrete_state(sub.discrete_state._replace(integral=jnp.array(v0 / KI)))
+        )
+    else:
+        motor_ctx = motor_ctx.with_subcontext(
+            p.system_id, motor_ctx[p.system_id].with_continuous_state(jnp.array([v0 / (KI * N), 0.0]))
+        )
+    t, out = run(loop, m, p, 3.0, motor_ctx)
+    assert np.all(np.abs(out["u"]) < V_MAX)  # linear: the limit is never reached
+    return lib.step_metrics(t, out["omega"], initial_value=W_REF, final_value=W_REF + 0.4).overshoot
+
+
+def from_rest(discrete, **kwargs):
+    loop, m, p = speed_loop(make_pid(discrete, **kwargs), lib.Constant(W_REF, name="ref"))
+    t, out = run(loop, m, p, 3.0)
+    metrics = lib.step_metrics(t, out["omega"], initial_value=0.0, final_value=W_REF, settling_band=0.02)
+    return metrics, out
+
+
+@pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
+def test_without_anti_windup_the_motor_loop_winds_up(discrete):
+    """The repro: the integral term passes the supply and overshoot grows by half."""
+    own = linear_overshoot(discrete)
+    metrics, out = from_rest(discrete)
+    assert metrics.overshoot > own + 5.0
+    assert np.max(KI * out["integrator"]) > V_MAX * 1.2
+
+
+@pytest.mark.parametrize("method", ["back_calc", "clamping"])
+@pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
+def test_anti_windup_on_the_motor_leaves_no_windup_overshoot(discrete, method):
+    """The same gains with limits and anti-windup: the overshoot after
+    saturation is no larger than the loop's own, and the integral term stays
+    within the supply for the whole run."""
+    own = linear_overshoot(discrete)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", category=jaxonomy.simulation.EarlyStopWarning)
+        metrics, out = from_rest(
+            discrete, output_min=-V_MAX, output_max=V_MAX, anti_windup_method=method,
+            anti_windup_gain=KP / KI,
+        )
+    assert metrics.overshoot <= own + 0.5, (metrics.overshoot, own)
+    assert np.all(np.abs(out["u"]) <= V_MAX * (1 + 1e-12))
+    assert np.all(np.abs(KI * out["integrator"]) <= V_MAX)
+    assert metrics.settled
+
+
+def _saturated(block, e, t_end):
+    b = jaxonomy.DiagramBuilder()
+    pid = b.add(block)
+    src = b.add(lib.Constant(e, name="e"))
+    b.connect(src.output_ports[0], pid.input_ports[0])
+    d = b.build()
+    r = jaxonomy.simulate(
+        d, d.create_context(), (0.0, t_end),
+        recorded_signals={"u": pid.output_ports[0], "i": pid.get_output_port("integrator")},
+        options=jaxonomy.SimulatorOptions(rtol=1e-10, atol=1e-12, max_major_step_length=DT),
+    )
+    return np.asarray(r.time), np.asarray(r.outputs["u"]), np.asarray(r.outputs["i"])
+
+
+@pytest.mark.parametrize("ki", [6.0, 0.5])
+def test_continuous_back_calculation_unwinds_with_the_stated_time_constant(ki):
+    """Saturated with no error, the integral term's excess over the limit
+    decays as exp(-t / Tt), whatever ki."""
+    tt, u_max, excess0, n = 0.1, 1.0, 5.0, 50.0
+    block = lib.PID(
+        0.0, ki, 0.0, n, initial_state=(u_max + excess0) / (ki * n), output_max=u_max,
+        anti_windup_method="back_calc", anti_windup_gain=tt, enable_output_integrator=True,
+        name="pid",
+    )
+    t, u, i = _saturated(block, 0.0, 0.3)
+    np.testing.assert_allclose(ki * i - u_max, excess0 * np.exp(-t / tt), rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(u, u_max)
+
+
+def test_continuous_clamping_holds_the_integrator_while_the_error_pushes():
+    block = lib.PID(
+        2.0, 3.0, 0.1, 50.0, output_min=-1.0, output_max=1.0, anti_windup_method="clamping",
+        enable_output_integrator=True, name="pid",
+    )
+    t, u, i = _saturated(block, 1.0, 0.5)
+    # kp e alone is past the limit: the integral never moves past the fade
+    # layer (0.1 % of the limit) and the output stays at the limit.
+    assert np.max(np.abs(i)) < 2e-3
+    np.testing.assert_allclose(u[t > 0.05], 1.0)
+
+
+def test_defaults_add_no_parameter_and_keep_the_document():
+    from jaxonomy.dashboard.serialization.to_model_json import _jaxonomy_to_model_parameters
+
+    plain = lib.PID(1.0, 2.0, 0.1, 100.0, name="pid")
+    assert set(plain.parameters) == {"A", "B", "C", "D", "initialize_states", "kp", "ki", "kd", "n", "initial_state"}
+    assert set(_jaxonomy_to_model_parameters(plain)) == {"Kp", "Ki", "Kd", "N", "initial_state"}
+    disc = lib.PIDDiscrete(DT, kp=1.0, ki=2.0, kd=0.0, name="pid")
+    assert set(disc.parameters) == {"dt", "filter_type", "filter_coefficient", "kp", "ki", "kd", "initial_state"}
+
+
+@pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
+def test_limits_and_anti_windup_survive_the_model_document(discrete):
+    import json
+
+    from jaxonomy.dashboard.serialization.from_model_json import load_model, load_model_strict
+    from jaxonomy.dashboard.serialization.to_model_json import convert
+
+    def dumps(diagram):
+        return json.dumps(convert(diagram)[0].to_dict())
+
+    kwargs = dict(output_min=-V_MAX, output_max=V_MAX, anti_windup_method="clamping", anti_windup_gain=0.05)
+    pid = (lib.PIDDiscrete(DT, kp=KP, ki=KI, kd=0.0, name="pid", **kwargs) if discrete
+           else lib.PID(KP, KI, 0.0, N, name="pid", **kwargs))
+    b = jaxonomy.DiagramBuilder()
+    b.add(pid)
+    err = b.add(lib.Constant(1.0, name="e"))
+    b.connect(err.output_ports[0], pid.input_ports[0])
+    first = dumps(b.build(name="root"))
+    for load in (load_model, load_model_strict):
+        loaded = load(json.loads(first)).diagram
+        pid = loaded["pid"]
+        assert pid._anti_windup_method == "clamping"
+        for name, value in kwargs.items():
+            got = pid.parameters[name].get()
+            assert (got == value) if isinstance(value, str) else float(got) == value
+        assert dumps(loaded) == first
+
+
+def test_an_unknown_method_or_a_too_short_time_constant_is_refused():
+    with pytest.raises(ValueError, match="anti_windup_method"):
+        lib.PID(1.0, 1.0, 0.0, 100.0, output_max=1.0, anti_windup_method="clamp")
+    with pytest.raises(ValueError, match="anti_windup_gain"):
+        lib.PIDDiscrete(DT, output_max=1.0, anti_windup_method="back_calc", anti_windup_gain=DT / 4)

@@ -5,7 +5,7 @@
 from __future__ import annotations
 import re
 import warnings
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Optional
 from functools import partial, wraps
 from collections import namedtuple
 from enum import IntEnum
@@ -27,7 +27,13 @@ from ..framework import (
 from ..backend import cond, numpy_api as npa
 from ..lazy_loader import LazyLoader
 from .generic import SourceBlock, FeedthroughBlock, ReduceBlock
-from .linear_system import derivative_filter
+from .linear_system import (
+    _check_anti_windup,
+    _clip,
+    _integral_rate,
+    _per_ki,
+    derivative_filter,
+)
 
 if TYPE_CHECKING:
     import equinox as eqx
@@ -1207,6 +1213,23 @@ class PIDDiscrete(LeafSystem):
         enable_output_integrator:
             Add output port 1, the integrator state, so a run can record it.
             Default False.
+        output_min:
+            Lower limit of the control signal; ``None`` (default) for none.
+            With either limit set, port 0 is the limited signal.
+        output_max:
+            Upper limit of the control signal; ``None`` (default) for none.
+        anti_windup_method:
+            What the integrator does while the output is limited, as on
+            :class:`PID`: ``"none"`` (default), ``"back_calc"`` (each tick
+            the integral moves by ``(e - (u - u_limited) / (ki *
+            anti_windup_gain)) * dt``) or ``"clamping"`` (the integral holds
+            while the output is limited and the error would drive it further
+            into the limit). A no-op unless ``output_min`` or ``output_max``
+            is set.
+        anti_windup_gain:
+            The back-calculation time constant ``Tt``, in seconds (default
+            1.0). It must exceed ``dt / 2``, below which the correction
+            overshoots at every tick.
     """
 
     class DiscreteStateType(NamedTuple):
@@ -1217,7 +1240,7 @@ class PIDDiscrete(LeafSystem):
 
     @parameters(
         static=["dt", "filter_type", "filter_coefficient"],
-        dynamic=["kp", "ki", "kd", "initial_state"],
+        dynamic=["kp", "ki", "kd", "initial_state", "output_min", "output_max"],
     )
     def __init__(
         self,
@@ -1231,8 +1254,13 @@ class PIDDiscrete(LeafSystem):
         filter_coefficient=1.0,
         dtype=None,
         enable_output_integrator=False,
+        output_min: Optional[float] = None,
+        output_max: Optional[float] = None,
+        anti_windup_method: Literal["none", "back_calc", "clamping"] = "none",
+        anti_windup_gain: float = 1.0,
         **kwargs,
     ):
+        _check_anti_windup("PIDDiscrete", anti_windup_method, anti_windup_gain, dt / 2)
         # T-038a-followup-other-blocks: per-block dtype override; stored
         # outside the @parameters list so it does not round-trip through
         # model JSON or get JAX-traced.
@@ -1247,6 +1275,13 @@ class PIDDiscrete(LeafSystem):
         super().__init__(**kwargs)
         self.dt = dt
         self.input_index = self.declare_input_port()
+        self._limited = output_min is not None or output_max is not None
+        self._anti_windup_method = anti_windup_method if self._limited else "none"
+        if anti_windup_method != "none":
+            # Declared only when asked for, so a PID without anti-windup keeps
+            # the parameters (and the document and fingerprint) it had.
+            self.declare_static_parameter("anti_windup_method", anti_windup_method)
+            self.declare_dynamic_parameter("anti_windup_gain", anti_windup_gain)
 
         self.enable_external_initial_state = enable_external_initial_state
         self.initial_state_index = None
@@ -1281,6 +1316,7 @@ class PIDDiscrete(LeafSystem):
         filter_type,
         filter_coefficient,
         dt=None,
+        **_kwargs,
     ):
         # T-038a-followup-other-blocks: when an explicit per-block dtype
         # is set, cast the discrete-state seed values (integral / e_prev /
@@ -1411,9 +1447,21 @@ class PIDDiscrete(LeafSystem):
             # Can just keep the original value as a placeholder.
             e_dot = state.discrete_state.e_dot_prev
 
+        rate = e
+        if self._anti_windup_method != "none":
+            # The output this tick publishes, before and after the limits.
+            u_unsat = self._eval_control(
+                e, e_int, self._eval_derivative(time, state, *inputs, **params), **params
+            )
+            u_sat = _clip(u_unsat, params.get("output_min"), params.get("output_max"))
+            rate = _integral_rate(
+                self._anti_windup_method, e, u_unsat, u_sat, params["ki"],
+                params["anti_windup_gain"],
+            )
+
         # Update the internal state
         return self.DiscreteStateType(
-            integral=e_int + e * self.dt, e_prev=e, e_dot_prev=e_dot
+            integral=e_int + rate * self.dt, e_prev=e, e_dot_prev=e_dot
         )
 
     def _eval_control(self, e, e_int, e_dot, **params):
@@ -1427,6 +1475,8 @@ class PIDDiscrete(LeafSystem):
         e_int = state.discrete_state.integral
         e_dot = self._eval_derivative(time, state, *inputs, **params)
         u = self._eval_control(e, e_int, e_dot, **params)
+        if self._limited:
+            u = _clip(u, params.get("output_min"), params.get("output_max"))
         # T-038a-followup-other-blocks: cast the control signal to the
         # per-block dtype so cross-dtype upstream connections promote
         # down to the requested precision (best-effort).
@@ -2693,17 +2743,6 @@ def _configure_integrator_output(block, initial_state):
         requires_inputs=False,
         prerequisites_of_calc=[DependencyTicket.xd],
     )
-
-
-def _per_ki(correction, ki):
-    """``correction`` to the integral term ``ki * e_int``, as a change of
-    ``e_int``: divided by ``ki`` (no change where ``ki`` is 0, which has no
-    integral term to wind up). Written with ``min`` and ``max`` and no
-    comparison, so the update stays within the smooth operations code
-    generators take: ``m`` is exactly 1 for ``|ki| >= 1e-12``, where the
-    result is exactly ``correction / ki``, and 0 at ``ki = 0``."""
-    m = npa.minimum(1.0, npa.maximum(ki, -ki) * 1e12)
-    return m * correction / (ki + (1.0 - m))
 
 
 class PIDController2DOF(LeafSystem):

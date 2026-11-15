@@ -238,6 +238,9 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
         if block.initial_state_index is not None:
             # the port it adds is linked to in the document
             params["enable_external_initial_state"] = Parameter(value="True")
+        for name in ("output_min", "output_max", "anti_windup_method", "anti_windup_gain"):
+            if name in block.parameters:
+                params[name] = _api_parameter(block.parameters[name])
         return params
     elif block_interface.kind_for_class(type(block)) in block_interface.PLANT_KINDS:
         # its parameters are the functions derived from these literals
