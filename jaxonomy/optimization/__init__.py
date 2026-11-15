@@ -53,7 +53,7 @@ from .pid_autotuning import (
     tune_gain_schedule,
 )
 from .training import Trainer
-from .parameter_tuning import tune_parameters, TuningResult
+from .parameter_tuning import tune_parameters, TuningResult, co_design, CoDesignResult
 from .worst_case import WorstCase, worst_case_search
 from .pareto import ParetoFront, non_dominated, pareto_front
 from .implicit import implicit_solver
@@ -90,6 +90,8 @@ __all__ = [
     "tune_gain_schedule",
     "tune_parameters",
     "TuningResult",
+    "co_design",
+    "CoDesignResult",
     "WorstCase",
     "worst_case_search",
     "ParetoFront",

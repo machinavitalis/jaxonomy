@@ -81,6 +81,8 @@ from jaxonomy.simulation import SimulatorOptions, estimate_max_major_steps
 __all__ = [
     "tune_parameters",
     "TuningResult",
+    "co_design",
+    "CoDesignResult",
 ]
 
 
@@ -209,10 +211,12 @@ class _CallableOptimizable(Optimizable):
         recorded_signals=None,
         record_interval=None,
         requirement_guard=0.0,
+        params_cost=None,
     ):
         self._guard = float(requirement_guard)
         self._set_params_fn = set_params_fn
         self._objective_fn = objective_fn
+        self._params_cost = params_cost
         self._params_init = dict(params_0)
         # Set after the base class has probed the constraints on a context.
         self._requirements = []
@@ -234,6 +238,14 @@ class _CallableOptimizable(Optimizable):
 
     def objective_from_context(self, context):
         return self._objective_fn(context)
+
+    def objective(self, params: dict):
+        value = super().objective(params)
+        if self._params_cost is not None:
+            if self.transformation is not None:
+                params = self.transformation.inverse_transform(params)
+            value = value + self._params_cost(params)
+        return value
 
     def constraints_from_context(self, context):
         if not self._requirements:
@@ -311,6 +323,7 @@ def tune_parameters(
     requirements: Optional[list] = None,
     requirement_guard: float = 1e-6,
     confidence_level: float = 0.95,
+    params_cost: Optional[Callable[[Dict[str, jax.Array]], jax.Array]] = None,
 ) -> TuningResult:
     """Tune scalar parameters of a jaxonomy diagram to minimize an objective.
 
@@ -370,6 +383,10 @@ def tune_parameters(
             this (relative), so that a result on a constraint's boundary,
             which an optimizer meets only to its tolerance, still meets it.
         confidence_level: Level of the confidence intervals (default 0.95).
+        params_cost: Optional callback ``(params) -> scalar`` added to the
+            objective: a cost of the parameter values themselves, such as the
+            mass or price of a hardware variable, which the simulation does
+            not see. Differentiated with the rest.
 
     Returns:
         A `TuningResult` with optimal parameter values, the final objective,
@@ -449,6 +466,7 @@ def tune_parameters(
         recorded_signals=recorded_signals,
         record_interval=record_interval,
         requirement_guard=requirement_guard,
+        params_cost=params_cost,
     )
 
     # Resolve optimizer choice
@@ -526,6 +544,140 @@ def tune_parameters(
             result, optimizable, residual_fn, optimal_params, confidence_level
         )
     return result
+
+
+@dataclass
+class CoDesignResult:
+    """A joint and a size-then-tune design on one objective; see :func:`co_design`.
+
+    Attributes:
+        joint: The :class:`TuningResult` of the hardware and control
+            variables tuned together.
+        sequential: The :class:`TuningResult` of the control variables tuned
+            with the hardware held at its sized values.
+        sized: The hardware values the sequential design holds.
+        joint_objective: The objective at the joint optimum.
+        sequential_objective: The objective at the sequential optimum, the
+            hardware at its sized values.
+    """
+
+    joint: TuningResult
+    sequential: TuningResult
+    sized: Dict[str, Any]
+    joint_objective: float
+    sequential_objective: float
+
+    @property
+    def improvement(self) -> float:
+        """How much lower the joint objective is, as a fraction of the
+        sequential one (negative when the joint design is worse)."""
+        return (self.sequential_objective - self.joint_objective) / abs(self.sequential_objective)
+
+    @property
+    def joint_wins(self) -> bool:
+        """Whether the joint optimum beats size-then-tune on the objective."""
+        return self.joint_objective < self.sequential_objective
+
+    def table(self) -> str:
+        """Each variable in both designs, and their objectives."""
+        names = [*self.sized, *(k for k in self.joint.params if k not in self.sized)]
+        rows = [f"{'':16s} {'size-then-tune':>16s} {'joint':>16s}"]
+        for k in names:
+            seq = self.sized[k] if k in self.sized else self.sequential.params[k]
+            rows.append(f"{k:16s} {float(np.asarray(seq)):16.6g} {float(np.asarray(self.joint.params[k])):16.6g}")
+        rows.append(f"{'objective':16s} {self.sequential_objective:16.6g} {self.joint_objective:16.6g}")
+        return "\n".join(rows)
+
+
+def co_design(
+    diagram,
+    base_context,
+    sim_t_span: Tuple[float, float],
+    hardware: Dict[str, Any],
+    control: Dict[str, Any],
+    set_params: Callable[[Any, Dict[str, jax.Array]], Any],
+    objective_fn: Callable[[Any], jax.Array],
+    *,
+    hardware_cost: Optional[Callable[[Dict[str, jax.Array]], jax.Array]] = None,
+    bounds: Optional[Dict[str, Tuple[float, float]]] = None,
+    **tune_options,
+) -> CoDesignResult:
+    """Design the hardware and its control together, and against size-then-tune.
+
+    ``hardware`` holds the hardware variables (an inertia, a motor constant,
+    a spring) at the values sizing gave them: a rule the hardware must meet
+    on its own, such as a datasheet margin or an open-loop requirement.
+    Size-then-tune holds them there and tunes the ``control`` variables
+    alone; the joint design tunes all of them together, from the same
+    start. Both minimise the same objective, ``objective_fn(results) +
+    hardware_cost(params)``, over the same bounds with the same optimizer,
+    so the two optima compare, and both objectives are evaluated by one
+    function. A joint optimum never loses to a sequential one it starts
+    from, unless the optimizer stops at a worse local minimum.
+
+    Args:
+        diagram, base_context, sim_t_span, objective_fn: As for
+            :func:`tune_parameters`.
+        hardware: ``{name: sized value}`` of the hardware variables.
+        control: ``{name: start}`` of the control variables.
+        set_params: ``(context, params) -> context``, ``params`` holding
+            every hardware and control variable.
+        hardware_cost: Optional ``(params) -> scalar`` added to the
+            objective (the mass or price of the hardware), with ``params``
+            as for ``set_params``.
+        bounds: ``{name: (low, high)}`` for any of the variables.
+        **tune_options: Further keyword arguments of
+            :func:`tune_parameters` (``optimizer``, ``n_iter``,
+            ``sim_options``, ``recorded_signals``, ``record_interval``,
+            ``requirements``...), the same for both designs.
+
+    Returns:
+        :class:`CoDesignResult`.
+    """
+    overlap = set(hardware) & set(control)
+    if overlap:
+        raise ValueError(f"co_design: {sorted(overlap)} are both hardware and control variables")
+    bounds = dict(bounds or {})
+    tune_options.setdefault("verbose", False)
+    sized = {k: jnp.asarray(v) for k, v in hardware.items()}
+
+    def held(ctx, p):
+        return set_params(ctx, {**sized, **p})
+
+    sequential = tune_parameters(
+        diagram, base_context, sim_t_span, dict(control), held, objective_fn,
+        bounds={k: v for k, v in bounds.items() if k in control} or None,
+        params_cost=None if hardware_cost is None else (lambda p: hardware_cost({**sized, **p})),
+        **tune_options,
+    )
+    joint = tune_parameters(
+        diagram, base_context, sim_t_span, {**hardware, **control}, set_params, objective_fn,
+        bounds=bounds or None, params_cost=hardware_cost, **tune_options,
+    )
+
+    options = tune_options.get("sim_options") or SimulatorOptions(enable_autodiff=True)
+    if options.max_major_steps is None:
+        options = dataclasses.replace(
+            options, max_major_steps=estimate_max_major_steps(diagram, sim_t_span)
+        )
+    judge = _CallableOptimizable(
+        diagram=diagram, base_context=base_context, sim_t_span=sim_t_span,
+        params_0={**hardware, **control}, bounds=None, set_params_fn=set_params,
+        objective_fn=objective_fn, sim_options=options,
+        recorded_signals=tune_options.get("recorded_signals"),
+        record_interval=tune_options.get("record_interval"), params_cost=hardware_cost,
+    )
+
+    def value(params):
+        return float(judge.objective({k: jnp.asarray(v) for k, v in params.items()}))
+
+    return CoDesignResult(
+        joint=joint,
+        sequential=sequential,
+        sized=dict(hardware),
+        joint_objective=value(joint.params),
+        sequential_objective=value({**sized, **sequential.params}),
+    )
 
 
 def _attach_uncertainty(result, optimizable, residual_fn, params, level):
