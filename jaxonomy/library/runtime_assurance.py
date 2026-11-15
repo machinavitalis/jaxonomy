@@ -41,6 +41,10 @@ class RuntimeAssurance(LeafSystem):
     inside the set, and the primary resumes at the first instant
     ``h(x) >= margin + hysteresis``. Both switches are events, located in
     time; a run that starts with ``h(x) <= margin`` starts on the fallback.
+    The outputs follow the rule itself, not only the mode the last event
+    left: at the instant of a switch they already give the new controller's
+    command, so a block that samples them then (a hold at ``t = 0``, or at
+    a sample time a switch falls on) samples that one.
 
     Whether the set is then never left depends on the fallback and the
     margin: ``h`` and ``margin`` should leave the fallback room to act (for
@@ -117,18 +121,19 @@ class RuntimeAssurance(LeafSystem):
         self.declare_output_port(
             self._command,
             name="command",
-            requires_inputs=[0, 1],
+            requires_inputs=[0, 1, 2],
             prerequisites_of_calc=[
                 self.input_ports[0].ticket,
                 self.input_ports[1].ticket,
+                self.input_ports[2].ticket,
                 DependencyTicket.mode,
             ],
         )
         self.declare_output_port(
             self._fallback_active,
             name="fallback",
-            requires_inputs=False,
-            prerequisites_of_calc=[DependencyTicket.mode],
+            requires_inputs=[2],
+            prerequisites_of_calc=[self.input_ports[2].ticket, DependencyTicket.mode],
         )
 
     def safe_set_margin(self, x, **params):
@@ -147,11 +152,23 @@ class RuntimeAssurance(LeafSystem):
         h = self.safe_set_margin(inputs[2], **params)
         return h - (params["margin"] + params["hysteresis"])
 
-    def _command(self, time, state, primary, fallback, *_x, **params):
-        return npa.where(state.mode == _FALLBACK, fallback, primary)
+    def _on_fallback(self, mode, x, **params):
+        """Whether the fallback is in charge: in the mode the last switch
+        left, unless the rule switches away from it at this instant (the
+        event that sets the mode comes after the periodic updates at the
+        same time, such as a hold's first sample)."""
+        h = self.safe_set_margin(x, **params)
+        return npa.where(
+            mode == _FALLBACK,
+            h < params["margin"] + params["hysteresis"],
+            h <= params["margin"],
+        )
+
+    def _command(self, time, state, primary, fallback, x, **params):
+        return npa.where(self._on_fallback(state.mode, x, **params), fallback, primary)
 
     def _fallback_active(self, time, state, *inputs, **params):
-        return npa.where(state.mode == _FALLBACK, 1.0, 0.0)
+        return npa.where(self._on_fallback(state.mode, inputs[2], **params), 1.0, 0.0)
 
     @staticmethod
     def takeovers(time, fallback) -> list[Takeover]:
