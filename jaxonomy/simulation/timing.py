@@ -34,6 +34,12 @@ class SimulateTimings(NamedTuple):
             :func:`~jaxonomy.simulation.clear_simulate_cache` first to
             measure a cold call.
         run: executing the compiled kernel (until its results are ready).
+            On a call that compiles, this is the executable's first
+            execution, which also holds the one-time work XLA's CPU runtime
+            does the first time each kernel of it runs (about a microsecond
+            a kernel when the machine is quiet, more under load). JAX
+            reports no span for it and it is interleaved with the run, so it
+            cannot be told apart without running the kernel again.
         record: turning the recorded buffers into the result arrays and the
             post-run checks, compile time excluded.
         total: the whole call. It also holds the Python-side setup (option
