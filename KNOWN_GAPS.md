@@ -183,7 +183,9 @@ Each entry has the same shape:
   proof: a feasible design faster than its best can sit between grid
   points. The phase margin is checked on each design, not imposed in the
   solve, which keeps only the peaks `Ms` and `Mt`; a phase margin alone
-  admits loops with a large sensitivity peak and a small gain margin
+  admits loops with a large sensitivity peak and a small gain margin,
+  which `check` reports against the robustness floor (Ms <= 2, 6 dB) and
+  `tune` warns about
 - **Workaround**: raise `points` or narrow `bounds` around the best
   design; ask for `Ms` as well as `phase_margin` for a robust loop
 

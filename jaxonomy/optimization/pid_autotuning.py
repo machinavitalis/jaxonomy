@@ -157,6 +157,12 @@ class StepCheck:
             loop's own, in percent of the step (0 when it does not).
         problems: Each target the design misses, in words; empty when it
             meets them all.
+
+    ``phase_margin``, ``gain_margin_db`` and ``sensitivity_peak`` read the
+    linear loop's margins, and ``robustness`` holds each part of the
+    robustness floor (``Ms <= 2``, a gain margin of at least 6 dB) the design
+    is under, whatever it was asked for: a design can meet its targets and
+    be fragile.
     """
 
     gains: np.ndarray
@@ -169,6 +175,35 @@ class StepCheck:
     @property
     def met(self) -> bool:
         return not self.problems
+
+    @property
+    def phase_margin(self) -> float:
+        """The linear loop's phase margin (degrees)."""
+        return float(self.margins.phase_margin)
+
+    @property
+    def gain_margin_db(self) -> float:
+        """The linear loop's gain margin (dB)."""
+        return float(self.margins.gain_margin_db)
+
+    @property
+    def sensitivity_peak(self) -> float:
+        """The linear loop's sensitivity peak Ms."""
+        return float(self.margins.sensitivity_peak)
+
+    @property
+    def robustness(self) -> list:
+        """Each part of the robustness floor the design is under, in words;
+        empty when it clears the floor."""
+        m = self.margins
+        if m.closed_loop_stable is False:
+            return ["the closed loop is unstable"]
+        out = []
+        if not m.sensitivity_peak <= ROBUSTNESS_FLOOR_MS:
+            out.append(f"sensitivity peak {m.sensitivity_peak:.4g} > {ROBUSTNESS_FLOOR_MS:g}")
+        if not m.gain_margin_db >= ROBUSTNESS_FLOOR_GAIN_MARGIN_DB:
+            out.append(f"gain margin {m.gain_margin_db:.3g} dB < {ROBUSTNESS_FLOOR_GAIN_MARGIN_DB:g} dB")
+        return out
 
 
 @dataclass
@@ -230,6 +265,35 @@ _PEAK_MARGIN = 1e-4
 # Rounds of constraint-grid refinement after a solve whose verified peak
 # exceeds the request (an exchange method for the semi-infinite constraint).
 _MAX_GRID_REFINEMENTS = 3
+# The robustness floor a checked design is reported against, whatever it was
+# asked for: a sensitivity peak of at most 2 (the usual range is 1.2 to 2)
+# and a gain margin of at least 6 dB. Ms <= 2 alone implies a gain margin of
+# 2 (6.02 dB) and a phase margin of 29 degrees.
+ROBUSTNESS_FLOOR_MS = 2.0
+ROBUSTNESS_FLOOR_GAIN_MARGIN_DB = 6.0
+
+
+def _unit_step(A, B, C, D, t):
+    """A SISO system's unit-step response at the increasing times ``t``, from
+    zero, exact interval by interval (the expm of each interval, not of
+    ``A t``, which overflows on a stiff, strongly coupled loop)."""
+    from scipy.linalg import expm
+
+    n = A.shape[0]
+    M = np.zeros((n + 1, n + 1))
+    M[:n, :n], M[:n, n:] = A, B
+    x, y, steps = np.zeros(n), np.empty(len(t)), {}
+    t = np.asarray(t, dtype=float)
+    for j in range(len(t)):
+        dt = t[j] - t[j - 1] if j else t[0]
+        if dt:
+            key = round(dt, 15)
+            if key not in steps:
+                steps[key] = expm(M * dt)
+            E = steps[key]
+            x = E[:n, :n] @ x + E[:n, n]
+        y[j] = (C @ x)[0] + D[0, 0]
+    return y
 
 
 class _PlantStates:
@@ -392,7 +456,10 @@ class AutoTuner:
     exceeds the request, or the closed loop is unstable, `res.success` is False
     and a warning names the peaks. With a `phase_margin` or a `step`, the
     design is checked against them too (`check`), and `res.check` holds the
-    result: the step on the plant, its linear twin and the windup overshoot.
+    result: the step on the plant, its linear twin, the windup overshoot and
+    the margins. A checked design under the robustness floor (a sensitivity
+    peak above 2 or a gain margin below 6 dB) is called out by a warning and
+    in `res.message`, even when it meets every target asked.
 
     The solve runs in gains scaled by the starting gains (a zero starting
     gain by 1), so that its first step is in proportion to them.
@@ -620,14 +687,13 @@ class AutoTuner:
 
     def _linear_step(self, pid_params, t):
         """The step's metrics on the linear loop (no limits)."""
-        from ..library import LinearizedSystem, step_metrics, step_response
+        from ..library import step_metrics
 
         L = self._loop(pid_params)
         A, B, C, D = (np.asarray(m, dtype=float) for m in (L.A, L.B, L.C, L.D))
         k = 1.0 / (1.0 + D[0, 0])
-        T = LinearizedSystem(A - k * B @ C, k * B, k * C, k * D, {})
         size = self._step_to - self._step_from
-        y = self._step_from + size * np.asarray(step_response(T, t)).reshape(len(t), -1)[:, 0]
+        y = self._step_from + size * _unit_step(A - k * B @ C, k * B, k * C, k * D, t)
         return step_metrics(
             t, y, initial_value=self._step_from, final_value=self._step_to,
             settling_band=self.step.settling_band,
@@ -1181,6 +1247,14 @@ class AutoTuner:
             res.success = False
             res.message = f"{note} (solver: {res.message})"
             warnings.warn(note, stacklevel=2)
+        check = getattr(res, "check", None)
+        if check is not None and check.margins.closed_loop_stable and check.robustness:
+            floor = (
+                "AutoTuner design is under the robustness floor: " + "; ".join(check.robustness)
+                + f" (phase margin {check.phase_margin:.4g} deg)"
+            )
+            res.message = f"{res.message}; {floor}"
+            warnings.warn(floor, stacklevel=2)
         return res.x, res
 
     def _solve(self, x0, omega_grid):

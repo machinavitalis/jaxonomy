@@ -135,6 +135,104 @@ def test_a_step_target_missed_on_the_plant_fails_the_design():
     assert check.problems == [f"step overshoot {check.step.overshoot:.4g} % > 10 % on the plant"]
 
 
+# --- the robustness floor: Ms <= 2 and a gain margin of 6 dB, reported whatever was asked -------------------------------
+FLOOR_MS, FLOOR_GM_DB = 2.0, 6.0
+SHAFT_MODE, SHAFT_DAMPING = 141.7, 0.022     # rad/s, of the motor's linearisation at 40 rad/s
+
+
+def test_a_design_under_the_robustness_floor_is_called_out_though_it_meets_its_targets():
+    """Asked for Ms = 3 and a phase margin of 45 degrees, the PI meets both
+    (Ms 3, 46.6 degrees), and its 4.6 dB of gain margin and its peak above 2
+    are reported and warned about."""
+    tuner = AutoTuner(_linear_plant(), n=N, sim_time=2.0, pid_gains_0=START, Ms=3.0, Mt=100.0,
+                      phase_margin=PM_DEG, structure="PI")
+    with pytest.warns(UserWarning, match="under the robustness floor") as caught:
+        gains, res = tuner.tune()
+    assert res.success
+    check = res.check
+    assert check.met and check.phase_margin >= PM_DEG
+    assert check.sensitivity_peak == check.margins.sensitivity_peak > FLOOR_MS
+    assert check.gain_margin_db == check.margins.gain_margin_db < FLOOR_GM_DB
+    assert check.robustness == [
+        f"sensitivity peak {check.sensitivity_peak:.4g} > 2", f"gain margin {check.gain_margin_db:.3g} dB < 6 dB",
+    ]
+    assert "under the robustness floor" in res.message
+    assert [str(w.message) for w in caught if "misses" in str(w.message)] == []
+
+
+def _filtered_motor(num, den):
+    """The motor behind a filter on the controller output, and its trim."""
+    from jax.flatten_util import ravel_pytree
+
+    b = jaxonomy.DiagramBuilder()
+    f, m = b.add(lib.TransferFunction(num, den, name="filter")), b.add(motor())
+    b.connect(f.output_ports[0], m.input_ports[0])
+    b.export_input(f.input_ports[0], "v")
+    b.export_output(m.output_ports[0], "omega_meas")
+    plant = b.build(name="filtered_motor")
+    x_m, v0 = trim_state()
+    with plant.input_ports[0].fixed(jnp.array(v0)):
+        ctx = plant.create_context()
+    A, B = np.asarray(f.A), np.asarray(f.B)
+    ctx = ctx.with_subcontext(f.system_id, ctx[f.system_id].with_continuous_state(jnp.asarray(-np.linalg.solve(A, B).ravel() * v0)))
+    for name, value in zip(("i", "w", "w_load", "twist", "sensor"), x_m):
+        ctx = ctx.with_subcontext(m[name].system_id, ctx[m[name].system_id].with_continuous_state(value))
+    return plant, np.asarray(ravel_pytree(ctx.continuous_state)[0]), v0
+
+
+def _floor_tuner(plant, x_op, v0):
+    return AutoTuner(
+        plant, n=N, sim_time=1.5, x_op=x_op, u_op=v0, pid_gains_0=START, pid_gains_upper_bounds=UPPER,
+        Ms=FLOOR_MS, Mt=100.0, phase_margin=PM_DEG, structure="PI", output_min=-V_MAX, output_max=V_MAX,
+        anti_windup_method="back_calc",
+        step=StepTarget(final_value=W_REF, initial_value=0.0, x0=np.zeros(len(x_op)), overshoot=OVERSHOOT_PCT,
+                        settling_time=SETTLING_S),
+    )
+
+
+def test_the_check_of_a_stiff_loop_has_a_finite_linear_step():
+    """Behind a second-order low-pass at the shaft mode the closed loop is
+    stable but stiff and strongly coupled (a state matrix of norm 2e6): its
+    linear step stays finite and the check completes."""
+    w = SHAFT_MODE
+    tuner = _floor_tuner(*_filtered_motor([w * w], [1.0, 1.4 * w, w * w]))
+    check = tuner.check([2.0, 6.19206869, 0.0])
+    assert check.margins.closed_loop_stable
+    assert np.isfinite(check.linear_step.overshoot) and np.isfinite(check.linear_step.settling_time)
+    assert check.robustness == []
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(600)
+def test_under_the_robustness_floor_no_pi_settles_the_motor_in_half_a_second():
+    """With Ms <= 2 and a phase margin of 45 degrees, the fastest PI the
+    search finds settles in 0.56 s; the shaft mode caps the bandwidth."""
+    x_op, v0 = _operating_point()
+    s = _floor_tuner(motor(), x_op, v0).search(points=12)
+    best = s.best
+    assert not s.met and s.feasible > 50
+    assert best.robustness == [] and best.gain_margin_db >= FLOOR_GM_DB and best.phase_margin >= PM_DEG
+    assert best.step.overshoot <= OVERSHOOT_PCT
+    assert 0.5 < best.step.settling_time < 0.6
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(600)
+def test_a_notch_at_the_shaft_mode_lets_a_pi_settle_in_half_a_second_under_the_floor():
+    """A notch on the controller output (zeros on the mode, poles damped
+    0.7, a TransferFunction): a PI meets the step on the plant with no windup
+    overshoot, and the floor."""
+    w = SHAFT_MODE
+    plant = _filtered_motor([1.0, 2 * SHAFT_DAMPING * w, w * w], [1.0, 1.4 * w, w * w])
+    s = _floor_tuner(*plant).search(points=12)
+    best = s.best
+    assert s.met, best.problems
+    assert best.step.settling_time <= SETTLING_S and best.step.overshoot <= OVERSHOOT_PCT
+    assert best.phase_margin >= PM_DEG and best.gain_margin_db >= FLOOR_GM_DB
+    assert best.sensitivity_peak <= FLOOR_MS and best.robustness == []
+    assert best.windup_overshoot == 0.0
+
+
 # --- the derivative filter against measurement noise, and the 2-DOF PID ------------------------------------------------
 NOISE_STD = 1e-3**0.5           # rad/s RMS on the speed sensor (0.032)
 EFFORT_RMS_MAX = 0.05 * V_MAX   # noise-driven command within 5 % of the supply
