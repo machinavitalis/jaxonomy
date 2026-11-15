@@ -1,5 +1,16 @@
 # SPDX-License-Identifier: MIT
 
+"""Command-line job entry point for a SINDy fit: ``--kwargs`` names a file of
+keyword arguments for :func:`fit_sindy`, and the result is written to
+``<work_dir>/results.pkl``.
+
+**Read only trusted files.** Both files are read and written with Python's
+object serialiser (``pickle``), and deserialising a file runs whatever code
+it holds: never point ``--kwargs`` at a file anyone else could have written.
+The fit itself is :func:`jaxonomy.library.sindy.train_from_csv` (or
+``sindy.train`` on arrays), which reads a CSV and runs no code from it.
+"""
+
 import argparse
 import logging
 import pickle
@@ -73,7 +84,13 @@ def fit_sindy(
 
 
 def _get_args():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description=(
+            "Fit a SINDy model. The --kwargs file is read with Python's object "
+            "serialiser (pickle), which runs any code the file holds: read only "
+            "trusted files."
+        )
+    )
     parser.add_argument(
         "--work_dir",
         type=str,
@@ -84,7 +101,7 @@ def _get_args():
         "--kwargs",
         type=str,
         required=False,
-        help="Pickled kwargs filepath.",
+        help="Pickled kwargs filepath (a trusted file only: unpickling runs its code).",
     )
 
     return parser.parse_args()

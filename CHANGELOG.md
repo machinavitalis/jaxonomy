@@ -108,6 +108,7 @@ Pure internal refactors live in commits, not here.
 - **A chart's structure check** (`StateMachine.check_structure`, `ChartStructure`): the states no run reaches from the initial state and those it can never leave, by name, for a built or a loaded chart.
 - **Units checked on a custom acausal component's equations** (`ComponentBase.check_units`, `declare_symbol(units=...)`, `UnitImbalance`): every term of each equation, from the declared units, the ports' units and the derivative relations; a term that does not balance is named with its dimension and the expected one.
 - **Blocks and their parameters in one influence report** (`InfluenceGraph.report`, `InfluenceReport`): the slice's ranked blocks and every scalar parameter's elasticity on the signal, ranked, from one gradient.
+- **A table fit that keeps the physics' shape, scored on data it did not see** (`fit_table_2d(monotone=...)`, `fit_lookup_table_2d(monotone=...)`, `score_table_2d`, `TableScore`, `propose_breakpoints_2d`, `BreakpointChoice`): a 2-D table constrained monotone along either axis or both, its held-out error and shape, and the grid that predicts validation data best among those tried.
 
 ### Changed
 

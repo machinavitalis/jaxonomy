@@ -24,6 +24,8 @@ Public API:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -593,6 +595,7 @@ def fit_table_2d(
     weights=None,
     smoothness: float = 0.0,
     rcond: float | None = None,
+    monotone=None,
 ):
     """Fit a 2-D lookup table ``zp`` at the fixed grid ``(xp, yp)`` to
     ``(x_data, y_data, z_data)``.
@@ -617,11 +620,19 @@ def fit_table_2d(
             penalty.  ``0.0`` (default) is pure data-fit; small values
             (1e-3 .. 1.0) regularise on noisy / sparse data.
         rcond: Forwarded to :func:`jnp.linalg.lstsq`.
+        monotone: ``(along_x, along_y)``, each ``None``, ``"increasing"``
+            or ``"decreasing"``: the table is constrained to be monotone
+            along that axis at every breakpoint of the other (a torque map
+            that never falls as the throttle rises is ``(None,
+            "increasing")``). The constrained least squares is solved by
+            SciPy (a bounded least squares for one axis, a quadratic
+            program for two); its result is not traced by JAX.
 
     Returns:
         ``zp`` of shape ``(len(xp), len(yp))`` — the optimal table
         values.  Differentiable through ``z_data`` (and through
-        ``x_data`` / ``y_data`` modulo the discrete bucket indices).
+        ``x_data`` / ``y_data`` modulo the discrete bucket indices),
+        unless ``monotone`` is given.
     """
     xp = jnp.asarray(xp)
     yp = jnp.asarray(yp)
@@ -659,8 +670,150 @@ def fit_table_2d(
         A = jnp.concatenate([A, jnp.sqrt(smoothness) * L], axis=0)
         b = jnp.concatenate([b, jnp.zeros(nx * ny, dtype=b.dtype)], axis=0)
 
+    if monotone is not None and any(m is not None for m in monotone):
+        return _monotone_lstsq(np.asarray(A), np.asarray(b), nx, ny, monotone)
     z_flat, *_ = jnp.linalg.lstsq(A, b, rcond=rcond)
     return z_flat.reshape(nx, ny)
+
+
+def _monotone_lstsq(A, b, nx, ny, monotone):
+    """``min ||A z - b||`` with the table ``z`` (row-major ``(nx, ny)``)
+    monotone along the axes ``monotone`` asks for."""
+    from scipy.optimize import LinearConstraint, lsq_linear, minimize
+
+    signs = []
+    for axis, rule in enumerate(monotone):
+        if rule not in (None, "increasing", "decreasing"):
+            raise ValueError(
+                f"fit_table_2d: monotone[{axis}] must be None, 'increasing' or 'decreasing'; got {rule!r}"
+            )
+        signs.append(0 if rule is None else (1.0 if rule == "increasing" else -1.0))
+    n = nx * ny
+    index = np.arange(n).reshape(nx, ny)
+    if signs.count(0) == 1:
+        # One axis: z = T d, the first value along that axis then its steps,
+        # the steps of one sign; a bounded least squares, exact.
+        axis = 0 if signs[0] else 1
+        sign = signs[axis]
+        T = np.zeros((n, n))
+        lower = np.full(n, -np.inf)
+        upper = np.full(n, np.inf)
+        lines = index if axis == 1 else index.T
+        for line in lines:
+            for j, cell in enumerate(line):
+                T[cell, line[: j + 1]] = 1.0
+            for cell in line[1:]:
+                (lower if sign > 0 else upper)[cell] = 0.0
+        res = lsq_linear(A @ T, b, bounds=(lower, upper), method="bvls")
+        return jnp.asarray((T @ res.x).reshape(nx, ny))
+    # Both axes: a quadratic program, from the unconstrained fit.
+    rows = []
+    for axis, sign in enumerate(signs):
+        lines = index if axis == 1 else index.T
+        for line in lines:
+            for a, c in zip(line[:-1], line[1:]):
+                row = np.zeros(n)
+                row[c], row[a] = sign, -sign
+                rows.append(row)
+    D = np.array(rows)
+    z0 = np.linalg.lstsq(A, b, rcond=None)[0]
+    H, g = A.T @ A, A.T @ b
+    res = minimize(
+        lambda z: 0.5 * z @ H @ z - g @ z, z0, jac=lambda z: H @ z - g, hess=lambda z: H,
+        constraints=[LinearConstraint(D, 0.0, np.inf)], method="trust-constr",
+        options={"gtol": 1e-12, "xtol": 1e-12, "maxiter": 5000},
+    )
+    return jnp.asarray(res.x.reshape(nx, ny))
+
+
+@dataclass(frozen=True)
+class TableScore:
+    """How a fitted 2-D table predicts data it was not fitted to; see
+    :func:`score_table_2d`.
+
+    Attributes:
+        rmse: Root-mean-square prediction error.
+        max_abs_error: Largest absolute prediction error.
+        samples: Number of samples scored.
+        monotone: ``(along_x, along_y)``: ``"increasing"``,
+            ``"decreasing"``, ``"constant"`` or ``None`` (neither), per axis
+            of the table.
+    """
+
+    rmse: float
+    max_abs_error: float
+    samples: int
+    monotone: tuple
+
+
+def _monotone_kind(steps) -> str | None:
+    if np.all(steps == 0):
+        return "constant"
+    if np.all(steps >= 0):
+        return "increasing"
+    if np.all(steps <= 0):
+        return "decreasing"
+    return None
+
+
+def score_table_2d(xp, yp, zp, x_data, y_data, z_data) -> TableScore:
+    """Score the table ``zp`` at the grid ``(xp, yp)`` on held-out data: the
+    bilinear prediction's errors, and whether the table is monotone along
+    each axis."""
+    A = np.asarray(_build_bilinear_design(jnp.asarray(xp), jnp.asarray(yp), jnp.asarray(x_data), jnp.asarray(y_data)))
+    zp = np.asarray(zp)
+    err = A @ zp.ravel() - np.asarray(z_data)
+    return TableScore(
+        rmse=float(np.sqrt(np.mean(err**2))), max_abs_error=float(np.max(np.abs(err))),
+        samples=int(err.size),
+        monotone=(_monotone_kind(np.diff(zp, axis=0)), _monotone_kind(np.diff(zp, axis=1))),
+    )
+
+
+@dataclass(frozen=True)
+class BreakpointChoice:
+    """The breakpoints :func:`propose_breakpoints_2d` chose.
+
+    Attributes:
+        xp, yp: The chosen grid.
+        table: The table fitted at it.
+        score: Its :class:`TableScore` on the validation data.
+        scores: ``{(nx, ny): TableScore}`` of every grid tried.
+    """
+
+    xp: object
+    yp: object
+    table: object
+    score: TableScore
+    scores: dict
+
+
+def propose_breakpoints_2d(
+    x_data, y_data, z_data, validation, *, sizes=(4, 5, 6, 7, 8, 9, 11, 13), smoothness: float = 0.0,
+    monotone=None, weights=None,
+) -> BreakpointChoice:
+    """Propose the breakpoints of a 2-D table: fit a uniform ``n x n`` grid
+    over the data's range for each ``n`` of ``sizes`` (``(nx, ny)`` pairs
+    also accepted), score each on the held-out ``validation`` data
+    ``(x, y, z)``, and keep the one that predicts it best.
+
+    ``smoothness`` and ``monotone`` are passed to :func:`fit_table_2d`;
+    with ``monotone`` every candidate meets the shape constraint.
+    """
+    x_data, y_data, z_data = (np.asarray(v, dtype=float) for v in (x_data, y_data, z_data))
+    vx, vy, vz = (np.asarray(v, dtype=float) for v in validation)
+    scores, best = {}, None
+    for size in sizes:
+        nx, ny = (size, size) if np.isscalar(size) else size
+        xp = np.linspace(x_data.min(), x_data.max(), int(nx))
+        yp = np.linspace(y_data.min(), y_data.max(), int(ny))
+        zp = fit_table_2d(xp, yp, x_data, y_data, z_data, weights=weights, smoothness=smoothness, monotone=monotone)
+        score = score_table_2d(xp, yp, zp, vx, vy, vz)
+        scores[(int(nx), int(ny))] = score
+        if best is None or score.rmse < best[3].rmse:
+            best = (xp, yp, zp, score)
+    xp, yp, zp, score = best
+    return BreakpointChoice(xp=xp, yp=yp, table=zp, score=score, scores=scores)
 
 
 def fit_lookup_table_2d(
@@ -675,6 +828,7 @@ def fit_lookup_table_2d(
     weights=None,
     smoothness: float = 0.0,
     name: str | None = None,
+    monotone=None,
     **block_kwargs,
 ):
     """Fit a 2-D lookup table to data and return a ``LookupTable2d`` block.
@@ -692,6 +846,7 @@ def fit_lookup_table_2d(
         weights: Optional per-sample weights for weighted least-squares.
         smoothness: Non-negative 5-point-Laplacian smoothness penalty.
         name: Optional block name.
+        monotone: The table's shape constraint, as for :func:`fit_table_2d`.
         **block_kwargs: Additional kwargs forwarded to the
             ``LookupTable2d`` constructor (e.g. ``dtype=``).
 
@@ -708,6 +863,7 @@ def fit_lookup_table_2d(
         z_data,
         weights=weights,
         smoothness=smoothness,
+        monotone=monotone,
     )
     # Lazy import — same pattern as the 1-D wrapper.
     from .primitives import LookupTable2d
@@ -1003,10 +1159,14 @@ _ = npa
 
 
 __all__ = [
+    "BreakpointChoice",
+    "TableScore",
     "fit_lookup_table_1d",
     "fit_lookup_table_2d",
     "fit_lookup_table_nd",
     "fit_table_1d_with_grid",
     "fit_table_2d",
     "fit_table_nd",
+    "propose_breakpoints_2d",
+    "score_table_2d",
 ]

@@ -164,12 +164,16 @@ from .linearize_container import linearize_to_lti
 # adds ``fit_table_1d_with_grid`` which jointly optimises the grid
 # placement AND the table values.
 from .lookup_table_fitting import (
+    BreakpointChoice,
+    TableScore,
     fit_lookup_table_1d,
     fit_lookup_table_2d,
     fit_lookup_table_nd,
     fit_table_1d_with_grid,
     fit_table_2d,
     fit_table_nd,
+    propose_breakpoints_2d,
+    score_table_2d,
 )
 
 from .neural_dae import add_neural_correction, NeuralDAEBlock
@@ -665,6 +669,10 @@ __all__ = [
     "fit_table_1d_with_grid",
     "fit_table_2d",
     "fit_table_nd",
+    "BreakpointChoice",
+    "TableScore",
+    "propose_breakpoints_2d",
+    "score_table_2d",
     # Reduced-order modeling & statistical surrogates (jaxonomy.library.rom),
     # listed unconditionally like the other IS_JAXLITE-guarded blocks
     # (MPC, LQR, Sindy, MLP) above.
