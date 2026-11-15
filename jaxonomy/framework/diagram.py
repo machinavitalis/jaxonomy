@@ -12,6 +12,7 @@ states, parameters, etc.
 """
 
 from __future__ import annotations
+import contextvars
 import copy
 import dataclasses
 from typing import (
@@ -25,6 +26,8 @@ from typing import (
     Iterator,
 )
 from collections import OrderedDict
+
+import numpy as np
 
 from ..logging import logger
 from .event import DiagramEventCollection, FlatEventCollection
@@ -48,6 +51,8 @@ if TYPE_CHECKING:
 __all__ = [
     "AlgebraicLoopError",
     "Diagram",
+    "ImplicitLoopSolve",
+    "LoopFix",
 ]
 
 if TYPE_CHECKING:
@@ -97,6 +102,11 @@ def _diagram_refresh_exported_outputs_for_child(
         )
 
 
+# The values torn inputs take while their loop is solved:
+# {(diagram, input locator): value}, or None outside a solve.
+_TEAR_VALUES: contextvars.ContextVar = contextvars.ContextVar("implicit_loop_tears", default=None)
+
+
 def _diagram_rebuild_leaf_systems(d: "Diagram") -> None:
     """Rebuild ``leaf_systems`` like :meth:`Diagram.__post_init__`."""
     d.leaf_systems = []
@@ -109,6 +119,105 @@ def _diagram_rebuild_leaf_systems(d: "Diagram") -> None:
             d.leaf_systems.append(sys)
 
 
+@dataclasses.dataclass(frozen=True)
+class ImplicitLoopSolve:
+    """Solve the algebraic loops a diagram closes, at every evaluation.
+
+    Passed as ``DiagramBuilder.build(implicit_loops=ImplicitLoopSolve())``,
+    or set as ``diagram.implicit_loops`` on a built or loaded diagram before
+    its context is created. Each loop is torn at one input port (the first input port of the loop
+    :class:`AlgebraicLoopError` reports); at every evaluation the value
+    ``z`` arriving there solves ``z = f(z)``, ``f`` the rest of the loop, by
+    Newton's method from ``z = 0``, until ``max |f(z) - z| <= tolerance *
+    max(1, max |z|)``. A loop that does not converge in ``max_iterations``
+    gives NaN, which the run reports as a non-finite value. Gradients flow
+    through the solution by the implicit function theorem
+    (``jax.lax.custom_root``), not through the iterations. JAX backend only.
+
+    Attributes:
+        tolerance: The residual the solve stops at.
+        max_iterations: Newton steps at most per evaluation.
+    """
+
+    tolerance: float = 1e-10
+    max_iterations: int = 50
+
+
+@dataclasses.dataclass(frozen=True)
+class LoopFix:
+    """A way out of an algebraic loop; see :attr:`AlgebraicLoopError.fixes`.
+
+    Attributes:
+        rank: 1 for the fix to try first.
+        kind: ``"implicit"``, ``"restructure"`` or ``"delay"``.
+        text: The fix in words, as the error's message gives it.
+        ports: For ``"implicit"`` and ``"delay"``, the input port where the
+            loop is torn or the delay goes; for ``"restructure"``, the
+            ``(input, output)`` port pairs of each direct feedthrough on the
+            loop, any one of which removed breaks it.
+        changes_answer: Whether the fix changes what the model computes.
+    """
+
+    rank: int
+    kind: str
+    text: str
+    ports: tuple
+    changes_answer: bool
+
+
+def _port_str(loc) -> str:
+    return f"{loc[0].name_path_str}.{loc[1]}[{loc[2]}]"
+
+
+def _loop_item(loc) -> LoopItem:
+    return LoopItem(
+        name_path=loc[0].name_path, ui_id_path=loc[0].ui_id_path,
+        port_direction=loc[1], port_index=loc[2],
+    )
+
+
+def _tear_of(cycle):
+    """The input port a cycle is torn at: its first input port."""
+    return next(loc for loc in cycle if loc[1] == "in")
+
+
+def _loop_fixes(cycle) -> list:
+    """The ranked ways out of one loop."""
+    tear = _tear_of(cycle)
+    feed = [
+        (a, b) for a, b in zip(cycle, cycle[1:])
+        if a[1] == "in" and b[1] == "out" and a[0] is b[0]
+    ]
+    names = ", ".join(f"{_port_str(a)} -> {_port_str(b)}" for a, b in feed)
+    return [
+        LoopFix(
+            rank=1, kind="implicit", changes_answer=False, ports=(_loop_item(tear),),
+            text=(
+                "solve the loop implicitly: build the diagram with DiagramBuilder.build("
+                "implicit_loops=ImplicitLoopSolve(tolerance=...)), which solves it by Newton's "
+                f"method at {_port_str(tear)} at every evaluation; the answer is unchanged "
+                "within that tolerance"
+            ),
+        ),
+        LoopFix(
+            rank=2, kind="restructure", changes_answer=False,
+            ports=tuple((_loop_item(a), _loop_item(b)) for a, b in feed),
+            text=(
+                f"restructure: remove one of the loop's direct feedthroughs ({names}), "
+                "for instance by solving the loop's algebra by hand"
+            ),
+        ),
+        LoopFix(
+            rank=3, kind="delay", changes_answer=True, ports=(_loop_item(tear),),
+            text=(
+                f"add a delay or a state at {_port_str(tear)} (a UnitDelay, a filter): this "
+                "breaks the loop but changes the answer, since that port then sees its "
+                "signal late"
+            ),
+        ),
+    ]
+
+
 class AlgebraicLoopError(StaticError):
     """An algebraic loop: a cycle of direct feedthrough with no state on it.
 
@@ -116,6 +225,8 @@ class AlgebraicLoopError(StaticError):
     (the smallest by block name path, direction and index) back to that
     port, and ``loops`` holds one such cycle for every independent loop of
     the diagram (every strongly connected component of the feedthrough graph).
+    ``fixes`` ranks the ways out of the first loop (:class:`LoopFix`), best
+    first, and ``loop_fixes`` those of each loop; the message lists them.
     """
 
     def __init__(
@@ -139,6 +250,12 @@ class AlgebraicLoopError(StaticError):
             message = f"Algebraic loop detected in {name}: {len(loops)} algebraic loops: " + "; ".join(
                 f"({i}) {_str(c)}" for i, c in enumerate(loops, 1)
             )
+        loop_fixes = [_loop_fixes(c) for c in loops]
+        for i, fixes in enumerate(loop_fixes, 1):
+            which = "" if len(loops) == 1 else f" of loop ({i})"
+            message += f". Fixes{which}, best first: " + "; ".join(
+                f"{f.rank}. {f.text}" for f in fixes
+            )
         super().__init__(
             message,
             loop=loops[0],
@@ -154,6 +271,8 @@ class AlgebraicLoopError(StaticError):
             for cycle in loops
         ]
         self.loop = self.loops[0]
+        self.loop_fixes = loop_fixes
+        self.fixes = loop_fixes[0]
 
 
 def _canonical_loops(nodes, edges) -> list[list[DirectedPortLocator]]:
@@ -269,6 +388,10 @@ class Diagram(SystemBase):
 
     # for serialization
     instance_parameters: set[str] = dataclasses.field(default_factory=set)
+
+    # Solve the algebraic loops this diagram closes (an ImplicitLoopSolve),
+    # or None: a loop raises AlgebraicLoopError.
+    implicit_loops: Any = None
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self.name}, {len(self.nodes)} nodes)"
@@ -395,6 +518,12 @@ class Diagram(SystemBase):
 
         # Also need the inverse output map, for determining feedthrough paths.
         self._inv_output_port_map: Mapping[int, OutputPortLocator] = {}
+
+        # With implicit_loops: {torn input locator: its cycle (directed
+        # locators)}, set by check_no_algebraic_loops, and a value of each
+        # from the type pass, for its shape.
+        self._tears: dict = {}
+        self._tear_values: dict = {}
 
         # Leaves of the system tree (not necessarily the same as the direct
         # children of this Diagram, which may themselves be Diagrams)
@@ -609,6 +738,9 @@ class Diagram(SystemBase):
             port_index = self._input_port_map[port_locator]  # Diagram-level index
             return self.input_ports[port_index].eval(context)  # Return upstream value
 
+        if port_locator in self._tears:
+            return self._eval_torn_input(context, port_locator)
+
         is_connected = port_locator in self.connection_map
         if is_connected:
             # The upstream source is an output port of one of this Diagram's child
@@ -775,9 +907,11 @@ class Diagram(SystemBase):
         # are known to have a direct-feedthrough path to the output_port
         active_set: Set[OutputPortLocator] = set()
         active_set.add(self._inv_output_port_map[output_port_index])
+        seen: Set[OutputPortLocator] = set()  # an implicitly solved loop is a cycle
 
         while len(active_set) > 0:
             sys, sys_output = active_set.pop()
+            seen.add((sys, sys_output))
             for u, v in sys.get_feedthrough():
                 if v == sys_output:
                     curr_input_id = (sys, u)
@@ -788,7 +922,9 @@ class Diagram(SystemBase):
                         # Intermediate input port has a direct-feedthrough path to
                         # output_port. Add the upstream output port (if there
                         # is one) to the active set.
-                        active_set.add(self.connection_map[curr_input_id])
+                        upstream = self.connection_map[curr_input_id]
+                        if upstream not in seen:
+                            active_set.add(upstream)
 
         # If there are no intermediate output ports with a direct-feedthrough path
         # to the output port, there is no direct feedthrough from the input port
@@ -1152,7 +1288,121 @@ class Diagram(SystemBase):
                 continue
             if _graph_has_cycle(node, visited, stack):
                 loops = _canonical_loops(nodes, edges)
-                raise AlgebraicLoopError(self.name, loops[0], loops=loops)
+                if self.implicit_loops is None:
+                    raise AlgebraicLoopError(self.name, loops[0], loops=loops)
+                self._tear_loops(nodes, edges)
+                return
+
+    def _implicit_loop_slots(self) -> frozenset:
+        """Port-cache slots of the output ports on the implicitly solved loops
+        of this diagram and the diagrams in it (cached per dependency graph)."""
+        if self.parent is not None:
+            return frozenset()
+        graph = self._dependency_graph
+        cached = self.__dict__.get("_implicit_loop_slot_cache")
+        if cached is not None and cached[0] is graph:
+            return cached[1]
+        ports = []
+
+        def visit(d):
+            for cycle in d._tears.values():
+                ports.extend(loc[0].output_ports[loc[2]] for loc in cycle if loc[1] == "out")
+            for child in d.nodes:
+                if isinstance(child, Diagram):
+                    visit(child)
+
+        visit(self)
+        table = self._port_cache_slots() if ports else {}
+        slots = frozenset(table[id(p)] for p in ports if id(p) in table)
+        self._implicit_loop_slot_cache = (graph, slots)
+        return slots
+
+    def _tear_loops(self, nodes, edges):
+        """Tear every loop at its first input port, until none is left: the
+        connection into each torn port is solved for instead of followed."""
+        by_locator = {p.directed_locator: p for p in nodes}
+        self._tears = {}
+        while True:
+            loops = _canonical_loops(nodes, edges)
+            if not loops:
+                return
+            for cycle in loops:
+                tear = _tear_of(cycle)
+                upstream_sys, upstream_index = self.connection_map[(tear[0], tear[2])]
+                edges[upstream_sys.output_ports[upstream_index]].discard(by_locator[tear])
+                self._tears[(tear[0], tear[2])] = cycle
+
+    def _eval_torn_input(self, context, locator):
+        """The value at a torn input: the root of ``z -> f(z) - z``, ``f``
+        the rest of its loop evaluated with ``z`` arriving there."""
+        import jax
+        import jax.numpy as jnp
+        from .cache import _eval_memo
+
+        values = _TEAR_VALUES.get()
+        if values is not None and (self, locator) in values:
+            return values[(self, locator)]
+        upstream = self.connection_map[locator]
+
+        # The loop is evaluated afresh from z: none of its ports is read from
+        # the port cache.
+        slots = context.owning_system._implicit_loop_slots()
+        if slots and context.port_cache:
+            fresh = context.with_port_cache(
+                {k: v for k, v in context.port_cache.items() if k not in slots}
+            )
+        else:
+            fresh = context
+
+        def loop(z):
+            inner = dict(values or {})
+            inner[(self, locator)] = z
+            token, memo = _TEAR_VALUES.set(inner), _eval_memo.set({})
+            try:
+                return self.eval_subsystem_output_port(fresh, upstream)
+            finally:
+                _eval_memo.reset(memo)
+                _TEAR_VALUES.reset(token)
+
+        if not context.is_initialized:
+            # The type pass: one evaluation from 0 gives the shape and dtype.
+            value = loop(jnp.zeros(()))
+            self._tear_values[locator] = value
+            return value
+
+        like = self._tear_values.get(locator)
+        like = jnp.asarray(loop(jnp.zeros(())) if like is None else like)
+        shape = like.shape
+        dtype = like.dtype if jnp.issubdtype(like.dtype, jnp.inexact) else jnp.float64
+        size = int(np.prod(shape)) if shape else 1
+        settings = self.implicit_loops
+
+        def residual(zf):
+            y = jnp.asarray(loop(zf.reshape(shape))).reshape(-1)
+            return y.astype(zf.dtype) - zf
+
+        def converged(z, r):
+            scale = jnp.maximum(1.0, jnp.max(jnp.abs(z)))
+            return jnp.max(jnp.abs(r)) <= settings.tolerance * scale
+
+        def newton(f, z0):
+            def cond(state):
+                k, z, r = state
+                return (k < settings.max_iterations) & ~converged(z, r)
+
+            def body(state):
+                k, z, r = state
+                z = z - jnp.linalg.solve(jax.jacfwd(f)(z), r)
+                return k + 1, z, f(z)
+
+            _, z, r = jax.lax.while_loop(cond, body, (0, z0, f(z0)))
+            return jnp.where(converged(z, r), z, jnp.nan)
+
+        def tangent(g, y):
+            return jnp.linalg.solve(jax.jacfwd(g)(y), y)
+
+        z = jax.lax.custom_root(residual, jnp.zeros(size, dtype), newton, tangent)
+        return z.reshape(shape)
 
     @property
     def has_dirty_static_parameters(self) -> bool:

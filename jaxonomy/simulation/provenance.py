@@ -782,6 +782,7 @@ def _compute_config_hash(
     jax_version: str,
     seed: Optional[int] = None,
     random_states: Optional[dict[str, Any]] = None,
+    implicit_loops: Optional[dict[str, Any]] = None,
 ) -> str:
     """Deterministic SHA-256 over the configuration that defines a run.
 
@@ -844,6 +845,8 @@ def _compute_config_hash(
     }
     if seed is not None or random_states:
         identity["rng"] = {"seed": seed, "states": dict(random_states or {})}
+    if implicit_loops:
+        identity["implicit_loops"] = dict(implicit_loops)
     payload = canonicalize_for_hash(identity)
     encoded = json.dumps(payload, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -911,6 +914,11 @@ class ProvenanceManifest:
     # so not in ``config_hash``; :func:`moved_parts` reads them. ``None`` in
     # a manifest saved before parts were recorded: nothing to compare.
     parts: Optional[dict[str, Any]] = dataclasses.field(default_factory=dict)
+    # The algebraic loops solved implicitly, by the name path of the diagram
+    # that closes them: ``{"tolerance", "max_iterations", "tears", "loops"}``
+    # (``DiagramBuilder.build(implicit_loops=...)``). Empty when none is;
+    # in ``config_hash`` when not.
+    implicit_loops: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -934,6 +942,7 @@ class ProvenanceManifest:
             "random_seeds": {k: dict(v) for k, v in self.random_seeds.items()},
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
             "parts": None if self.parts is None else {k: dict(v) for k, v in self.parts.items()},
+            "implicit_loops": {k: dict(v) for k, v in self.implicit_loops.items()},
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -971,6 +980,7 @@ class ProvenanceManifest:
             solver_choice=data.get("solver_choice"),
             # Absent in files written before parts were recorded.
             parts=None if data.get("parts") is None else {k: dict(v) for k, v in data["parts"].items()},
+            implicit_loops={k: dict(v) for k, v in (data.get("implicit_loops") or {}).items()},
         )
 
 
@@ -1033,6 +1043,7 @@ def compute_provenance(
     # T-110-followup-config-hash: deterministic run-identity hash —
     # excludes timestamp and git metadata so the same config produces
     # the same hash across commits and re-runs.
+    implicit_loops = _implicit_loops_used(system)
     config_hash = _compute_config_hash(
         options=options_dict,
         system=sys_fp,
@@ -1040,6 +1051,7 @@ def compute_provenance(
         jax_version=versions.get("jax", ""),
         seed=seed,
         random_states=random_states,
+        implicit_loops=implicit_loops,
     )
     return ProvenanceManifest(
         jaxonomy_version=versions.get("jaxonomy", ""),
@@ -1061,7 +1073,32 @@ def compute_provenance(
         random_states=dict(random_states or {}),
         random_seeds=dict(random_seeds or {}),
         parts=_parts_used(system),
+        implicit_loops=implicit_loops,
     )
+
+
+def _implicit_loops_used(system: Optional["SystemBase"]) -> dict[str, Any]:
+    """The algebraic loops solved implicitly, by the diagram closing them.
+    A diagram's loops are torn when its context is created."""
+    from ..framework.diagram import Diagram, _port_str
+
+    found: dict[str, Any] = {}
+
+    def visit(node):
+        if not isinstance(node, Diagram):
+            return
+        if node.implicit_loops is not None and node._tears:
+            found[node.name_path_str or node.name] = {
+                "tolerance": float(node.implicit_loops.tolerance),
+                "max_iterations": int(node.implicit_loops.max_iterations),
+                "tears": [f"{loc[0].name_path_str}.in[{loc[1]}]" for loc in node._tears],
+                "loops": [[_port_str(p) for p in cycle] for cycle in node._tears.values()],
+            }
+        for child in node.nodes:
+            visit(child)
+
+    visit(system)
+    return found
 
 
 def _parts_used(system: Optional["SystemBase"]) -> dict[str, Any]:

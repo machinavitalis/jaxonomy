@@ -998,8 +998,20 @@ class SystemBase:
         self._port_slot_table = (ports, table)
         return table
 
+    def _implicit_loop_slots(self) -> frozenset:
+        """Port-cache slots of the output ports on an algebraic loop solved
+        implicitly (none outside a diagram that solves one)."""
+        return frozenset()
+
     def recompute_port_cache(self, context: ContextBase) -> dict[Hashable, Array]:
         """Recompute all output ports and return them in a dictionary."""
+        loop_slots = self._implicit_loop_slots()
+        if loop_slots and context.port_cache:
+            # A loop's ports are computed together by its solve: none may read
+            # a member's value from the previous refresh.
+            context = context.with_port_cache(
+                {k: v for k, v in context.port_cache.items() if k not in loop_slots}
+            )
         # The callbacks are already sorted in the correct order, so we can just
         # evaluate them in sequence, assuming all upstream values are correct.
         for slot, cb in enumerate(self._sorted_output_ports()):

@@ -4,6 +4,7 @@ from . import _init  # noqa: F401
 from .framework import (
     LeafSystem,
     DiagramBuilder,
+    ImplicitLoopSolve,
     Parameter,
     parameters,
     ports,
@@ -68,6 +69,7 @@ __all__ = [
     "with_observer",
     "LeafSystem",
     "DiagramBuilder",
+    "ImplicitLoopSolve",
     "StateMachineBuilder",
     "BatchSimulationResults",
     "Simulator",

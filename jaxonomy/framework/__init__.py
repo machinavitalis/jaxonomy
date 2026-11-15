@@ -28,7 +28,7 @@ from .system_base import SystemBase
 from .system_decorators import parameters, ports
 from .leaf_system import LeafSystem
 from .diagram_builder import DiagramBuilder
-from .diagram import Diagram
+from .diagram import AlgebraicLoopError, Diagram, ImplicitLoopSolve, LoopFix
 from .flatten import flatten_diagram, leaf_connections
 from .parameter import Parameter, ParameterCache
 from .parameter_table import ParameterInfo
@@ -143,6 +143,9 @@ __all__ = [
     "LeafSystem",
     "DiagramBuilder",
     "Diagram",
+    "AlgebraicLoopError",
+    "ImplicitLoopSolve",
+    "LoopFix",
     "StaticError",
     "JaxonomyError",
     "ShapeMismatchError",

@@ -101,6 +101,7 @@ Pure internal refactors live in commits, not here.
 - **Output limits and anti-windup on the PID blocks** (`PID` and `PIDDiscrete`, `output_min`, `output_max`, `anti_windup_method="back_calc"` or `"clamping"`, `anti_windup_gain`): the integrator stops winding up at an actuator limit, by back-calculation with time constant `Tt` or by conditional integration. Off by default; the `integrator` output reports the limited integrator.
 - **`AutoTuner` tunes with the limits and checks the loop it will run** (`StepTarget`, `step=`, `output_min`, `output_max`, `anti_windup_method`, `phase_margin=`, `structure="PI"`, `AutoTuner.check`, `AutoTuner.search`): the design minimises a step's error on the plant itself, limits and anti-windup included, and fails unless that step meets its overshoot, settling and rise targets and the linear loop its peaks and phase margin. A missed step searches the feasible gains and reports the fastest step they reach.
 - **A derivative filter chosen against measurement noise** (`AutoTuner.filter_for_noise`, `FilterChoice`): the largest filter coefficient whose noise-driven control effort and phase-margin loss are within their bounds. `AutoTuner.block` returns a design as a `PID`, `PIDDiscrete` or `PIDController2DOF` with its limits and anti-windup.
+- **An algebraic loop solved implicitly** (`ImplicitLoopSolve`, `DiagramBuilder.build(implicit_loops=...)`, `Diagram.implicit_loops`, `ProvenanceManifest.implicit_loops`): opt-in. Each loop a diagram closes is torn at one input and solved there by Newton's method at every evaluation, to a stated tolerance, with gradients through the implicit function theorem; a run's provenance lists the loops solved, and a solve that does not converge gives NaN.
 
 ### Changed
 
@@ -147,6 +148,7 @@ Pure internal refactors live in commits, not here.
 - **`linearize` carries a `TransportDelay` in series as `LinearizedSystem.delay`**, which `frequency_response`, `bode_data`, `nyquist_data` and `loop_margins` apply: a loop through a delay block was read with gain 1 and no phase lag.
 - **A `Comparator` read through other blocks switches at the crossing**: its event fires when a signal derived from its output reaches an ODE or a recorded or exported port; only an ODE reader gave one, and the switch landed on the next solver step.
 - **`AutoTuner` solves in gains scaled by its starting gains**, so a start with a zero derivative gain converges (it ended "Inequality constraints incompatible"). Affects code reading gains from `AutoTuner.tune`: a design from another start may move within the solver's tolerance.
+- **`AlgebraicLoopError` ends with the loop's fixes, ranked** (`fixes`, `loop_fixes`, `LoopFix`): solve it implicitly; restructure, naming each direct feedthrough on the loop; or add a delay, which changes the answer. Each fix is a field a UI can read. Affects code matching the error's whole text.
 
 ### Fixed
 

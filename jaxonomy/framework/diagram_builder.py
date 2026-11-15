@@ -12,7 +12,7 @@ from ..logging import logger
 
 from . import build_recorder
 from .system_base import SystemBase
-from .diagram import Diagram
+from .diagram import Diagram, ImplicitLoopSolve
 from .error import InputNotConnectedError, StaticError
 from .parameter import Parameter
 from .units import (
@@ -738,6 +738,7 @@ class DiagramBuilder:
         name: str = "root",
         ui_id: str = None,
         parameters: dict[str, Parameter] = None,
+        implicit_loops=None,
     ) -> Diagram:
         """Builds a Diagram system with the specified name and system ID.
 
@@ -746,6 +747,11 @@ class DiagramBuilder:
             ui_id (str, optional): The unique identifier for the diagram.
             parameters (dict[str, Parameter], optional):
                 A dictionary of dynamic parameters to declare for the diagram.
+            implicit_loops (ImplicitLoopSolve | bool, optional): Solve the
+                algebraic loops this diagram closes by Newton's method at
+                every evaluation instead of raising ``AlgebraicLoopError``
+                (``True`` for the default tolerance). Off by default. Loops
+                inside a child diagram are that diagram's to solve.
 
         Returns:
             Diagram: The newly constructed diagram.
@@ -770,11 +776,21 @@ class DiagramBuilder:
         if self._auto_insert_rate_transitions:
             self._insert_rate_transitions_at_build()
 
+        if implicit_loops is True:
+            implicit_loops = ImplicitLoopSolve()
+        elif implicit_loops is False:
+            implicit_loops = None
+        elif implicit_loops is not None and not isinstance(implicit_loops, ImplicitLoopSolve):
+            raise TypeError(
+                "implicit_loops must be an ImplicitLoopSolve, True or None; "
+                f"got {implicit_loops!r}"
+            )
         diagram = Diagram(
             nodes=self._registered_systems,
             name=name,
             connection_map=self._connection_map,
             ui_id=ui_id,
+            implicit_loops=implicit_loops,
         )
 
         build_recorder.build_diagram(self, diagram, parameters)

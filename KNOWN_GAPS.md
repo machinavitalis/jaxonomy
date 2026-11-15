@@ -187,6 +187,25 @@ Each entry has the same shape:
 - **Workaround**: raise `points` or narrow `bounds` around the best
   design; ask for `Ms` as well as `phase_margin` for a robust loop
 
+### Algebraic loops solved implicitly — scope
+
+- **Area**: `ImplicitLoopSolve`, `DiagramBuilder.build(implicit_loops=...)`
+- **Status**: partial
+- **What works**: a loop of direct feedthrough closed by a diagram, scalar
+  or array signals, solved by Newton's method at every evaluation, its
+  answer matching the restructured model to the solve's tolerance and its
+  gradient through the implicit function theorem
+  (`test/framework/test_algebraic_loop_fixes.py`)
+- **What doesn't**: each evaluation starts from zero, with no warm start,
+  so a loop with several solutions settles on the one Newton reaches from
+  zero, or gives NaN; the loop is torn at its first input port, not at the
+  best-conditioned one; JAX backend only; a model document does not carry
+  the option, and a loop inside a child diagram is solved only when that
+  diagram asks for it
+- **Workaround**: set `implicit_loops` on the loaded diagram (or the child)
+  before creating its context; restructure or add a delay where the solve
+  does not converge
+
 ### Linearization — no sampled-data linearization
 
 - **Area**: `jaxonomy.linearize` on diagrams with discrete-time blocks

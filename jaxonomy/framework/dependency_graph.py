@@ -538,6 +538,17 @@ def sort_trackers(trackers: list[DependencyTracker]) -> list[DependencyTracker]:
         _add_prereqs_to_graph(graph, visited_edges, tracker)
 
     # Sort the trackers based on the directed graph
-    sorted_trackers = list(nx.topological_sort(graph))
-
-    return sorted_trackers
+    try:
+        return list(nx.topological_sort(graph))
+    except nx.NetworkXUnfeasible:
+        pass
+    # A cycle: an algebraic loop a diagram solves implicitly, whose members
+    # are evaluated together by the solve. Order the cycles as a whole, and
+    # the members of each as declared.
+    declared = {tracker: i for i, tracker in enumerate(trackers)}
+    condensed = nx.condensation(graph)
+    return [
+        tracker
+        for component in nx.topological_sort(condensed)
+        for tracker in sorted(condensed.nodes[component]["members"], key=declared.__getitem__)
+    ]
