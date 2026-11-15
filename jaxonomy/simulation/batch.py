@@ -64,6 +64,7 @@ __all__ = [
     "BatchCostEstimate",
     "BatchMember",
     "BatchSimulationResults",
+    "BatchStepMetrics",
     "estimate_batch_cost",
     "simulate_batch",
 ]
@@ -216,6 +217,65 @@ class BatchSimulationResults:
             )
         return results
 
+    def step_metrics(
+        self,
+        signal: str,
+        *,
+        settling_band: float = 0.02,
+        channel=None,
+        **step_options,
+    ) -> "BatchStepMetrics":
+        """The step metrics of every member: the results grid of a sweep.
+
+        Runs :func:`~jaxonomy.library.step_metrics` on each member's
+        ``signal`` over the batch's time grid, with the same options for
+        all (``step_time``, ``initial_value``, ``final_value``,
+        ``reference``, ``rise_limits``; ``final_value`` and ``reference``
+        may also be given per member, one value each). Each member keeps its
+        link to its run: :meth:`BatchStepMetrics.member` returns it with its
+        metrics, and it replays alone.
+
+        Args:
+            signal: A recorded signal of the batch.
+            settling_band: Half-width of the settling band, a fraction of the
+                step amplitude; stated on the result.
+            channel: Index of one element when the signal is not a scalar.
+            **step_options: The other options of ``step_metrics``.
+
+        Returns:
+            :class:`BatchStepMetrics`.
+        """
+        from ..library.linearization_workflow import StepMetrics, step_metrics
+
+        y = np.asarray(self.outputs[signal], dtype=float)
+        if channel is not None:
+            y = y[(slice(None), slice(None)) + np.index_exp[channel]]
+        if y.ndim != 2:
+            raise ValueError(
+                f"step_metrics: {signal!r} has shape {y.shape[2:]} per sample; "
+                f"pick one element with channel=..."
+            )
+        per_member = {
+            k: np.broadcast_to(np.asarray(step_options.pop(k), dtype=float), (y.shape[0],))
+            for k in ("final_value", "reference")
+            if k in step_options and step_options[k] is not None
+        }
+        metrics, problems = [], {}
+        for i, row in enumerate(y):
+            own = {k: float(v[i]) for k, v in per_member.items()}
+            try:
+                metrics.append(step_metrics(
+                    self.time, row, settling_band=settling_band, **own, **step_options,
+                ))
+            except ValueError as exc:  # a member that failed or never stepped
+                nan = float("nan")
+                metrics.append(StepMetrics(nan, float("inf"), nan, nan, nan, nan, nan, nan, False))
+                problems[i] = str(exc)
+        return BatchStepMetrics(
+            signal=signal, settling_band=float(settling_band), metrics=metrics,
+            problems=problems, _batch=self,
+        )
+
     def mean(self, signal: str) -> Any:
         """Mean trajectory across the batch (axis 0)."""
         return jnp.mean(self.outputs[signal], axis=0)
@@ -237,6 +297,49 @@ class BatchSimulationResults:
             parameters=None,
             provenance=None if self.manifests is None else self.manifests[idx],
         )
+
+
+@dataclasses.dataclass
+class BatchStepMetrics:
+    """Step metrics of every member of a batch; see
+    :meth:`BatchSimulationResults.step_metrics`.
+
+    Each :class:`~jaxonomy.library.StepMetrics` field reads as an array over
+    the members (``grid.settling_time``, ``grid.overshoot``, ...), in the
+    batch's row order, so a sweep's grid is ``grid.settling_time.reshape``
+    to its axes.
+
+    Attributes:
+        signal: The signal measured.
+        settling_band: The settling band's half-width, a fraction of the
+            step amplitude.
+        metrics: One ``StepMetrics`` per member.
+        problems: ``{member: reason}`` for members with no step metrics (a
+            non-finite trace, a zero-amplitude step); their fields are
+            ``nan``, ``settling_time`` is ``inf`` and ``settled`` False.
+    """
+
+    signal: str
+    settling_band: float
+    metrics: list
+    problems: dict = dataclasses.field(default_factory=dict)
+    _batch: Any = dataclasses.field(default=None, repr=False, compare=False)
+
+    def __getattr__(self, name):
+        from ..library.linearization_workflow import StepMetrics
+
+        if name in {f.name for f in dataclasses.fields(StepMetrics)}:
+            return np.array([getattr(m, name) for m in self.metrics])
+        raise AttributeError(name)
+
+    def __len__(self) -> int:
+        return len(self.metrics)
+
+    def member(self, idx: int) -> BatchMember:
+        """Member ``idx`` with its step metrics as ``values``: its swept
+        values, seed and manifest, and it replays alone."""
+        values = dict(dataclasses.asdict(self.metrics[int(idx)]), settling_band=self.settling_band)
+        return self._batch.member(idx, values=values)
 
 
 def attach_provenance_to_batch(

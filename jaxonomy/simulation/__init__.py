@@ -6,6 +6,7 @@ from .batch import (
     BatchCostEstimate,
     BatchMember,
     BatchSimulationResults,
+    BatchStepMetrics,
     estimate_batch_cost,
     simulate_batch,
 )
@@ -84,6 +85,7 @@ __all__ = [
     "BatchCostEstimate",
     "BatchMember",
     "BatchSimulationResults",
+    "BatchStepMetrics",
     "bundle_results",
     "clear_simulate_cache",
     "compare_manifests",
