@@ -15,6 +15,9 @@ recurrence, independent of the simulator.
   leaves residuals as white as the exact plant's and parameters closer to it.
 * ``validation_report`` gives the fit against a target and the whiteness of
   the residuals in one call, per channel and family-wise.
+* On a log whose stamps jitter, a continuous-time model (a discrete fit
+  through ``discrete_to_continuous``) runs at the stamps themselves: the
+  input held from each stamp to the next, the output read at each.
 """
 
 from __future__ import annotations
@@ -25,8 +28,11 @@ import numpy as np
 import pytest
 import scipy.linalg
 
-from jaxonomy.library import Gain, LTISystem, LTISystemDiscrete, dmdc, refine_output_error
+from jaxonomy.library import (
+    Gain, LTISystem, LTISystemDiscrete, discrete_to_continuous, dmdc, refine_output_error,
+)
 from jaxonomy.optimization import ValidationReport, free_run, validation_report
+from jaxonomy.simulation import SimulatorOptions
 
 TS = 0.01
 SIGMA = np.array([0.01, 0.25])  # A, rad/s: 1 % of 1 A and 0.8 % of 30 rad/s
@@ -41,16 +47,20 @@ def _quiet_simulator():
     logger.setLevel(level)
 
 
-def _motor():
-    """Exact ZOH discretisation of the DC motor at ``TS``: ``(A, B)``, state ``[i, w]``."""
+def _motor_continuous():
+    """The DC motor in continuous time: ``(A_c, B_c)``, state ``[i, w]``, input volts."""
     R, L, KT, KE, J, b = 2.0, 0.01, 0.1, 0.1, 0.002, 0.001
-    Ac = np.array([[-R / L, -KE / L], [KT / J, -b / J]])
-    Bc = np.array([[1.0 / L], [0.0]])
-    M = scipy.linalg.expm(np.block([[Ac, Bc], [np.zeros((1, 3))]]) * TS)
+    return np.array([[-R / L, -KE / L], [KT / J, -b / J]]), np.array([[1.0 / L], [0.0]])
+
+
+def _zoh(dt):
+    """Exact zero-order-hold step of the motor over ``dt``: ``(A, B)``."""
+    M = scipy.linalg.expm(np.block([[AC, BC], [np.zeros((1, 3))]]) * dt)
     return M[:2, :2], M[:2, 2:]
 
 
-A_TRUE, B_TRUE = _motor()
+AC, BC = _motor_continuous()
+A_TRUE, B_TRUE = _zoh(TS)
 
 
 def _record(seed, n=2000):
@@ -62,6 +72,32 @@ def _record(seed, n=2000):
         xs.append(x)
         x = A_TRUE @ x + B_TRUE[:, 0] * uk
     return np.arange(n) * TS, u, np.array(xs) + rng.normal(0.0, 1.0, (n, 2)) * SIGMA
+
+
+def _jittered_record(seed, n=2000, jitter=1e-4):
+    """A logger whose ticks jitter by up to ``jitter``: at each stamp it
+    samples the states and applies the next input sample, so input ``k``
+    drives the motor from stamp ``k`` to stamp ``k + 1``. Exact samples, then
+    white noise; also returns the noise-free states."""
+    rng = np.random.default_rng(seed)
+    u = np.repeat(rng.choice([-3.0, 3.0], n // 5 + 1), 5)[:n]
+    t = np.arange(n) * TS + rng.uniform(-jitter, jitter, n)
+    t[0] = 0.0
+    x, xs = np.zeros(2), []
+    for k in range(n):
+        xs.append(x)
+        if k + 1 < n:
+            A, B = _zoh(t[k + 1] - t[k])
+            x = A @ x + B[:, 0] * u[k]
+    X = np.array(xs)
+    return t, u, X + rng.normal(0.0, 1.0, (n, 2)) * SIGMA, X
+
+
+def _continuous_model(A, B, D=None):
+    D = np.zeros((2, 1)) if D is None else D
+    model = LTISystem(A=A, B=B, C=np.eye(2), D=D, name="motor")
+    model.input_ports[0].fix_value(0.0)
+    return model
 
 
 def _model(A, B, C=None, D=None):
@@ -233,3 +269,48 @@ def test_validation_report_on_a_continuous_single_output_model_gives_scalars():
     assert report.fit_met and report.passed, (report.fit, report.whiteness.p_value)
     # One channel: the family-wise verdict is the channel's own.
     assert report.family_wise_level == pytest.approx(0.05) and report.family_wise_white == report.white
+
+
+def test_discrete_to_continuous_inverts_the_zero_order_hold():
+    Ac, Bc = discrete_to_continuous(A_TRUE, B_TRUE, TS)
+    np.testing.assert_allclose(Ac, AC, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(Bc, BC, rtol=1e-9, atol=1e-9)
+    with pytest.raises(ValueError, match="negative real axis"):
+        discrete_to_continuous(np.array([[-0.5]]), np.array([[1.0]]), 0.1)
+
+
+def test_free_run_on_a_jittered_log_holds_the_input_from_each_stamp():
+    """Without resampling: the prediction at the stamps is the exact sampled
+    response. A feedthrough shows the output at a stamp reads that stamp's
+    input."""
+    t, u, _, X = _jittered_record(7, n=600)
+    D = np.array([[0.05], [0.0]])
+    clean = X + u[:, None] * D[:, 0]
+    model = _continuous_model(AC, BC, D)
+
+    run = free_run(model, model.create_context(), t, u, clean,
+                   options=SimulatorOptions(rtol=1e-9, atol=1e-11))
+
+    np.testing.assert_allclose(run.prediction, clean, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(run.initial_state, [0.0, 0.0], atol=1e-6)
+    np.testing.assert_array_equal(run.time, t)
+
+
+def test_a_discrete_fit_is_scored_on_a_jittered_log_at_its_stamps():
+    t, u, Y, X = _jittered_record(8)
+    model = _continuous_model(*discrete_to_continuous(A_TRUE, B_TRUE, TS))
+
+    report = validation_report(model, model.create_context(), t, u, Y, max_lag=20)
+
+    # The residual is the sensor noise: white, at its level, and nothing else
+    # once the initial state's error (it is fitted on noisy samples) has died.
+    np.testing.assert_allclose(report.free_run.prediction[100:], X[100:], rtol=0, atol=1e-4)
+    np.testing.assert_allclose(report.free_run.residuals.std(axis=0), SIGMA, rtol=0.05)
+    assert report.family_wise_white and np.all(report.p_value > 0.05), report.p_value
+
+
+def test_a_discrete_model_on_irregular_times_says_how_to_score_it():
+    t, u, Y, _ = _jittered_record(9, n=200)
+    model = _model(A_TRUE, B_TRUE)
+    with pytest.raises(ValueError, match="uniformly spaced samples"):
+        free_run(model, model.create_context(), t, u, Y)

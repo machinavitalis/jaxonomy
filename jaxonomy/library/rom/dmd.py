@@ -41,6 +41,7 @@ __all__ = [
     "dmdc",
     "era",
     "refine_output_error",
+    "discrete_to_continuous",
     "DMDForecaster",
 ]
 
@@ -443,6 +444,50 @@ def refine_output_error(A, B, u, y, *, C=None, D=None, x0=None, weights=None,
         message=str(sol.message),
         nfev=int(sol.nfev),
     )
+
+
+def discrete_to_continuous(A, B, dt: float):
+    """The continuous-time ``(A_c, B_c)`` whose zero-order-hold sampling at
+    ``dt`` is the discrete-time ``(A, B)``.
+
+    The inverse of the exact discretisation ``exp([[A_c, B_c], [0, 0]] dt)
+    = [[A, B], [0, I]]``: the principal matrix logarithm of the right-hand
+    side, over ``dt``. ``C`` and ``D`` carry over unchanged. Use it to
+    simulate a discrete-time fit (a :func:`dmdc` or
+    :func:`refine_output_error` result) in continuous time, for one on a
+    record whose samples are not uniformly spaced.
+
+    Args:
+        A: Discrete-time state matrix, shape ``(n, n)``.
+        B: Discrete-time input matrix, shape ``(n, m)``.
+        dt: The sample period the fit was made at.
+
+    Returns:
+        ``(A_c, B_c)``, real numpy arrays.
+
+    Raises:
+        ValueError: ``A`` has an eigenvalue on the closed negative real axis
+            (zero included), so no real continuous-time model samples to it.
+    """
+    import scipy.linalg
+
+    A = np.atleast_2d(np.asarray(A, dtype=float))
+    B = np.asarray(B, dtype=float).reshape(A.shape[0], -1)
+    n, m = B.shape
+    if A.shape != (n, n):
+        raise ValueError(f"discrete_to_continuous: A must be square; got shape {A.shape}.")
+    if not float(dt) > 0:
+        raise ValueError(f"discrete_to_continuous: dt must be positive; got {dt!r}.")
+    eig = np.linalg.eigvals(A)
+    on_axis = (np.abs(eig.imag) <= 1e-12 * max(1.0, np.abs(eig).max())) & (eig.real <= 0)
+    if np.any(on_axis):
+        raise ValueError(
+            f"discrete_to_continuous: A has the eigenvalue(s) {np.round(eig[on_axis].real, 6).tolist()} "
+            f"on the closed negative real axis; no real continuous-time model samples to it."
+        )
+    M = np.block([[A, B], [np.zeros((m, n)), np.eye(m)]])
+    L = np.real(scipy.linalg.logm(M)) / float(dt)
+    return L[:n, :n], L[:n, n:]
 
 
 # ---------------------------------------------------------------------------

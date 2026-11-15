@@ -58,6 +58,7 @@ from .dmd import (
     dmdc,
     era,
     refine_output_error,
+    discrete_to_continuous,
     DMDForecaster,
 )
 from .koopman import (
@@ -115,6 +116,7 @@ __all__ = [
     "dmdc",
     "era",
     "refine_output_error",
+    "discrete_to_continuous",
     "DMDForecaster",
     "identity_dictionary",
     "polynomial_dictionary",

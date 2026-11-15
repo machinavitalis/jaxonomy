@@ -330,15 +330,15 @@ def test_free_run_keeps_context_value_of_an_unobservable_state_and_warns():
     assert result.fit > 99.9999
 
 
-def test_free_run_rejects_irregular_time_and_mismatched_records():
+def test_free_run_rejects_repeated_times_and_mismatched_records():
     model = _model(PLANTS["first_order"][0])
     ctx = model.create_context()
     t, u, _ = _record()
     y = np.zeros(N)
-    jittered = t.copy()
-    jittered[10] += 0.3 * TS
-    with pytest.raises(ValueError, match="uniformly spaced"):
-        free_run(model, ctx, jittered, u, y)
+    repeated = t.copy()
+    repeated[10] = repeated[9]
+    with pytest.raises(ValueError, match="strictly increasing"):
+        free_run(model, ctx, repeated, u, y)
     with pytest.raises(ValueError, match="y has 599 samples"):
         free_run(model, ctx, t, u, y[:-1])
     with pytest.raises(ValueError, match="pass the input record as u"):

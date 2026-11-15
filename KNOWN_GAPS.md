@@ -619,17 +619,21 @@ Each entry has the same shape:
   `validation_report`
 - **Status**: known limitation
 - **What works**: fit percentage per channel, a free run from an initial
-  state fitted to the start of a uniformly sampled record (the continuous
-  state, or the discrete state of a model that has no continuous one), and
+  state fitted to the start of a record (the continuous state, at the
+  record's own stamps if they are irregular, or the discrete state of a
+  model that has no continuous one, on uniform samples), and
   the residual autocorrelation and Ljung–Box test, per channel and
   family-wise over the channels
   (`test/optimization/test_validation_scoring.py`,
   `test/optimization/test_discrete_fit_validation.py`)
-- **What doesn't**: `free_run` needs a uniform time grid, and on a model
-  with both kinds of state it estimates the continuous state only;
-  `whiteness_test` does not test the cross-correlation of residuals and
-  input; none of it is differentiable
-- **Workaround**: `resample` a record onto a uniform grid first
+- **What doesn't**: `free_run` needs a uniform time grid on a model with
+  discrete state only (a continuous-time one runs at irregular stamps),
+  and on a model with both kinds of state it estimates the continuous
+  state only; `whiteness_test` does not test the cross-correlation of
+  residuals and input; none of it is differentiable
+- **Workaround**: for a discrete-time linear model on an irregular
+  record, run its `discrete_to_continuous` equivalent at the stamps, or
+  `resample` the record onto a uniform grid
 
 ### PX4 ULog reader
 

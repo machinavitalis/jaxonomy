@@ -435,6 +435,46 @@ class _SampledRecordPlayer(LeafSystem):
         return self._values[jnp.clip(k, 0, self._values.shape[0] - 1)]
 
 
+class _StampedRecordPlayer(LeafSystem):
+    """Outputs sample ``k`` of a record on ``[t_k, t_{k+1})`` for sample
+    times that are not uniform.
+
+    A time guard per sample: the crossing of ``t_{k+1}`` ends the major
+    step there, its reset moves the player to sample ``k + 1``, and the
+    simulator records the output at that instant, so the solver never steps
+    across an input jump.
+    """
+
+    def __init__(self, times, values, **kwargs):
+        super().__init__(**kwargs)
+        self._times = jnp.asarray(times)
+        self._values = jnp.asarray(values)
+        self._last = self._times.shape[0] - 1
+        # past the record, so the guard never crosses after its last sample
+        self._beyond = float(times[-1] + (times[-1] - times[0]) + 1.0)
+        self.declare_discrete_state(default_value=jnp.array(0, dtype=jnp.int32), as_array=True)
+        self.declare_zero_crossing(
+            self._guard, reset_map=self._advance, direction="negative_then_non_negative",
+            name="next_sample",
+        )
+        self.declare_output_port(
+            self._output,
+            requires_inputs=False,
+            prerequisites_of_calc=[DependencyTicket.xd],
+        )
+
+    def _guard(self, time, state, *inputs, **params):
+        k = state.discrete_state
+        nxt = jnp.where(k < self._last, self._times[jnp.minimum(k + 1, self._last)], self._beyond)
+        return time - nxt
+
+    def _advance(self, time, state, *inputs, **params):
+        return state.with_discrete_state(jnp.minimum(state.discrete_state + 1, self._last))
+
+    def _output(self, time, state, *inputs, **params):
+        return self._values[state.discrete_state]
+
+
 @dataclass
 class FreeRunResult:
     """Result of :func:`free_run`.
@@ -494,6 +534,13 @@ def free_run(
     (zero-order hold, as a logged sampled input is), and its output is
     compared with the measured one at the sample times.
 
+    **Irregular sample times.** For a model with continuous state the
+    times need not be uniform, as on a logger whose stamps jitter: input
+    sample ``k`` is held from ``time[k]`` to ``time[k + 1]`` and the output
+    is read at each ``time[k]``, with no resampling. Each sample time ends
+    a major step (a zero crossing on time), so the solver never steps
+    across an input jump.
+
     **Initial state.** The continuous state ``x₀`` at ``time[0]`` minimises
     ``Σ ‖y_k − ŷ_k(x₀)‖²`` (unweighted, all output channels) over the
     samples with ``time[k] − time[0] ≤ init_window``, by default the first
@@ -525,8 +572,11 @@ def free_run(
             state, or with discrete state only.
         context: Its context, created by ``system.create_context()``
             (parameters set as they should be scored).
-        time: Sample times, shape ``(N,)``, uniformly spaced (use
-            :func:`resample` on an irregular record).
+        time: Sample times, shape ``(N,)``, strictly increasing; uniformly
+            spaced for a model with discrete state only (use
+            :func:`resample` on an irregular record, or
+            :func:`~jaxonomy.library.discrete_to_continuous` to run a
+            discrete-time linear fit in continuous time).
         u: Input record, shape ``(N,)`` for a scalar input or ``(N, m)``;
             ``None`` for a model with no input port.
         y: Measured output, shape ``(N,)`` or ``(N, p)``.
@@ -541,7 +591,8 @@ def free_run(
             ``time[-1] − time[0]``.
         options: :class:`~jaxonomy.SimulatorOptions` for the simulations.
             ``buffer_length`` defaults to ``max(2048, 32 N)`` so every
-            sample time is recorded.
+            sample time is recorded, and on irregular times
+            ``max_major_steps`` to ``4 N + 100``.
         max_iterations: Gauss–Newton iterations at most (default 10).
 
     Returns:
@@ -561,12 +612,9 @@ def free_run(
     N = t.size
     span = t[-1] - t[0]
     period = span / (N - 1)
-    if not period > 0 or np.max(np.abs(np.diff(t) - period)) > 1e-6 * period:
-        raise ValueError(
-            "free_run: time must be strictly increasing and uniformly spaced "
-            "(within 1e-6 of its mean step); resample an irregular record "
-            "with jaxonomy.optimization.resample first."
-        )
+    if not np.all(np.diff(t) > 0):
+        raise ValueError("free_run: time must be strictly increasing.")
+    uniform = np.max(np.abs(np.diff(t) - period)) <= 1e-6 * period
     y2, y_one_d = _as_columns(y, "y")
     if y2.shape[0] != N:
         raise ValueError(f"free_run: y has {y2.shape[0]} samples, time has {N}.")
@@ -609,19 +657,33 @@ def free_run(
     options = SimulatorOptions() if options is None else options
     if options.buffer_length is None:
         options = dataclasses.replace(options, buffer_length=max(2048, 32 * N))
+    if not uniform and options.max_major_steps is None:
+        # one major step ends at each sample time, besides the model's own
+        options = dataclasses.replace(options, max_major_steps=4 * N + 100)
     rcond = max(1e-6, 1e3 * float(options.rtol))
     x_tol = max(_X_TOL, 1e2 * float(options.rtol))
 
     # A model with no continuous state has its discrete state estimated.
     discrete = ravel_pytree(context.continuous_state)[0].size == 0
     if discrete:
+        if not uniform:
+            raise ValueError(
+                f"free_run: {system.name!r} has discrete state only, so it runs "
+                f"on uniformly spaced samples (within 1e-6 of the mean step); "
+                f"resample the record with jaxonomy.optimization.resample, or "
+                f"score a continuous-time model at the record's own times."
+            )
         state_of = lambda c: c.discrete_state  # noqa: E731
         with_state = lambda c, x: c.with_discrete_state(x)  # noqa: E731
-        Player = _SampledRecordPlayer
+        player = _SampledRecordPlayer(t[0], period, np.zeros(N) if u is None else u_arr,
+                                      name=f"{system.name}_free_run_input")
     else:
         state_of = lambda c: c.continuous_state  # noqa: E731
         with_state = lambda c, x: c.with_continuous_state(x)  # noqa: E731
-        Player = _RecordPlayer
+        values = np.zeros(N) if u is None else u_arr
+        name = f"{system.name}_free_run_input"
+        player = (_RecordPlayer(t[0], period, values, name=name) if uniform
+                  else _StampedRecordPlayer(t, values, name=name))
 
     old_parent = system.parent
     fixed = u is not None and input_port.is_fixed
@@ -631,10 +693,7 @@ def free_run(
             input_port.unfix()
         builder = DiagramBuilder()
         builder.add(system)
-        player = builder.add(
-            Player(t[0], period, np.zeros(N) if u is None else u_arr,
-                   name=f"{system.name}_free_run_input")
-        )
+        player = builder.add(player)
         if u is not None:
             builder.connect(player.output_ports[0], input_port)
         wrapper = builder.build(name=f"{system.name}_free_run")
