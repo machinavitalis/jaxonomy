@@ -83,6 +83,10 @@ from ..backend._jax.ode_solver_impl import (
 # Users who need more set SimulatorOptions(buffer_length=...) explicitly.
 _MIN_AUTO_BUFFER_LENGTH = 2048
 
+# Rows of the device-side record of event firing times
+# (``record_event_times``): at least this many, or the major-step budget.
+_EVENT_LOG_MIN_ROWS = 2048
+
 if TYPE_CHECKING:
     import equinox as eqx
     from ..backend.ode_solver import ODESolverBase, ODESolverState
@@ -1727,6 +1731,22 @@ def simulate(
     _event_time_recorder = getattr(sim, "_event_time_recorder", None)
     if _event_time_recorder is not None:
         event_times = _event_time_recorder.finalize()
+    _event_log = getattr(
+        stop.get("event_stats") if isinstance(stop, dict) else None, "log", None
+    )
+    if _event_log is not None and not any(
+        isinstance(x, jax.core.Tracer) for x in jax.tree.leaves(_event_log)
+    ):
+        event_times, firings = _event_log.firing_times(sim.n_zero_crossing_events)
+        kept = int(np.shape(_event_log.time)[0])
+        if firings > kept:
+            warnings.warn(
+                f"record_event_times kept the first {kept} of {firings} event "
+                f"firings. Set SimulatorOptions(max_major_steps=...) to at "
+                f"least {firings}: it sizes the record.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return SimulationResults(
         final_context,
@@ -2049,12 +2069,24 @@ class Simulator:
         # the snapshot below makes the count available without re-
         # importing the system; we settle for re-counting cheaply here
         # to avoid reordering the existing init blocks.
+        #
+        # The firing times are kept on the device (``EventStats.log``) and
+        # read after the run: a host callback would be an effect, which bars
+        # the kernel from JAX's C++ dispatch path on every call. The record
+        # holds one row per firing, at least as many as the major-step budget.
+        # The reverse-mode path carries no event statistics, so it keeps the
+        # host-side recorder.
         self.record_event_times = getattr(options, "record_event_times", False)
         self._event_time_recorder: _EventTimeRecorder | None = None
+        self._event_log_capacity = 0
         if self.record_event_times:
             n_zc = len(system.zero_crossing_events.events)
-            if n_zc > 0:
+            if n_zc > 0 and self.enable_autodiff:
                 self._event_time_recorder = _EventTimeRecorder(n_zc)
+            elif n_zc > 0:
+                self._event_log_capacity = max(
+                    int(self.max_major_steps or 0), _EVENT_LOG_MIN_ROWS
+                )
 
         # T-038a-followup-bdf-condition-check: opt-in BDF Newton
         # condition-number diagnostic.  When the threshold is set AND
@@ -2403,7 +2435,10 @@ class Simulator:
         # reverse-mode adjoint, which carries no integer state).
         event_stats = (
             None if self.enable_autodiff
-            else EventStats.initial(self.n_zero_crossing_events)
+            else EventStats.initial(
+                self.n_zero_crossing_events,
+                log_capacity=getattr(self, "_event_log_capacity", 0),
+            )
         )
         sliding = self._sliding.initial() if self._sliding is not None else None
 

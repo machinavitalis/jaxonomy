@@ -106,6 +106,50 @@ class EarlyStop:
     min_step: Optional[Any] = None
 
 
+class EventLog(NamedTuple):
+    """Firing times kept on the device: one row per event that fired, in order.
+
+    ``SimulatorOptions.record_event_times`` reads this once after the run
+    instead of calling the host from the kernel: a host callback is an
+    effect, and a kernel with one cannot use JAX's C++ dispatch path.
+    """
+
+    time: Any  # float[capacity], the firing time of each row
+    index: Any  # int32[capacity], the index of the event that fired
+    n: Any  # int32[], rows written; rows past ``capacity`` were dropped
+
+    @classmethod
+    def initial(cls, capacity: int) -> "EventLog":
+        return cls(
+            time=jnp.full((int(capacity),), jnp.inf),
+            index=jnp.full((int(capacity),), -1, dtype=jnp.int32),
+            n=jnp.zeros((), dtype=jnp.int32),
+        )
+
+    def update(self, fired, time) -> "EventLog":
+        k = fired.astype(jnp.int32)
+        # each fired event gets the next row; the rest go out of range and
+        # are dropped by the scatter, as are rows past the capacity
+        row = jnp.where(fired, self.n + jnp.cumsum(k, dtype=jnp.int32) - 1,
+                        self.time.shape[0])
+        return EventLog(
+            time=self.time.at[row].set(time, mode="drop"),
+            index=self.index.at[row].set(
+                jnp.arange(fired.shape[0], dtype=jnp.int32), mode="drop"
+            ),
+            n=self.n + jnp.sum(k, dtype=jnp.int32),
+        )
+
+    def firing_times(self, n_events: int) -> tuple[dict, int]:
+        """``({event_index: times}, firings)`` from a concrete log; ``firings``
+        counts every row written, including the ones dropped."""
+        n = int(self.n)
+        kept = min(n, int(np.shape(self.time)[0]))
+        time = np.asarray(self.time)[:kept]
+        index = np.asarray(self.index)[:kept]
+        return {i: time[index == i].astype(float) for i in range(n_events)}, n
+
+
 class EventStats(NamedTuple):
     """Per-event firing counts carried through the major-step loop."""
 
@@ -113,15 +157,17 @@ class EventStats(NamedTuple):
     first: Any  # float[n_events], time of the first firing (inf if none)
     last: Any  # float[n_events], time of the last firing (-inf if none)
     n_steps: Any  # int32[], major steps taken
+    log: Any = None  # EventLog when the firing times are recorded
 
     @classmethod
-    def initial(cls, n_events: int) -> "EventStats":
+    def initial(cls, n_events: int, log_capacity: int = 0) -> "EventStats":
         n = max(int(n_events), 1)
         return cls(
             count=jnp.zeros((n,), dtype=jnp.int32),
             first=jnp.full((n,), jnp.inf),
             last=jnp.full((n,), -jnp.inf),
             n_steps=jnp.zeros((), dtype=jnp.int32),
+            log=EventLog.initial(log_capacity) if log_capacity > 0 else None,
         )
 
     def update(self, fired, time) -> "EventStats":
@@ -135,6 +181,7 @@ class EventStats(NamedTuple):
             first=jnp.where(fired & (self.count == 0), t, self.first),
             last=jnp.where(fired, t, self.last),
             n_steps=n_steps,
+            log=None if self.log is None else self.log.update(fired, t),
         )
 
 
