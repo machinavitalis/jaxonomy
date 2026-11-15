@@ -670,6 +670,131 @@ def _fingerprint_value(value: Any) -> Any:
     return {"$opaque": {"type": _qualname(value)}}
 
 
+@dataclasses.dataclass(frozen=True)
+class ParameterChange:
+    """One parameter that differs between two models; see :func:`diff_models`.
+
+    Attributes:
+        block: The block's name path (``"plant.spring"``; ``""`` for the
+            root diagram).
+        parameter: The parameter's name on that block.
+        before, after: The values (a number, a nested list for an array,
+            a string), ``None`` on the side that lacks the parameter.
+        units: Its unit, before and after (``None`` where none is declared).
+    """
+
+    block: str
+    parameter: str
+    before: Any
+    after: Any
+    units: tuple = (None, None)
+
+
+@dataclasses.dataclass(frozen=True)
+class ModelDiff:
+    """What changed from one model to another, by block path and parameter
+    name; see :func:`diff_models`.
+
+    Attributes:
+        added: Name paths of the blocks only the second model has.
+        removed: Name paths of the blocks only the first model has.
+        retyped: ``(path, type before, type after)`` of blocks whose class changed.
+        changed: A :class:`ParameterChange` per parameter that differs on a
+            block both models have.
+    """
+
+    added: tuple
+    removed: tuple
+    retyped: tuple
+    changed: tuple
+
+    def __bool__(self) -> bool:
+        return bool(self.added or self.removed or self.retyped or self.changed)
+
+    def __str__(self) -> str:
+        lines = [f"+ {p}" for p in self.added] + [f"- {p}" for p in self.removed]
+        lines += [f"~ {p}: {a} -> {b}" for p, a, b in self.retyped]
+        for c in self.changed:
+            unit = next((str(u) for u in c.units if u is not None), "")
+            unit = f" [{unit}]" if unit else ""
+            where = f"{c.block}.{c.parameter}" if c.block else c.parameter
+            lines.append(f"~ {where}: {c.before!r} -> {c.after!r}{unit}")
+        return "\n".join(lines) if lines else "no change"
+
+
+def _model_blocks(system) -> dict:
+    """``{name path: (type, {parameter: (canonical value, value, units)})}``."""
+    from ..framework.diagram import Diagram
+    from ..framework.parameter import Parameter, parameter_units
+
+    out = {}
+
+    def plain(value):
+        if isinstance(value, Parameter):
+            value = value.get()
+        try:
+            import numpy as _np
+
+            arr = _np.asarray(value)
+            if arr.dtype.kind in "biufc":
+                return arr.item() if arr.ndim == 0 else arr.tolist()
+        except Exception:
+            pass
+        return value if isinstance(value, (str, bool, type(None))) else repr(value)
+
+    def visit(node, path):
+        try:
+            params = dict(node.parameters)
+        except Exception:
+            params = {}
+        entries = {}
+        for name, value in params.items():
+            try:
+                unit = parameter_units(value) if isinstance(value, Parameter) else None
+            except Exception:
+                unit = None
+            entries[str(name)] = (
+                canonical_dumps(_fingerprint_value(value)), plain(value),
+                None if unit is None else (getattr(unit, "name", None) or str(unit)),
+            )
+        out[path] = (type(node).__name__, entries)
+        if isinstance(node, Diagram):
+            for child in node.nodes:
+                visit(child, f"{path}.{child.name}" if path else child.name)
+
+    visit(system, "")
+    return out
+
+
+def diff_models(before: "SystemBase", after: "SystemBase") -> ModelDiff:
+    """A semantic diff of two models: the blocks added and removed, by name
+    path, and each parameter whose value differs on a block both have, by
+    block path and parameter name, with its old and new values and units.
+
+    Values are compared in the canonical form the provenance fingerprint
+    hashes (:func:`system_fingerprint_document`), so two models with an
+    empty diff have the same fingerprint, parameters included.
+    """
+    a, b = _model_blocks(before), _model_blocks(after)
+    added = tuple(sorted(set(b) - set(a)))
+    removed = tuple(sorted(set(a) - set(b)))
+    retyped, changed = [], []
+    for path in sorted(set(a) & set(b)):
+        (type_a, pa), (type_b, pb) = a[path], b[path]
+        if type_a != type_b:
+            retyped.append((path, type_a, type_b))
+        for name in [*pa, *(n for n in pb if n not in pa)]:
+            ea, eb = pa.get(name), pb.get(name)
+            if ea is not None and eb is not None and ea[0] == eb[0]:
+                continue
+            changed.append(ParameterChange(
+                block=path, parameter=name,
+                before=None if ea is None else ea[1], after=None if eb is None else eb[1],
+                units=(None if ea is None else ea[2], None if eb is None else eb[2]),
+            ))
+    return ModelDiff(added=added, removed=removed, retyped=tuple(retyped), changed=tuple(changed))
+
+
 def system_fingerprint_document(system: "SystemBase") -> dict[str, Any]:
     """The JSON document whose canonical bytes the fingerprint digests.
 

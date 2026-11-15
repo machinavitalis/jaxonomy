@@ -345,8 +345,11 @@ class ComponentBase(metaclass=AcausalBlockMeta):
         sym: "sp.Symbol" = None,
         validator: Callable = None,
         invalid_msg: str = None,
+        units=None,
     ):
         # declare a symbol in the components system of equations.
+        # ``units``: its physical unit (a ``Unit`` or a unit string such as
+        # "ohm"), which check_units reads; optional.
         sym = Sym(
             ev,
             sym_name=sym_name,
@@ -364,6 +367,12 @@ class ComponentBase(metaclass=AcausalBlockMeta):
 
         if sym in self.syms:
             raise ValueError(f"declare_symbol() Sym {sym} already exists.")
+        if units is not None:
+            if isinstance(units, str):
+                from jaxonomy.framework.units import parse_unit
+
+                units = parse_unit(units)
+            sym.units = units
         self.syms[sym] = None
 
         return sym
@@ -810,6 +819,26 @@ class ComponentBase(metaclass=AcausalBlockMeta):
         if eqn in self.eqs:
             raise ValueError(f"declare_equation() Eqn {eqn} already exists.")
         self.eqs[eqn] = None
+
+    def check_units(self) -> tuple:
+        """Check each of the component's equations dimensionally.
+
+        Units come from the symbols' declared ``units``, from the ports
+        (each domain's flow and potential), and from the time-derivative
+        relations between symbols (the derivative of a quantity in ``U`` is
+        in ``U/s``). Every term of an equation, both sides, must have the
+        same dimension; a term with a symbol of no known unit is not
+        checked. A number is dimensionless; the argument of a function
+        (``sin``, ``exp``) must be dimensionless, and so is its value.
+
+        Returns:
+            A :class:`UnitImbalance` for each term whose dimension differs
+            from the equation's (the dimension most of its terms share);
+            empty when every equation balances.
+        """
+        from .unit_check import check_component_units
+
+        return check_component_units(self)
 
     def add_eqs(self, eqs: List["sp.Eq"], kind=None):
         if kind is None:

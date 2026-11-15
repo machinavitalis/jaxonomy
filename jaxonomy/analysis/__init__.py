@@ -11,6 +11,7 @@ detection, and dead-edge diagnostics on one queryable object.
 from .block_jacobians import LeafJacobians, leaf_jacobians
 from .influence import (
     InfluenceGraph,
+    InfluenceReport,
     InfluenceSlice,
     PathAttribution,
     influence_graph,
@@ -19,6 +20,7 @@ from .influence_context import format_influence_subgraph, influence_subgraph
 
 __all__ = [
     "InfluenceGraph",
+    "InfluenceReport",
     "InfluenceSlice",
     "LeafJacobians",
     "PathAttribution",

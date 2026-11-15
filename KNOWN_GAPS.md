@@ -206,6 +206,22 @@ Each entry has the same shape:
   before creating its context; restructure or add a delay where the solve
   does not converge
 
+### Chart structure and component unit checks — structural only
+
+- **Area**: `StateMachine.check_structure`, `ComponentBase.check_units`
+- **Status**: known limitation
+- **What works**: a chart's unreachable and dead-end states, from its
+  transition graph (`test/library/test_chart_structure.py`); a custom
+  acausal component's equations, term by term, from declared and port units
+  (`test/acausal/test_component_unit_balance.py`)
+- **What doesn't**: the chart check reads the transition graph, not the
+  guards, so a transition whose guard can never hold still counts as a way
+  in or out; the unit check compares dimensions, not scales (millimetres
+  against metres balance), and skips a term with a symbol of no known unit
+- **Workaround**: declare `units=` on every parameter of a component so no
+  term is skipped; read the coverage of a run (`chart_coverage`) for the
+  transitions that never fire
+
 ### Linearization — no sampled-data linearization
 
 - **Area**: `jaxonomy.linearize` on diagrams with discrete-time blocks

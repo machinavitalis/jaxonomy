@@ -104,6 +104,10 @@ Pure internal refactors live in commits, not here.
 - **An algebraic loop solved implicitly** (`ImplicitLoopSolve`, `DiagramBuilder.build(implicit_loops=...)`, `Diagram.implicit_loops`, `ProvenanceManifest.implicit_loops`): opt-in. Each loop a diagram closes is torn at one input and solved there by Newton's method at every evaluation, to a stated tolerance, with gradients through the implicit function theorem; a run's provenance lists the loops solved, and a solve that does not converge gives NaN.
 - **`FastRestartSimulator` says when a run recompiles** (`RecompileWarning`, `SimulationResults.compiled`): a run after a reset or on a new diagram (a structural edit), or with a context whose shapes or dtypes changed, raises `RecompileWarning`; every run's result says whether it compiled.
 - **The update order the simulator runs** (`rate_groups.executed_order`, `print_schedule`, `rate_summary`): the discrete blocks in the order a tick updates them, read from the simulator's own event lists, beside the advisory `compute_execution_order`.
+- **A semantic diff of two models** (`jaxonomy.simulation.diff_models`, `ModelDiff`, `ParameterChange`): the blocks added and removed, by name path, and each parameter that differs on a block both have, by block path and parameter name, with old and new values and units, compared as the provenance fingerprint compares them.
+- **A chart's structure check** (`StateMachine.check_structure`, `ChartStructure`): the states no run reaches from the initial state and those it can never leave, by name, for a built or a loaded chart.
+- **Units checked on a custom acausal component's equations** (`ComponentBase.check_units`, `declare_symbol(units=...)`, `UnitImbalance`): every term of each equation, from the declared units, the ports' units and the derivative relations; a term that does not balance is named with its dimension and the expected one.
+- **Blocks and their parameters in one influence report** (`InfluenceGraph.report`, `InfluenceReport`): the slice's ranked blocks and every scalar parameter's elasticity on the signal, ranked, from one gradient.
 
 ### Changed
 

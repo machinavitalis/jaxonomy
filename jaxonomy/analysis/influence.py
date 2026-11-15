@@ -116,6 +116,7 @@ from .block_jacobians import (
 
 __all__ = [
     "InfluenceGraph",
+    "InfluenceReport",
     "InfluenceSlice",
     "PathAttribution",
     "influence_graph",
@@ -203,6 +204,23 @@ def _scalarize(block: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # Results
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class InfluenceReport:
+    """Blocks and parameters ranked by their influence on one signal; see
+    :meth:`InfluenceGraph.report`.
+
+    Attributes:
+        blocks: ``{block name path: score}``, largest first (the slice's
+            block scores).
+        parameters: ``{"block.parameter": influence}``, largest magnitude
+            first: the elasticity of the signal to the parameter (or its
+            raw derivative with ``normalize="none"``), signed.
+    """
+
+    blocks: Dict[str, float]
+    parameters: Dict[str, float]
 
 
 @dataclass
@@ -751,6 +769,73 @@ class InfluenceGraph:
                 queue.append((other, depth + 1, product, extended))
 
         return best, unknown, routes, truncated
+
+    def report(self, target, context=None, threshold: float = 0.01) -> "InfluenceReport":
+        """What affects ``target``, blocks and their parameters, in one report.
+
+        ``blocks`` is :attr:`InfluenceSlice.block_scores` of
+        ``slice(target, threshold)``; ``parameters`` is, for every scalar
+        floating-point dynamic parameter of every leaf block, its influence
+        on the (scalar) ``target`` at ``context``: the elasticity
+        ``(d y / d p) * p / y`` with ``normalize="relative"``, the raw
+        derivative ``d y / d p`` with ``"none"``, all from one reverse-mode
+        gradient through ``target.eval``. Both are ranked, largest first.
+
+        Args:
+            target: The output port (or node id) to explain.
+            context: The operating point; ``system.create_context()`` by
+                default (it should be the one the graph was built at).
+            threshold: The slice's cutoff for the block ranking.
+        """
+        import jax
+        import jax.numpy as jnp
+
+        blocks = self.slice(target, threshold=threshold).block_scores
+        system = self.system
+        context = system.create_context() if context is None else context
+        if not isinstance(target, OutputPort):
+            raise TypeError("InfluenceGraph.report: target must be an output port")
+        leaves = list(system.leaf_systems) if isinstance(system, Diagram) else [system]
+        owners, values = [], []
+        for leaf in leaves:
+            sub = context[leaf.system_id] if isinstance(system, Diagram) else context
+            for name in leaf.dynamic_parameters:
+                try:
+                    value = np.asarray(sub.parameters[name])
+                except Exception:  # an opaque or traced value is not a number to rank
+                    continue
+                if value.ndim == 0 and np.issubdtype(value.dtype, np.floating):
+                    owners.append((leaf, name))
+                    values.append(float(value))
+        if not owners:
+            return InfluenceReport(blocks=blocks, parameters={})
+
+        def output(vals):
+            ctx = context
+            for (leaf, name), v in zip(owners, vals):
+                if isinstance(system, Diagram):
+                    ctx = ctx.with_subcontext(leaf.system_id, ctx[leaf.system_id].with_parameter(name, v))
+                else:
+                    ctx = ctx.with_parameter(name, v)
+            y = jnp.asarray(target.eval(ctx))
+            if y.size != 1:
+                raise ValueError("InfluenceGraph.report: target must be a scalar signal")
+            return y.reshape(())
+
+        x = jnp.asarray(values)
+        y0, grad = jax.value_and_grad(output)(x)
+        grad, y0 = np.asarray(grad), float(y0)
+        if self.normalize == "relative":
+            scale = max(abs(y0), self.scale_floor)
+            influence = grad * np.asarray(values) / scale
+        else:
+            influence = grad
+        named = {
+            f"{'.'.join(leaf.name_path)}.{name}": float(v)
+            for (leaf, name), v in zip(owners, influence)
+        }
+        ranked = dict(sorted(named.items(), key=lambda kv: (-abs(kv[1]), kv[0])))
+        return InfluenceReport(blocks=blocks, parameters=ranked)
 
     def slice(
         self,

@@ -359,6 +359,9 @@ class Sym:
         self.ic_fixed = ic_fixed
         self.int_sym = int_sym
         self.der_sym = der_sym
+        # Its physical unit (a framework.units.Unit), when declared; read by
+        # ComponentBase.check_units.
+        self.units = None
         self.validator = validator
         self.invalid_msg = invalid_msg
 

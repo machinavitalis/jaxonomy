@@ -28,6 +28,7 @@ from ..framework import event as _event
 
 
 __all__ = [
+    "ChartStructure",
     "ChartTransition",
     "StateMachine",
 ]
@@ -199,6 +200,25 @@ class StateMachineRegistry:
         guard_id = self.register_guard(guard)
         action_ids = [self.register_action(action) for action in actions]
         return StateMachineTransition(guard_id=guard_id, dst=dst, action_ids=action_ids)
+
+
+@dataclass(frozen=True)
+class ChartStructure:
+    """A chart's structure check; see :meth:`StateMachine.check_structure`.
+
+    Attributes:
+        unreachable: States no run reaches from the initial state.
+        dead_ends: States with no exit to another state, which a run that
+            enters them never leaves (an intended final state is one).
+    """
+
+    unreachable: tuple
+    dead_ends: tuple
+
+    @property
+    def ok(self) -> bool:
+        """No unreachable state (a dead end may be a final state)."""
+        return not self.unreachable
 
 
 @dataclass
@@ -1491,6 +1511,30 @@ class StateMachine(LeafSystem):
             st.name if st.name is not None else f"state {idx}"
             for idx, st in self._sm.states.items()
         ]
+
+    def check_structure(self) -> "ChartStructure":
+        """The chart's states no run can reach from its initial state, and
+        those it can never leave once in them (no exit to another state),
+        by name. Read from the compiled chart, whether it was built or
+        loaded; a transition whose guard is the constant false is no exit."""
+        names = dict(zip(self._sm.states, self.state_names))
+        exits = {
+            idx: {
+                t.dst for t in st.transitions
+                if t.dst is not None and t.dst != idx and t.guard_id != ALWAYS_FALSE_GUARD_ID
+            }
+            for idx, st in self._sm.states.items()
+        }
+        seen, todo = {self._sm.initial_state}, [self._sm.initial_state]
+        while todo:
+            for nxt in exits.get(todo.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        return ChartStructure(
+            unreachable=tuple(names[i] for i in self._sm.states if i not in seen),
+            dead_ends=tuple(names[i] for i in self._sm.states if not exits[i]),
+        )
 
     @property
     def initial_state_name(self) -> str:
