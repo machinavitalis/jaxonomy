@@ -319,6 +319,53 @@ class NotchSuggestion:
         return self.tuner.blocks(self.gains, kind, **kwargs)
 
 
+@dataclass
+class SetpointWeights:
+    """A 2-DOF PID's setpoint weights tuned for the step; see
+    :meth:`AutoTuner.tune_setpoint_weights`.
+
+    Attributes:
+        b: Weight of the setpoint in the proportional term.
+        c: Weight of the setpoint in the derivative term (1, untuned,
+            without a derivative gain).
+        gains: ``[kp, ki, kd]``, the feedback gains the weights were tuned
+            for.
+        dt: The 2-DOF PID's sample period.
+        step: :func:`~jaxonomy.library.step_metrics` of the step on the
+            plant with these weights.
+        baseline: The same step with ``b = c = 1`` (the 1-DOF PID).
+        margins: :func:`~jaxonomy.library.loop_margins` of the linear loop
+            of the gains: the weights do not enter the feedback path, so
+            they hold for every ``b`` and ``c``.
+        weights: Every ``(b, c)`` tried, shape ``(k, 2)``.
+        overshoots, settling_times: Their steps' overshoot (%) and settling
+            time (s).
+        problems: Each target of the step the chosen weights miss, in
+            words; empty when they meet them all.
+    """
+
+    b: float
+    c: float
+    gains: np.ndarray
+    dt: float
+    step: object
+    baseline: object
+    margins: object
+    weights: np.ndarray
+    overshoots: np.ndarray
+    settling_times: np.ndarray
+    problems: list
+
+    @property
+    def met(self) -> bool:
+        return not self.problems
+
+
+# Overshoots within this many percent of the step of the least one tie, and
+# the step that settles first is taken among them.
+_OVERSHOOT_TIE_PCT = 0.1
+
+
 # The constraints are imposed this far (relative) below the requested Ms / Mt,
 # so that the peak verified on the dense grid, which may sit between the
 # constraint grid's points or carry the solver's constraint tolerance, still
@@ -807,6 +854,11 @@ class AutoTuner:
             raise ValueError("StepTarget: final_value equals the initial value; nothing steps")
         self._step_duration = float(self.sim_time if step.duration is None else step.duration)
 
+        # A copy for the loops the tuner builds later (a 2-DOF PID's).
+        try:
+            self._step_plant_template = _pristine(plant)
+        except Exception:  # a plant that cannot be copied
+            self._step_plant_template = None
         builder = jaxonomy.DiagramBuilder()
         plant = builder.add(plant)
         lo = None if self.output_min is None else self.output_min - bias
@@ -1173,6 +1225,133 @@ class AutoTuner:
         kp, ki = float(pid_params[0]), float(pid_params[1])
         return (kp + 1e-12) / (ki + 1e-12)
 
+    def tune_setpoint_weights(self, pid_params, *, dt, n=None, points=21, c_points=5) -> SetpointWeights:
+        """Tune a 2-DOF PID's setpoint weights for the step, its feedback gains kept.
+
+        The 2-DOF law ``u = kp (b r - y) + ki ∫(r - y) + kd D(c r - y)`` feeds
+        the measurement back through the same ``kp``, ``ki`` and ``kd``
+        whatever ``b`` and ``c`` are: the weights shape how a setpoint
+        change enters, not the loop, so the margins stay those of the gains
+        (fix the gains first, by ``tune`` or ``search`` under the robustness
+        floor). This runs the tuner's `step` on the plant it was given, with
+        the ``PIDController2DOF`` that :meth:`block` returns (sample period
+        ``dt``, its output limits and anti-windup), for ``b`` at ``points``
+        values in [0, 1] and, with a derivative gain, ``c`` at ``c_points``
+        values in [0, 1]. Of the weights whose step meets the target's
+        settling and rise times, it takes the one that overshoots least (and
+        of those within 0.1 % of the step of it, the one that settles first);
+        when none meets them, the one that settles first. Without a
+        derivative gain ``c`` is not tuned and stays 1.
+
+        Afterwards :meth:`block` and :meth:`blocks` give a
+        ``PIDController2DOF`` for these gains and ``dt`` these weights,
+        unless ``b`` or ``c`` is passed.
+
+        Returns:
+            :class:`SetpointWeights`, which ``problems`` lists the step's
+            targets the weights miss (overshoot included).
+        """
+        from ..library import loop_margins, step_metrics
+        from ..simulation import ResultsMode, ResultsOptions
+
+        if self.step is None:
+            raise ValueError("AutoTuner.tune_setpoint_weights needs a StepTarget (step=...)")
+        g = np.asarray(self._full(pid_params), dtype=float)
+        dt = float(dt)
+        diagram, context, pid, plant = self._two_dof_step_loop(g, dt, float(self.n if n is None else n))
+        target = self.step
+        grid = ResultsOptions(mode=ResultsMode.fixed_interval, fixed_results_interval=target.sample_interval)
+
+        def run(b, c):
+            sub = context[pid.system_id].with_parameters({"b": b, "c": c})
+            res = jaxonomy.simulate(
+                diagram, context.with_subcontext(pid.system_id, sub), (0.0, self._step_duration),
+                options=self._step_options, results_options=grid,
+                recorded_signals={"y": plant.output_ports[0]},
+            )
+            return step_metrics(
+                np.asarray(res.time), np.asarray(res.outputs["y"]),
+                initial_value=self._step_from, final_value=self._step_to,
+                settling_band=target.settling_band,
+            )
+
+        bs = np.linspace(0.0, 1.0, int(points))
+        cs = np.linspace(0.0, 1.0, int(c_points)) if g[2] != 0.0 else np.array([1.0])
+        weights = np.array([(b, c) for b in bs for c in cs])
+        steps = [run(b, c) for b, c in weights]
+        baseline = run(1.0, 1.0)
+
+        def fast_enough(m):
+            return (target.settling_time is None or m.settling_time <= target.settling_time) and (
+                target.rise_time is None or m.rise_time <= target.rise_time
+            )
+
+        settle = np.array([m.settling_time for m in steps])
+        over = np.array([m.overshoot for m in steps])
+        ok = np.array([fast_enough(m) for m in steps])
+        if ok.any():
+            tie = ok & (over <= over[ok].min() + _OVERSHOOT_TIE_PCT)
+            best = int(np.flatnonzero(tie)[np.argmin(settle[tie])])
+        else:
+            best = int(np.argmin(settle))
+        chosen = steps[best]
+        problems = []
+        for name, got, limit, unit in (
+            ("overshoot", chosen.overshoot, target.overshoot, " %"),
+            ("settling time", chosen.settling_time, target.settling_time, " s"),
+            ("rise time", chosen.rise_time, target.rise_time, " s"),
+        ):
+            if limit is not None and not got <= limit:
+                problems.append(f"step {name} {got:.4g}{unit} > {limit:.4g}{unit} on the plant")
+        out = SetpointWeights(
+            b=float(weights[best, 0]), c=float(weights[best, 1]), gains=g, dt=dt, step=chosen,
+            baseline=baseline, margins=loop_margins(self._loop(g)), weights=weights,
+            overshoots=over, settling_times=settle, problems=problems,
+        )
+        self.setpoint_weights = out
+        return out
+
+    def _two_dof_step_loop(self, gains, dt, n):
+        """The step loop with a ``PIDController2DOF`` (setpoint and
+        measurement on its own inputs) on a copy of the step's plant."""
+        from ..library import PIDController2DOF
+
+        if self._step_plant_template is None:
+            raise ValueError("AutoTuner: the plant could not be copied for a 2-DOF PID's loop")
+        bias = float(self.step.bias)
+        plant = _pristine(self._step_plant_template)
+        layout = _PlantStates(plant, self._u_op)
+        x0 = self._step_plant_states[1]
+        kp, ki, kd = (float(v) for v in gains)
+        lo = None if self.output_min is None else self.output_min - bias
+        hi = None if self.output_max is None else self.output_max - bias
+        extra = {} if kd == 0.0 else dict(filter_type="backward", filter_coefficient=n)
+        if self.anti_windup_method != "none":
+            extra.update(anti_windup_method=self.anti_windup_method, anti_windup_gain=self._tt(gains))
+        builder = jaxonomy.DiagramBuilder()
+        builder.add(plant)
+        pid = builder.add(
+            PIDController2DOF(dt, kp=kp, ki=ki, kd=kd, output_min=lo, output_max=hi, name="pid", **extra)
+        )
+        ref = builder.add(Step(self._step_from, self._step_to, 0.0, name="ref"))
+        builder.connect(ref.output_ports[0], pid.input_ports[0])
+        builder.connect(plant.output_ports[0], pid.input_ports[1])
+        if bias:
+            ff = builder.add(Constant(bias, name="bias"))
+            cmd = builder.add(Adder(2, operators="++", name="command"))
+            builder.connect(pid.output_ports[0], cmd.input_ports[0])
+            builder.connect(ff.output_ports[0], cmd.input_ports[1])
+            builder.connect(cmd.output_ports[0], plant.input_ports[0])
+        else:
+            builder.connect(pid.output_ports[0], plant.input_ports[0])
+        diagram = builder.build(name="step_loop_2dof")
+        context = diagram.create_context()
+        for leaf, value in zip(layout.leaves, layout.split(x0)):
+            context = context.with_subcontext(
+                leaf.system_id, context[leaf.system_id].with_continuous_state(value)
+            )
+        return diagram, context, pid, plant
+
     def block(self, pid_params, kind="PID", *, dt=None, n=None, name="pid", **kwargs):
         """The design as a block, with the tuner's output limits and
         anti-windup (Tt as given, or Ti = kp / ki of the design).
@@ -1182,7 +1361,9 @@ class AutoTuner:
         derivative gain, a backward-Euler derivative filter of coefficient
         ``n``, which approximates the continuous one when ``n dt`` is
         small). Further keyword arguments go to the block, such as the 2-DOF
-        PID's setpoint weights ``b`` and ``c``.
+        PID's setpoint weights ``b`` and ``c``; without them, a
+        ``PIDController2DOF`` for the gains and ``dt`` of the last
+        :meth:`tune_setpoint_weights` gets its weights.
         """
         from ..library import PIDController2DOF, PIDDiscrete
 
@@ -1201,6 +1382,12 @@ class AutoTuner:
         if dt is None:
             raise ValueError(f"AutoTuner.block: a {kind} needs its sample period dt")
         filt = {} if kd == 0.0 else dict(filter_type="backward", filter_coefficient=n)
+        tuned = getattr(self, "setpoint_weights", None)
+        if (
+            kind == "PIDController2DOF" and tuned is not None and "b" not in kwargs and "c" not in kwargs
+            and float(dt) == tuned.dt and np.allclose([kp, ki, kd], tuned.gains, rtol=1e-12, atol=0.0)
+        ):
+            kwargs = dict(kwargs, b=tuned.b, c=tuned.c)
         cls = PIDDiscrete if kind == "PIDDiscrete" else PIDController2DOF
         return cls(dt, kp=kp, ki=ki, kd=kd, name=name, **filt, **limits, **kwargs)
 
