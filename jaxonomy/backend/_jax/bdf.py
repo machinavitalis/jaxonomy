@@ -478,11 +478,15 @@ class BDFSolver(ODESolverImpl):
 
         t_new = t + h
         factor = abs(boundary_time - t) / h
-        (t_new, D, n_equal_steps, recalc_lu) = jax.tree.map(
-            partial(jnp.where, t_new - boundary_time > 0),
-            (boundary_time, _update_D(D, order, factor), 0, True),
-            (t_new, D, n_equal_steps, False),
+        clip = t_new - boundary_time > 0
+        (t_new, n_equal_steps, recalc_lu) = jax.tree.map(
+            partial(jnp.where, clip),
+            (boundary_time, 0, True),
+            (t_new, n_equal_steps, False),
         )
+        # The difference table is rescaled for a step clipped at the boundary
+        # only, rather than computed and discarded on every other step.
+        D = lax.cond(clip, lambda D: _update_D(D, order, factor), lambda D: D, D)
         h = t_new - t
         error_step_size_too_small(t, h, boundary_time, self.enable_autodiff)
 
@@ -506,6 +510,23 @@ class BDFSolver(ODESolverImpl):
 
         scale = (self.atol + self.rtol * jnp.abs(y_predict)).astype(y0.dtype)
 
+        if self._reuse_jacobian:
+            converged, k, y_new, d, J, LU, current_jac = self._newton_reusing_jacobian(
+                func, jac_fn, t_new, y_predict, c, psi, LU, scale, J,
+                state.updated_jacobian,
+            )
+            state = dataclasses.replace(
+                state,
+                D=D,
+                J=J,
+                updated_jacobian=current_jac,
+                LU=LU,
+                dt=jnp.asarray(h, dtype=y0.dtype),
+                n_equal_steps=n_equal_steps,
+            )
+            self._maybe_emit_condition(M - c * J, t_new)
+            return converged, k, y_new, d, state
+
         def _cond_fun(carry):
             exit_flag = carry[0]
             return ~exit_flag
@@ -525,17 +546,13 @@ class BDFSolver(ODESolverImpl):
 
             # The `cond_fun` check will break out of the loop if not converged but the Jacobian
             # is up to date.  Here we will just update the Jacobian if not converged.
-            if self._reuse_jacobian:
-                # ODE: keep J across steps; refresh only when Newton fails.
-                recalc_lu = ~converged & ~current_jac
-                J = lax.cond(recalc_lu, lambda: jac_fn(y_predict, t_new), lambda: J)
-                current_jac = current_jac | recalc_lu
-            else:
-                current_jac, J, recalc_lu = jax.tree.map(
-                    partial(jnp.where, ~converged & current_jac),
-                    (current_jac, J, False),
-                    (True, jac_fn(y_predict, t_new), True),
-                )
+            # (A DAE: a fresh Jacobian every step; the ODE path is
+            # ``_newton_reusing_jacobian``.)
+            current_jac, J, recalc_lu = jax.tree.map(
+                partial(jnp.where, ~converged & current_jac),
+                (current_jac, J, False),
+                (True, jac_fn(y_predict, t_new), True),
+            )
             # Update LU: Jacobian has changed (maybe)
             LU = self._lu_factor(M, c, J, recalc_lu, LU)
 
@@ -580,6 +597,76 @@ class BDFSolver(ODESolverImpl):
         # final/converged matrix, not the in-loop intermediate.
         self._maybe_emit_condition(M - c * J, t_new)
         return converged, k, y_new, d, state
+
+    def _newton_reusing_jacobian(
+        self, func, jac_fn, t, y_predict, c, psi, LU, scale, J, current_jac
+    ):
+        """The simplified Newton iteration of an ODE step (identity mass), with
+        the Jacobian kept from earlier steps and refreshed once if it fails.
+
+        One loop over the iterations: when ``NEWTON_MAXITER`` iterations do not
+        converge on a Jacobian from an earlier step, the Jacobian and its
+        factorization are taken at the prediction and the iteration starts
+        again from it, as two passes of ``_solve_newton_system_impl`` would
+        (the same arithmetic in the same order), without a loop around a loop.
+        The identity mass matrix is left out of the products. Returns
+        ``(converged, iterations of the last pass, y, d, J, LU,
+        Jacobian refreshed)``.
+        """
+        dtype = y_predict.dtype
+        tol = self.newton_tol
+        c = jnp.asarray(c, dtype=dtype)
+        psi = jnp.asarray(psi, dtype=dtype)
+        scale = jnp.asarray(scale, dtype=dtype)
+        LU = (LU[0].astype(dtype), LU[1])
+        eye = jnp.eye(y_predict.shape[0], dtype=dtype)
+        inf = jnp.asarray(jnp.inf, dtype=dtype)
+
+        def _cond_fun(carry):
+            return ~carry[0]
+
+        def _body_fun(carry):
+            _done, converged, y, d, dy_norm_old, k, J, LU, current_jac = carry
+            f = func(y, t)
+            dy = lu_solve(LU, c * f - (psi + d))
+            dy_norm = norm(dy / scale)
+            # As in ``_solve_newton_system_impl``: see its notes on the tests.
+            rate = jnp.where(jnp.isfinite(dy_norm_old), dy_norm / dy_norm_old, inf)
+            y = y + dy
+            d = d + dy
+            converged = (
+                jnp.all(abs(f) <= EPS)
+                | (dy_norm == 0.0)
+                | (dy_norm < tol)
+                | (jnp.isfinite(rate) & (rate < 1.0) & (rate / (1 - rate) * dy_norm < tol))
+            )
+            k = k + 1
+            failed = (k >= NEWTON_MAXITER) & ~converged
+            refresh = failed & ~current_jac
+
+            def _refreshed():
+                J_new = jac_fn(y_predict, t)
+                lu, piv = lu_factor(eye - c * J_new)
+                return J_new.astype(J.dtype), (lu.astype(dtype), piv)
+
+            J, LU = lax.cond(refresh, _refreshed, lambda: (J, LU))
+            y, d, dy_norm_old, k = jax.tree.map(
+                partial(jnp.where, refresh),
+                (y_predict, jnp.zeros_like(d), inf, 0),
+                (y, d, dy_norm, k),
+            )
+            current_jac = current_jac | refresh
+            done = converged | (failed & ~refresh)
+            return done, converged, y, d, dy_norm_old, k, J, LU, current_jac
+
+        carry = (
+            False, False, y_predict, jnp.zeros_like(y_predict), inf, 0, J, LU,
+            jnp.asarray(current_jac, dtype=bool),
+        )
+        _done, converged, y, d, _dy, k, J, LU, current_jac = lax.while_loop(
+            _cond_fun, _body_fun, carry
+        )
+        return converged, k, y, d, J, LU, current_jac
 
     def _lu_factor(self, A, c=None, J=None, pred=None, LU=None):
         """Factor ``A`` or, given ``pred``, ``A - c*J`` only where ``pred`` holds."""
@@ -691,7 +778,8 @@ class BDFSolver(ODESolverImpl):
         # scipy has no `state.M` (mass matrix) factor here — it is required for
         # the DAE form jaxonomy supports.
         dtype = state.y.dtype
-        error = (ERROR_CONST[state.order] * (state.M @ d)).astype(dtype)
+        Md = d if self._reuse_jacobian else state.M @ d  # an ODE's mass is the identity
+        error = (ERROR_CONST[state.order] * Md).astype(dtype)
 
         error_norm = norm(error / scale)
         opt_factor = jnp.maximum(
@@ -761,15 +849,10 @@ class BDFSolver(ODESolverImpl):
         stalled = (state.dt == 0) & (state.t < boundary_time)
         terminal = (would_retry | nonfinite | stalled) & ~dt_above_floor
         # Before giving up, restart once at first order from the last
-        # accepted point (see ``_restart_state``); only a restarted step
-        # that still cannot be satisfied aborts.
+        # accepted point (see ``_restart_state``, applied at the end with the
+        # other outcomes); only a restarted step that still cannot be
+        # satisfied aborts.
         restart = terminal & ~restarted
-        state = lax.cond(
-            restart,
-            lambda s: self._restart_state(func, s, boundary_time),
-            lambda s: s,
-            state,
-        )
         restarted = restarted | restart
         factor = jnp.where(restart, jnp.asarray(1.0, dtype=dtype), factor)
         force_accept = terminal & ~restart
@@ -796,17 +879,18 @@ class BDFSolver(ODESolverImpl):
             partial(jnp.where, force_accept), bailout_state, state
         )
 
-        # If the factor is negative, then the step is accepted.  Otherwise, we have to
-        # update the step size and LU factorization for the next iteration.
-        state, accepted = lax.cond(
-            restart,
-            lambda s: (s, jnp.asarray(False)),
-            lambda s: lax.cond(
-                factor > 0,
-                lambda s: (self._update_dt(s, factor), jnp.asarray(False)),
+        # One of three outcomes, in one switch: accepted (a negative factor),
+        # retried at a new step size (with its LU factorization), or
+        # restarted. A restart leaves no bailout behind (``force_accept``
+        # excludes it), so applying it after the bailout above is the same.
+        outcome = jnp.where(restart, 2, jnp.where(factor > 0, 1, 0))
+        state, accepted = lax.switch(
+            outcome,
+            [
                 lambda s: (s, jnp.asarray(True)),
-                s,
-            ),
+                lambda s: (self._update_dt(s, factor), jnp.asarray(False)),
+                lambda s: (self._restart_state(func, s, boundary_time), jnp.asarray(False)),
+            ],
             state,
         )
 
@@ -869,16 +953,20 @@ class BDFSolver(ODESolverImpl):
         n_equal_steps = solver_state.n_equal_steps
         hmax = self.hmax
         hmin = self.hmin
-        (h, D, n_equal_steps) = jax.tree.map(
-            partial(jnp.where, h > hmax),
-            (hmax, _update_D(D, order, hmax / h), 0),
-            (h, D, n_equal_steps),
-        )
-        (h, D, n_equal_steps) = jax.tree.map(
-            partial(jnp.where, h < hmin),
-            (hmin, _update_D(D, order, hmin / h), 0),
-            (h, D, n_equal_steps),
-        )
+        # The clips are compiled in only when a bound is set: without one
+        # (no maximum, a zero minimum) neither can apply.
+        if np.isfinite(hmax):
+            (h, D, n_equal_steps) = jax.tree.map(
+                partial(jnp.where, h > hmax),
+                (hmax, _update_D(D, order, hmax / h), 0),
+                (h, D, n_equal_steps),
+            )
+        if hmin > 0:
+            (h, D, n_equal_steps) = jax.tree.map(
+                partial(jnp.where, h < hmin),
+                (hmin, _update_D(D, order, hmin / h), 0),
+                (h, D, n_equal_steps),
+            )
         solver_state = dataclasses.replace(
             solver_state,
             dt=h,
