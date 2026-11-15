@@ -27,8 +27,10 @@ class SimulateTimings(NamedTuple):
 
     Attributes:
         compile: tracing, lowering and XLA-compiling the kernel, plus any
-            other JAX program compiled during the call. About zero when a
-            repeated call reuses the compiled kernel; call
+            other JAX program compiled during the call, and on a call that
+            compiles, the host work JAX does between those steps, for which
+            it reports no span (closing the trace, preparing the lowering).
+            About zero when a repeated call reuses the compiled kernel; call
             :func:`~jaxonomy.simulation.clear_simulate_cache` first to
             measure a cold call.
         run: executing the compiled kernel (until its results are ready).
@@ -126,23 +128,28 @@ class CallClock:
         leaves = next((ls for ls in map(jax.tree.leaves, outputs) if ls), None)
         if not leaves or isinstance(leaves[0], jax.core.Tracer):
             return
+        returned = time.time()
         jax.block_until_ready(leaves[0])
-        self._kernel = (self._k0, time.time())
+        self._kernel = (self._k0, returned, time.time())
 
     def finish(self) -> Optional[SimulateTimings]:
         if self._kernel is None:
             return None
         t1 = time.time()
-        k0, k1 = self._kernel
+        k0, returned, k1 = self._kernel
         # Spans are appended as they end: read back from the newest one.
         spans = []
         for s in reversed(_spans()):
             if s[1] <= self._t0:
                 break
             spans.append(s)
+        # The kernel cannot run before its own compile ends: on a call that
+        # compiles, the kernel window up to the last span that ends before
+        # the call returns is compile, the gaps between JAX's spans included.
+        ready = max((end for _, end in spans if k0 <= end <= returned), default=k0)
         return SimulateTimings(
-            compile=_covered(spans, self._t0, t1),
-            run=(k1 - k0) - _covered(spans, k0, k1),
+            compile=_covered(spans, self._t0, t1) + (ready - k0) - _covered(spans, k0, ready),
+            run=(k1 - ready) - _covered(spans, ready, k1),
             record=(t1 - k1) - _covered(spans, k1, t1),
             total=t1 - self._t0,
         )
