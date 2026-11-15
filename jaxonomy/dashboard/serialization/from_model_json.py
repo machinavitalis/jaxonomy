@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ast
+import contextvars
 import dataclasses
 import json
 import math
 import traceback
-from typing import Any
+from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 import jax.numpy as jnp
@@ -144,15 +145,62 @@ def load_model(
     )
 
 
-def loads_model_strict(model_json_str: str) -> SimulationContext:
+def loads_model_strict(
+    model_json_str: str, *, kinds: Mapping[str, Callable[..., SystemBase]] | None = None
+) -> SimulationContext:
     """Load a model from a JSON string without running any of its code.
 
     See :func:`load_model_strict`.
     """
-    return load_model_strict(json.loads(model_json_str))
+    return load_model_strict(json.loads(model_json_str), kinds=kinds)
 
 
-def load_model_strict(model_json_obj: dict) -> SimulationContext:
+# Kinds a caller of ``load_model_strict`` supplies, for the duration of the call.
+_SUPPLIED_KINDS: contextvars.ContextVar = contextvars.ContextVar(
+    "jaxonomy_supplied_kinds", default=None
+)
+_RESERVED_KIND_PREFIXES = ("core.", "acausal.")
+
+
+def _supplied_kinds(kinds) -> dict:
+    """Check the ``kinds`` argument: callables, under names the engine does
+    not use, so a supplied constructor never stands in for a built-in one."""
+    checked = {}
+    for name, build in dict(kinds).items():
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"kinds[{name!r}]: a kind is named by a non-empty string")
+        if (
+            name in block_interface._fcn_map
+            or name in block_interface.STRICT_EXCLUDED
+            or name.startswith(_RESERVED_KIND_PREFIXES)
+        ):
+            raise ValueError(
+                f"kinds[{name!r}] would shadow the engine's own kinds: "
+                f"{', '.join(repr(p + '*') for p in _RESERVED_KIND_PREFIXES)} "
+                f"are reserved. Name the kind under a namespace of your own."
+            )
+        if not callable(build):
+            raise TypeError(
+                f"kinds[{name!r}] is a {type(build).__name__}, not a callable "
+                f"that builds the block"
+            )
+        checked[name] = build
+    return checked
+
+
+def _supplied_block_fcn(build):
+    """A supplied constructor gets the node's literal parameters and its name,
+    never the node itself or anything else of the loader's."""
+
+    def _block(*, block_spec=None, discrete_interval=None, **literals):
+        return build(**literals)
+
+    return _block
+
+
+def load_model_strict(
+    model_json_obj: dict, *, kinds: Mapping[str, Callable[..., SystemBase]] | None = None
+) -> SimulationContext:
     """Load a model from a parsed JSON object without running any of its code.
 
     For documents from an untrusted source. Compared with :func:`load_model`:
@@ -185,9 +233,29 @@ def load_model_strict(model_json_obj: dict) -> SimulationContext:
     - there is no ``namespace`` or override argument: nothing from the
       process is visible to the document.
 
+    Args:
+        model_json_obj: The parsed document.
+        kinds: Kinds defined outside the engine, as ``{kind name: callable}``
+            supplied in code by the caller; a document only names a kind, it
+            never says where to find it. A node of a supplied kind is built by
+            calling the callable with the node's ``name`` and ``ui_id`` and its
+            parameters, parsed by the same literal grammar, as keyword
+            arguments, and nothing else; the fields refused above stay refused.
+            The callable returns the block, whose ports the node's links must
+            match. A name that is a built-in kind, or under the engine's
+            ``core.`` and ``acausal.`` namespaces, raises ``ValueError``; a
+            value that is not callable, ``TypeError``. A kind that is neither
+            built in nor supplied is refused as without ``kinds``. The kinds
+            hold for this call only.
+
     Raises :class:`StrictLoadError` naming the offending node or field.
     """
-    return _load_model(model_json_obj, strict=True)
+    supplied = _supplied_kinds(kinds) if kinds else None
+    token = _SUPPLIED_KINDS.set(supplied)
+    try:
+        return _load_model(model_json_obj, strict=True)
+    finally:
+        _SUPPLIED_KINDS.reset(token)
 
 
 def _load_model(
@@ -634,6 +702,10 @@ def _resolve_block_fcn(
     kind = block_spec.type
     if strict:
         path = ".".join(name_path)
+        supplied = _SUPPLIED_KINDS.get()
+        if supplied and kind in supplied:
+            _check_strict_fields(block_spec, name_path, ui_id_path)
+            return _supplied_block_fcn(supplied[kind])
         if kind not in block_interface.STRICT_KINDS:
             reason = block_interface.STRICT_EXCLUDED.get(kind, "unknown block kind")
             raise StrictLoadError(

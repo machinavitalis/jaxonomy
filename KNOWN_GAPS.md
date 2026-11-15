@@ -419,7 +419,8 @@ Each entry has the same shape:
   deterministic; the strict loader accepts 145 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
-  (`block_interface.STRICT_EXCLUDED`)
+  (`block_interface.STRICT_EXCLUDED`), and builds kinds its caller
+  supplies in code (`kinds=`) from literal parameters
 - **What doesn't**:
   - an acausal component class with no JSON kind cannot be exported:
     `convert` raises `AcausalExportError` for a network holding one
