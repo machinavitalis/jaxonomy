@@ -118,6 +118,7 @@ Pure internal refactors live in commits, not here.
 - **A subsystem as a model of its own** (`Diagram.subsystem(path)`): a top-level copy of a built or loaded model's subsystem, its exported ports its inputs and outputs, which `linearize`, `findop` and `simulate` take.
 - **A packaged analytic policy-gradient trainer** (`RLEnv.rollout`, `mlp_policy`, `train_policy`, `PolicyTraining`): an episode of a policy through `env.step`, differentiable end to end, a seeded tanh MLP policy, and Adam on a loss of the episodes, its loss history returned.
 - **Step metrics of every point of a batch** (`BatchSimulationResults.step_metrics`, `BatchStepMetrics`): `step_metrics` of one recorded signal on each member, with the settling band stated on the result and the options shared or, for `final_value` and `reference`, given per member; each field reads as an array in row order (`grid.settling_time.reshape(...)` for a sweep's axes), a member with no step metrics is listed with its reason, and `BatchStepMetrics.member(i)` returns the member with its metrics, its swept values and manifest, and replays alone.
+- **A windowed tare** (`jaxonomy.optimization.tare`, `Tare`, `validation_report(..., tare=)`): each channel's offset is its mean over a stated window of the record, such as the rest at the start of a session, and is removed from the whole record, where `detrend` removes the whole record's mean. `validation_report` tares the held-out record over the window given and reports the offsets as `report.tare`.
 
 ### Changed
 

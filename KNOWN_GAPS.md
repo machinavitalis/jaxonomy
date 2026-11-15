@@ -624,9 +624,10 @@ Each entry has the same shape:
   record's own stamps if they are irregular, or the discrete state of a
   model that has no continuous one, on uniform samples), and
   the residual autocorrelation and Ljung–Box test, per channel and
-  family-wise over the channels
+  family-wise over the channels, and a tare over a stated window
   (`test/optimization/test_validation_scoring.py`,
-  `test/optimization/test_discrete_fit_validation.py`)
+  `test/optimization/test_discrete_fit_validation.py`,
+  `test/optimization/test_windowed_tare.py`)
 - **What doesn't**: `free_run` needs a uniform time grid on a model with
   discrete state only (a continuous-time one runs at irregular stamps),
   and on a model with both kinds of state it estimates the continuous

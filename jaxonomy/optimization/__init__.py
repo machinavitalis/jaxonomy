@@ -32,6 +32,8 @@ from .validation import (
     validation_report,
     ValidationReport,
     detrend,
+    tare,
+    Tare,
     resample,
 )
 from .objectives import (
@@ -112,6 +114,8 @@ __all__ = [
     "validation_report",
     "ValidationReport",
     "detrend",
+    "tare",
+    "Tare",
     "resample",
     "ise_objective",
     "lqr_objective",

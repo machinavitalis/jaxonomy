@@ -16,8 +16,9 @@ system-identification tools do it:
   autocorrelation with its confidence band, and the Ljung–Box test.
 * :func:`validation_report` — the two together: the free run on held-out
   data, its fit against a target and the whiteness of its residuals.
-* :func:`detrend` and :func:`resample` — bring an imported record to the
-  form the functions above expect (offsets removed, uniform sampling).
+* :func:`detrend`, :func:`tare` and :func:`resample` — bring an imported
+  record to the form the functions above expect (offsets removed, from
+  the whole record or a stated window; uniform sampling).
 
 These are post-processing tools on NumPy arrays: nothing here is traced or
 differentiable. :func:`free_run` runs the jaxonomy simulator, but the
@@ -54,6 +55,8 @@ __all__ = [
     "validation_report",
     "ValidationReport",
     "detrend",
+    "tare",
+    "Tare",
     "resample",
 ]
 
@@ -256,6 +259,75 @@ def detrend(y, kind: str = "constant", t=None):
             f"detrend: unknown kind {kind!r}; expected 'constant' or 'linear'."
         )
     return out[:, 0] if one_d else out
+
+
+@dataclass
+class Tare:
+    """Result of :func:`tare`: a record with its offsets removed.
+
+    Attributes:
+        y: The record minus ``offset``, same shape as the record.
+        offset: Each channel's mean over the window (a scalar for a 1-D
+            record).
+        window: ``(start, end)`` as given; samples with ``start <= t < end``
+            were read.
+        samples: How many samples the window held.
+    """
+
+    y: Any
+    offset: Any
+    window: tuple
+    samples: int
+
+    def apply(self, y):
+        """Remove these offsets from another record of the same channels."""
+        return np.asarray(y, dtype=float) - self.offset
+
+
+def tare(t, y, window) -> Tare:
+    """Remove each channel's offset, read over a stated window of the record.
+
+    A sensor's zero is read where the plant is known to be at rest, such as
+    a rest at the start of a session: the offset of each channel is its
+    mean over the samples with ``window[0] <= t < window[1]``, and it is
+    removed from the whole record. :func:`detrend` removes the whole
+    record's mean instead, which also takes away the mean of the response
+    the record was made to capture.
+
+    Args:
+        t: Sample times, shape ``(N,)``.
+        y: Record, shape ``(N,)`` or ``(N, p)``.
+        window: ``(start, end)`` in the units of ``t``.
+
+    Returns:
+        :class:`Tare`.
+
+    Raises:
+        ValueError: no sample in the window, or a non-finite sample in it.
+    """
+    t = np.asarray(t, dtype=float)
+    y2, one_d = _as_columns(y, "y")
+    if t.shape != (y2.shape[0],):
+        raise ValueError(
+            f"tare: t must have shape ({y2.shape[0]},) to match y; got {t.shape}."
+        )
+    start, end = (float(w) for w in window)
+    inside = (t >= start) & (t < end)
+    if not inside.any():
+        raise ValueError(
+            f"tare: no sample in the window [{start}, {end}); the record spans "
+            f"[{t.min()}, {t.max()}]."
+        )
+    if not np.all(np.isfinite(y2[inside])):
+        raise ValueError(f"tare: the window [{start}, {end}) holds a non-finite sample.")
+    offset = y2[inside].mean(axis=0)
+    out = y2 - offset
+    return Tare(
+        y=out[:, 0] if one_d else out,
+        offset=float(offset[0]) if one_d else offset,
+        window=(start, end),
+        samples=int(inside.sum()),
+    )
 
 
 _ANTI_ALIAS_ORDER = 8
@@ -833,6 +905,8 @@ class ValidationReport:
             ``p`` times as often; this verdict keeps that chance at or below
             ``1 − confidence`` for the whole set.
         passed: Every channel white and, with a target, meeting it.
+        tare: The :class:`Tare` removed from the record before scoring, or
+            ``None``.
     """
 
     free_run: FreeRunResult
@@ -845,6 +919,7 @@ class ValidationReport:
     family_wise_level: float
     family_wise_white: bool
     passed: bool
+    tare: Tare | None = None
 
 
 def validation_report(
@@ -857,6 +932,7 @@ def validation_report(
     fit_target: float | None = None,
     max_lag: int = 25,
     confidence: float = 0.95,
+    tare: tuple | None = None,
     **free_run_options,
 ) -> ValidationReport:
     """Score a model on a record it was not fitted to: fit and whiteness.
@@ -875,6 +951,10 @@ def validation_report(
         fit_target: Fit in percent each channel must reach; ``None`` to
             report the fit without judging it.
         max_lag, confidence: As for :func:`whiteness_test`.
+        tare: A ``(start, end)`` window of the record where the plant is at
+            rest: each output channel's mean over it is removed before the
+            free run (:func:`tare`), and reported as ``report.tare``. Tare
+            the record the model was fitted to the same way.
         **free_run_options: ``input_port``, ``output_port``,
             ``init_window``, ``options`` and ``max_iterations`` for
             :func:`free_run`.
@@ -882,6 +962,10 @@ def validation_report(
     Returns:
         :class:`ValidationReport`.
     """
+    tared = None
+    if tare is not None:
+        tared = _tare(time, y, tare)
+        y = tared.y
     run = free_run(system, context, time, u, y, **free_run_options)
     white = whiteness_test(run.residuals, max_lag=max_lag, confidence=confidence)
     fit_met = None if fit_target is None else np.asarray(run.fit) >= float(fit_target)
@@ -900,4 +984,8 @@ def validation_report(
         family_wise_level=float(level),
         family_wise_white=bool(np.all(np.asarray(white.p_value) > level)),
         passed=passed,
+        tare=tared,
     )
+
+
+_tare = tare  # ``validation_report`` takes an argument of the same name
