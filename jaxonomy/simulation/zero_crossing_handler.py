@@ -202,6 +202,69 @@ class ZeroCrossingHandler:
             search_data.zc_after_time,
         )
 
+    def check_after_reset(
+        self,
+        before: "ContextBase",
+        after: "ContextBase",
+        handled: "EventCollection",
+    ) -> tuple["ContextBase", "EventCollection"]:
+        """Fire the events that the reset maps just applied make cross.
+
+        A reset changes a mode or a state without time advancing, so a guard
+        downstream of it (a relay whose input another block's switch drives
+        past its threshold) can jump across zero between two readings of it.
+        Each guard is read just before and just after the resets of
+        ``handled``, as :meth:`check_after_discrete_update` does around a
+        discrete update; an event that crossed in its direction fires now,
+        with its reset map. Only events of other blocks than the ones whose
+        resets ran are fired: the jump reaches them through a port. A block's
+        own events (a second guard on the state its reset just set, the exit
+        of its Zeno hold) see its reset as their start, as before.
+
+        Returns:
+            ``(context, events)``: the context after these resets, and
+            ``handled`` with ``triggered`` also set for the events fired here.
+        """
+        after = after.refresh_port_cache()
+        events = self.evaluate_guards(after)
+        events = self.record_interval_start(events, before.refresh_port_cache())
+        events = self.check_triggered(events, after)
+
+        import jax.numpy as jnp
+
+        reset_ran = {}
+        for done in jax.tree_util.tree_leaves(handled, is_leaf=_is_zc_event):
+            fired = jnp.asarray(done.event_data.triggered, dtype=bool)
+            ran = reset_ran.get(done.system_id)
+            reset_ran[done.system_id] = fired if ran is None else ran | fired
+
+        def _other_blocks(event):
+            ran = reset_ran.get(event.system_id)
+            if ran is None:
+                return event
+            return dataclasses.replace(
+                event,
+                event_data=dataclasses.replace(
+                    event.event_data,
+                    triggered=event.event_data.triggered & jnp.logical_not(ran),
+                ),
+            )
+
+        def _either(done, event):
+            return dataclasses.replace(
+                done,
+                event_data=dataclasses.replace(
+                    done.event_data,
+                    triggered=done.event_data.triggered | event.event_data.triggered,
+                ),
+            )
+
+        events = jax.tree_util.tree_map(_other_blocks, events, is_leaf=_is_zc_event)
+        context = self.handle_events(events, after)
+        return context, jax.tree_util.tree_map(
+            _either, handled, events, is_leaf=_is_zc_event
+        )
+
     def check_after_discrete_update(
         self, context: "ContextBase", timed_events: "EventCollection"
     ) -> tuple["ContextBase", bool]:

@@ -182,6 +182,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
+- **An event that another block's reset triggers fires at that instant** (`declare_zero_crossing`, `Relay`, `Fault`): after the reset maps of the events that fired, every guard is read just before and just after them, and an event of another block whose guard they moved across zero in its direction fires with its own reset, as an event across a discrete update already did. A relay whose input a fault or another relay switches past its threshold now switches at the switch, where it kept its state. Affects diagrams in which one block's zero-crossing reset (a mode switch or a state reset) moves another block's guard through a port; a block's own other events are unchanged.
 - **BDF no longer aborts after an input jump under tight tolerances**: a sampled input that changes the right-hand side at a discrete update (no event) could drive the step below the float resolution of `t` and poison the state with NaN; the solver now restarts once at first order from the last accepted point before it gives up on a step. A run that ends non-finite also warns when no final context is returned.
 - **Strings inside list and tuple parameters are quoted on export** (`Parameter.value_as_api_param`): `('CPUExecutionProvider',)` was written without quotes and could not be read back.
 - **`findop` trims a Diagram directly**: it solves on the flattened list of block states and returns `OperatingPoint.x` in the diagram's structure, so `context.with_continuous_state(op.x)` works.

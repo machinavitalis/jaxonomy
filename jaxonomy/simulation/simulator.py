@@ -2599,8 +2599,13 @@ class Simulator:
                 results_data, context_zc_time, ode_solver_state=solver_state,
             )
 
-            # Handle any triggered zero-crossing events
+            # Handle any triggered zero-crossing events, and the ones their
+            # resets trigger at the same instant
+            at_crossing = context_tf
             context_tf = self.zc_handler.handle_events(zc_events, context_tf)
+            context_tf, zc_events = self.zc_handler.check_after_reset(
+                at_crossing, context_tf, zc_events
+            )
 
             # Re-initialize the solver since state may have been reset
             solver_state = keep_steps(solver_state, solver.initialize(context_tf))
@@ -2940,8 +2945,17 @@ class Simulator:
                     context, zc_events, cdata.t0, int_tf, results_data,
                 )
 
-            # Handle any triggered zero-crossing events
+            # Handle any triggered zero-crossing events, and the ones their
+            # resets trigger at the same instant
+            at_crossing = context
             context = self.zc_handler.handle_events(zc_events, context)
+            if self.system.has_zero_crossing_events:
+                context, zc_events = backend.cond(
+                    zc_events.has_triggered,
+                    self.zc_handler.check_after_reset,
+                    lambda before, after, events: (after, events),
+                    at_crossing, context, zc_events,
+                )
 
         # Even though the zero-crossing events have already been "handled", the
         # information about whether a terminal event has been triggered is still in
