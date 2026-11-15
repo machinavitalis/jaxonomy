@@ -1237,6 +1237,59 @@ def pole_zero_map(linsys: LinearizedSystem) -> dict:
     }
 
 
+# Sweeps of the power-of-two balancing before an expm (LAPACK's gebal
+# converges in a few; each sweep is cheap next to the expm).
+_BALANCE_SWEEPS = 8
+
+
+def _expm_balanced(M):
+    """``expm(M)``, computed on ``D⁻¹ M D`` with ``D`` a diagonal of powers of
+    two that balances the norms of each row and column (Parlett-Reinsch, as
+    LAPACK's ``gebal`` without permutations).
+
+    ``jax.scipy.linalg.expm`` chooses its scaling from ``‖M‖``, which a
+    strongly coupled (non-normal) matrix inflates: ``A = [[-1, 1e6], [0, -2]]``
+    over 0.7 s needs more squarings than it allows, and it returns NaN, or,
+    allowed more, loses digits to them. Balanced, the same matrix has a
+    norm of a few units. ``expm(M) = D expm(D⁻¹ M D) D⁻¹`` for any ``D``, so
+    ``D`` is held constant for differentiation and the gradient is that of
+    ``expm(M)``; powers of two make the scaling itself exact.
+    """
+    from jax.scipy.linalg import expm
+
+    n = M.shape[0]
+    m_abs = jnp.abs(jax.lax.stop_gradient(M))
+    a = m_abs * (1.0 - jnp.eye(n, dtype=M.dtype))
+    # A coupling with nothing to balance it (a triangular one, or an input
+    # column of an augmented matrix) is brought down to the matrix's own
+    # scale: its largest diagonal entry, or 1.
+    tau = jnp.maximum(jnp.max(jnp.diagonal(m_abs)), 1.0)
+
+    def sweep(_, log2d):
+        def one(i, log2d):
+            scale = jnp.exp2(log2d)
+            S = a * scale[None, :] / scale[:, None]
+            c, r = jnp.sum(S[:, i]), jnp.sum(S[i, :])
+            safe_c, safe_r = jnp.where(c > 0, c, 1.0), jnp.where(r > 0, r, 1.0)
+            step = jnp.where(
+                (c > 0) & (r > 0),
+                jnp.round(0.5 * jnp.log2(safe_r / safe_c)),
+                jnp.where(
+                    c > 0,
+                    jnp.minimum(0.0, jnp.round(jnp.log2(tau / safe_c))),
+                    jnp.where(r > 0, jnp.maximum(0.0, jnp.round(jnp.log2(safe_r / tau))), 0.0),
+                ),
+            )
+            return log2d.at[i].add(step)
+
+        return jax.lax.fori_loop(0, n, one, log2d)
+
+    log2d = jax.lax.fori_loop(0, _BALANCE_SWEEPS, sweep, jnp.zeros(n, dtype=M.dtype))
+    d = jax.lax.stop_gradient(jnp.exp2(log2d))
+    E = expm(M * d[None, :] / d[:, None])
+    return E * d[:, None] / d[None, :]
+
+
 def _augmented_step_block(A, B, t):
     """Return ``∫₀ᵗ expm(A·s) ds · B`` via the augmented-matrix trick.
 
@@ -1253,16 +1306,15 @@ def _augmented_step_block(A, B, t):
     and reading the top-right ``(n, m)`` block of ``expm(M)``; this
     block equals exactly ``∫₀ᵗ expm(A·s) ds · B``.  See Van Loan (1978)
     or Moler-Van Loan (2003), "Nineteen Dubious Ways..." for the proof.
+    The exponential is taken balanced (:func:`_expm_balanced`).
     """
-    from jax.scipy.linalg import expm
-
     n = A.shape[0]
     m = B.shape[1]
     # Top row: [A·t, B·t]; bottom row: zeros of shape (m, n+m).
     top = jnp.concatenate([A * t, B * t], axis=1)              # (n, n+m)
     bottom = jnp.zeros((m, n + m), dtype=A.dtype)              # (m, n+m)
     M = jnp.concatenate([top, bottom], axis=0)                 # (n+m, n+m)
-    EM = expm(M)
+    EM = _expm_balanced(M)
     return EM[:n, n:]  # (n, m) block = ∫₀ᵗ expm(A·s) ds · B
 
 
@@ -1439,8 +1491,6 @@ def impulse_response(linsys: LinearizedSystem, t_grid):
     Notes:
         Fully differentiable through ``A, B, C, D``.
     """
-    from jax.scipy.linalg import expm
-
     A, B, C, D, n, m, p = _coerce_state_space(linsys)
 
     if linsys.is_discrete:
@@ -1460,7 +1510,9 @@ def impulse_response(linsys: LinearizedSystem, t_grid):
         t_arr = t_arr.reshape((1,))
 
     def one(t):
-        return C @ expm(A * t) @ B           # (p, m)
+        # expm(A t) B = B + ∫₀ᵗ expm(A s) ds · A B: the augmented form, which
+        # balances where expm(A t) alone may not (a triangular coupling).
+        return C @ (B + _augmented_step_block(A, A @ B, t))   # (p, m)
 
     out = jax.vmap(one)(t_arr)               # (K, p, m)
     if scalar_input:
