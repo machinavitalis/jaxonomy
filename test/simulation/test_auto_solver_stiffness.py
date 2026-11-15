@@ -3,6 +3,7 @@
 """``ode_solver_method="auto"`` looks at the model: BDF when it is stiff."""
 
 import logging
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -95,6 +96,37 @@ def test_auto_skips_the_estimate_above_the_state_bound(monkeypatch, caplog):
     assert res.provenance.options["ode_solver_method"] == "dopri5"
     assert res.provenance.solver_choice["rule"] == "too_many_states_to_estimate"
     assert any("above the 2" in r.getMessage() for r in caplog.records)
+
+
+class _MixedState(LeafSystem):
+    """A named-tuple state whose fields have different shapes."""
+
+    class State(NamedTuple):
+        a: np.ndarray
+        b: np.ndarray
+
+    def __init__(self):
+        super().__init__(name="mixed")
+        self.declare_continuous_state(
+            default_value=self.State(a=np.ones((2, 3)), b=np.ones(4)),
+            as_array=False,
+            ode=self._ode,
+        )
+
+    def _ode(self, time, state, *inputs, **p):
+        x = state.continuous_state
+        return self.State(a=-x.a, b=-2.0 * x.b)
+
+
+def test_auto_counts_every_component_of_a_structured_state():
+    sys_ = _MixedState()
+    ctx = sys_.create_context()
+    assert stiffness._state_names(sys_, ctx) == [f"mixed[{i}]" for i in range(10)]
+    res = jaxonomy.simulate(
+        sys_, ctx, (0.0, 1.0), options=SimulatorOptions(record_provenance=True)
+    )
+    assert res.provenance.options["ode_solver_method"] == "dopri5"
+    np.testing.assert_allclose(res.context.continuous_state.b, np.exp(-2.0), rtol=1e-4)
 
 
 def test_an_explicit_method_is_left_alone():

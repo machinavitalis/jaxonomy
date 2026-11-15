@@ -50,6 +50,8 @@ def _ref(obj):
 
 def _state_names(system, context) -> list:
     """``block[i]`` for every component of the flattened continuous state."""
+    import jax
+
     from ..framework.context import DiagramContext
 
     if isinstance(context, DiagramContext):
@@ -59,7 +61,7 @@ def _state_names(system, context) -> list:
         subs = [(system, context)]
     names = []
     for leaf, sub in subs:
-        n = int(np.size(np.asarray(sub.continuous_state)))
+        n = sum(int(np.size(x)) for x in jax.tree_util.tree_leaves(sub.continuous_state))
         label = ".".join(leaf.name_path) if leaf is not None else "?"
         names.extend([f"{label}[{i}]" if n > 1 else label for i in range(n)])
     return names
