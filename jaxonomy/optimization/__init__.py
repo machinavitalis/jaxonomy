@@ -56,9 +56,9 @@ from .implicit import implicit_solver
 # RLEnv requires optional heavy dependencies (flax, brax).
 # Import lazily so missing deps don't break the rest of jaxonomy.optimization.
 try:
-    from .rl_env import RLEnv
+    from .rl_env import PolicyTraining, RLEnv, mlp_policy, train_policy
 except ImportError:  # flax / brax not installed
-    RLEnv = None  # type: ignore[assignment,misc]
+    RLEnv = PolicyTraining = mlp_policy = train_policy = None  # type: ignore[assignment,misc]
 
 __all__ = [
     "Trainer",
@@ -113,4 +113,7 @@ __all__ = [
     "NegativeNegativeLogTransform",
     "NormalizeTransform",
     "RLEnv",
+    "PolicyTraining",
+    "mlp_policy",
+    "train_policy",
 ]

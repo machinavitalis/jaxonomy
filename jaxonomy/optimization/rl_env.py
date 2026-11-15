@@ -179,6 +179,30 @@ class RLEnv(BraxEnv):
             pipeline_state=pipeline_state, obs=obs, reward=reward, done=done
         )
 
+    def rollout(self, policy, params, horizon: int, state: RLState = None, seed: int = 0):
+        """Run ``horizon`` control periods of ``policy(params, obs)`` (an
+        action of ``action_size`` entries, or a scalar for a one-entry
+        action) from ``state`` (``reset`` with ``seed`` by default), through
+        :meth:`step`, so ``jax.grad`` of a loss of the result is the
+        analytic policy gradient.
+
+        Returns:
+            ``(observations, actions, final_state)``: the observation at
+            the end of each period, shape ``(horizon, ...)``, the action
+            taken in it (chosen from the observation before it), and the
+            state after the last one.
+        """
+        if state is None:
+            state = self.reset(jax.random.PRNGKey(seed))
+
+        def body(state, _):
+            action = jnp.reshape(jnp.asarray(policy(params, state.obs)), (self._act_size,))
+            state = self.step(state, action)
+            return state, (state.obs, action)
+
+        final, (observations, actions) = jax.lax.scan(body, state, None, length=horizon)
+        return observations, actions, final
+
     @property
     def action_size(self) -> int:
         return self._act_size
@@ -220,3 +244,61 @@ class RLEnv(BraxEnv):
         raise NotImplementedError(
             "Rendering is not yet supported for Jaxonomy environments."
         )
+
+
+def mlp_policy(sizes, seed: int = 0, scale: float = 0.5):
+    """A seeded multilayer perceptron ``policy(params, x)``: ``tanh`` hidden
+    layers, a linear output; ``sizes`` from the input to the output width.
+    Each layer's weights are drawn from ``normal * scale / sqrt(fan_in)``,
+    its biases are zero, all from ``jax.random.PRNGKey(seed)``.
+
+    Returns:
+        ``(params, policy)``: the initial parameters (a list of
+        ``{"W", "b"}`` per layer) and the function that applies them.
+    """
+    keys = jax.random.split(jax.random.PRNGKey(seed), len(sizes) - 1)
+    params = [
+        {"W": scale * jax.random.normal(k, (m, n)) / np.sqrt(m), "b": jnp.zeros(n)}
+        for k, m, n in zip(keys, sizes[:-1], sizes[1:])
+    ]
+
+    def policy(params, x):
+        h = jnp.ravel(jnp.asarray(x))
+        for layer in params[:-1]:
+            h = jnp.tanh(h @ layer["W"] + layer["b"])
+        return h @ params[-1]["W"] + params[-1]["b"]
+
+    return params, policy
+
+
+@flax.struct.dataclass
+class PolicyTraining:
+    """The result of :func:`train_policy`.
+
+    Attributes:
+        params: The trained parameters.
+        losses: The loss before each update, one per iteration.
+    """
+
+    params: object
+    losses: object
+
+
+def train_policy(loss, params, *, iterations: int, learning_rate: float = 1e-3) -> PolicyTraining:
+    """Train policy parameters by gradient descent on ``loss(params)``: Adam,
+    ``iterations`` updates of ``learning_rate``, the gradient by reverse-mode
+    autodiff through whatever ``loss`` runs (with :meth:`RLEnv.rollout`, the
+    analytic policy gradient through the simulation). Deterministic given
+    ``params``: seed the policy (:func:`mlp_policy`) and the episodes.
+    """
+    import optax
+
+    optimiser = optax.adam(learning_rate)
+    value_and_grad = jax.jit(jax.value_and_grad(loss))
+    opt_state, losses = optimiser.init(params), []
+    for _ in range(int(iterations)):
+        value, grads = value_and_grad(params)
+        updates, opt_state = optimiser.update(grads, opt_state)
+        params = optax.apply_updates(params, updates)
+        losses.append(float(value))
+    return PolicyTraining(params=params, losses=np.asarray(losses))
