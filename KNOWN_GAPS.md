@@ -129,6 +129,24 @@ Each entry has the same shape:
   substepping; under adaptive solvers, tighten `max_minor_step_size` to
   bound intra-step drift
 
+### Performance — per-call host work on short Dopri5 runs
+
+- **Area**: `simulate` with Dopri5 on small models, called many times
+- **Status**: known limitation
+- **What works**: the step loop does the same work per step as before the
+  early-stop report: its compiled step body matches that version's
+  operation for operation, and a 100-state model runs within a few percent
+  of it
+- **What doesn't**: a 30-state model's warm call (about 3 ms) reads about
+  6 % slower than before the early-stop report, measured with other
+  processes loading the machine. The difference is host-side and per
+  call: the split of the call into compile, run and record times (which
+  waits for the kernel before recording), the post-run checks (the
+  early-stop diagnosis and the chattering-switch check), and the windowed
+  step loop's work once per window
+- **Workaround**: none needed for correctness; a model run many times can be
+  batched with `simulate_batch`
+
 ### Performance — a diagram copy per sweep value costs a copy and a context
 
 - **Area**: `Diagram.with_parameters({...})` in a Python loop
