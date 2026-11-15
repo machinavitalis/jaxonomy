@@ -203,6 +203,22 @@ class InitializeParameterResolver(ABCMeta):
         return super().__new__(cls, name, bases, dct)
 
 
+def _scalar_guard(guard: Callable) -> Callable:
+    """``guard`` with a one-element value reduced to a scalar.
+
+    An elementwise block on a one-element vector signal (shape ``(1,)``), a
+    ``Saturate`` or an ``Abs``, has a guard of that shape; the event
+    machinery triggers and localizes on a scalar.
+    """
+
+    @wraps(guard)
+    def scalar(*args, **kwargs):
+        value = guard(*args, **kwargs)
+        return npa.reshape(value, ()) if npa.size(value) == 1 else value
+
+    return scalar
+
+
 class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
     """Basic building block for dynamical systems.
 
@@ -1640,12 +1656,12 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
 
             return state
 
-        _wrapped_guard = self.wrap_callback(guard)
+        _wrapped_guard = self.wrap_callback(_scalar_guard(guard))
         # Optional smooth guard residual for the event-time (saltation) gradient
         # only — wrapped the same way as the trigger guard.  ``None`` keeps the
         # legacy behaviour (the saltation paths fall back to ``guard``).
         _wrapped_grad_guard = (
-            self.wrap_callback(grad_guard) if grad_guard is not None else None
+            self.wrap_callback(_scalar_guard(grad_guard)) if grad_guard is not None else None
         )
         _wrapped_reset = _wrap_reset_map(
             self, _reset_and_update_mode, _wrapped_guard, terminal,
