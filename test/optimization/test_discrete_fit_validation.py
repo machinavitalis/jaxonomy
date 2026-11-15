@@ -14,7 +14,7 @@ recurrence, independent of the simulator.
   on a second record is coloured. ``refine_output_error`` started from it
   leaves residuals as white as the exact plant's and parameters closer to it.
 * ``validation_report`` gives the fit against a target and the whiteness of
-  the residuals in one call.
+  the residuals in one call, per channel and family-wise.
 """
 
 from __future__ import annotations
@@ -194,6 +194,24 @@ def test_validation_report_judges_fit_and_whiteness():
     assert validation_report(model, model.create_context(), tv, uv, Yv).fit_met is None
 
 
+def test_validation_report_gives_a_family_wise_verdict_over_its_channels():
+    """Two channels each tested at 5 % fail a white residual about one time
+    in ten; the family-wise verdict tests each at 2.5 % (Bonferroni)."""
+    exact = _report(A_TRUE, B_TRUE, _record(31), max_lag=20)
+
+    np.testing.assert_array_equal(exact.p_value, exact.whiteness.p_value)
+    assert exact.family_wise_level == pytest.approx(0.025)
+    # On this record the exact plant's current residual has p = 0.046.
+    assert 0.025 < exact.p_value[0] < 0.05 < exact.p_value[1]
+    assert not exact.passed and exact.family_wise_white
+    tight = _report(A_TRUE, B_TRUE, _record(31), max_lag=20, confidence=0.99)
+    assert tight.family_wise_level == pytest.approx(0.005) and tight.family_wise_white
+
+    t, u, Y = _record(5)
+    eq = dmdc(Y[:-1].T, Y[1:].T, u[None, :-1])
+    assert not _report(eq.A, eq.B, _record(6), max_lag=20).family_wise_white
+
+
 def test_validation_report_on_a_continuous_single_output_model_gives_scalars():
     tau = 0.5
     model = LTISystem(A=np.array([[-1.0 / tau]]), B=np.array([[1.0 / tau]]),
@@ -213,3 +231,5 @@ def test_validation_report_on_a_continuous_single_output_model_gives_scalars():
 
     assert np.ndim(report.fit) == 0 and isinstance(report.fit_met, bool)
     assert report.fit_met and report.passed, (report.fit, report.whiteness.p_value)
+    # One channel: the family-wise verdict is the channel's own.
+    assert report.family_wise_level == pytest.approx(0.05) and report.family_wise_white == report.white

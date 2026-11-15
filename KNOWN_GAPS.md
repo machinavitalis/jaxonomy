@@ -621,7 +621,8 @@ Each entry has the same shape:
 - **What works**: fit percentage per channel, a free run from an initial
   state fitted to the start of a uniformly sampled record (the continuous
   state, or the discrete state of a model that has no continuous one), and
-  the residual autocorrelation and Ljung–Box test
+  the residual autocorrelation and Ljung–Box test, per channel and
+  family-wise over the channels
   (`test/optimization/test_validation_scoring.py`,
   `test/optimization/test_discrete_fit_validation.py`)
 - **What doesn't**: `free_run` needs a uniform time grid, and on a model

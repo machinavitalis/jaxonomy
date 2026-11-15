@@ -763,7 +763,16 @@ class ValidationReport:
         whiteness: :func:`whiteness_test` of the free-run residuals.
         fit_target: The fit asked for, in percent, or ``None``.
         fit_met: ``fit >= fit_target``, or ``None`` with no target.
-        white: ``whiteness.passed``.
+        white: ``whiteness.passed``: each channel tested at
+            ``1 − confidence`` on its own.
+        p_value: Each channel's Ljung–Box p-value (``whiteness.p_value``).
+        family_wise_level: ``(1 − confidence) / p`` over ``p`` output
+            channels (Bonferroni).
+        family_wise_white: Every channel's ``p_value`` above
+            ``family_wise_level``. With ``p`` channels each tested at
+            ``1 − confidence``, a white residual fails some channel up to
+            ``p`` times as often; this verdict keeps that chance at or below
+            ``1 − confidence`` for the whole set.
         passed: Every channel white and, with a target, meeting it.
     """
 
@@ -773,6 +782,9 @@ class ValidationReport:
     fit_target: float | None
     fit_met: Any
     white: Any
+    p_value: Any
+    family_wise_level: float
+    family_wise_white: bool
     passed: bool
 
 
@@ -795,7 +807,9 @@ def validation_report(
     :func:`fit_percent` and :func:`whiteness_test` of its residuals. A model
     is validated when its residuals are white (nothing left that the input
     or the past explains) and, with ``fit_target``, its fit reaches it on
-    every output channel.
+    every output channel. ``passed`` tests each channel at
+    ``1 − confidence``; with several channels, ``family_wise_white`` is
+    the verdict at that level for the set (Bonferroni).
 
     Args:
         system, context, time, u, y: As for :func:`free_run`.
@@ -815,6 +829,7 @@ def validation_report(
     passed = bool(np.all(white.passed) and (fit_met is None or np.all(fit_met)))
     if fit_met is not None and np.ndim(run.fit) == 0:
         fit_met = bool(fit_met)
+    level = (1.0 - white.confidence) / np.size(white.p_value)
     return ValidationReport(
         free_run=run,
         fit=run.fit,
@@ -822,5 +837,8 @@ def validation_report(
         fit_target=None if fit_target is None else float(fit_target),
         fit_met=fit_met,
         white=white.passed,
+        p_value=white.p_value,
+        family_wise_level=float(level),
+        family_wise_white=bool(np.all(np.asarray(white.p_value) > level)),
         passed=passed,
     )
