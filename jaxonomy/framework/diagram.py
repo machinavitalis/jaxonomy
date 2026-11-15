@@ -1007,7 +1007,8 @@ class Diagram(SystemBase):
         diagram) as a model of its own, at the top level: its exported ports
         are its inputs and outputs, so :func:`~jaxonomy.linearize`,
         :func:`~jaxonomy.library.findop` and :func:`~jaxonomy.simulate` take
-        it (fix or connect its inputs as for any model). This diagram is
+        it (fix or connect its inputs as for any model), and its periodic
+        events read as a top-level diagram's do (a nested one refuses them). This diagram is
         unchanged; parameters of the subsystem that are expressions of a
         parameter above it keep the value they have here.
 
