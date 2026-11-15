@@ -116,6 +116,7 @@ from .primitives import (
     ZeroOrderHold,
 )
 from .battery_cell import BatteryCell
+from .battery_pack import BatteryPack
 from .drives import (
     PMSM,
     Clarke,
@@ -457,6 +458,7 @@ __all__ = [
     "Constant",
     "Sine",
     "BatteryCell",
+    "BatteryPack",
     "PMSM",
     "Clarke",
     "InverseClarke",

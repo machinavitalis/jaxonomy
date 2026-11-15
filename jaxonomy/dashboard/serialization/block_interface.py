@@ -668,6 +668,14 @@ def BandLimitedNoiseBlock(seed=None, shape=(), **kwargs):
     )
 
 
+@_loads(library.BatteryPack)
+def BatteryPackBlock(n_series, n_parallel, seed=0, **kwargs):
+    # integer-valued parameters arrive as float arrays
+    return _wrap(library.BatteryPack)(
+        n_series=int(n_series), n_parallel=int(n_parallel), seed=int(seed), **kwargs
+    )
+
+
 def _wrap_container(block_cls):
     """A container kind: the loader builds the node's sub-diagram and passes it
     as ``submodel`` (see ``CONTAINER_KINDS``)."""
@@ -1276,6 +1284,7 @@ _fcn_map = MappingProxyType(
         "core.Adder": _wrap_reducer(library.Adder),
         "core.Arithmetic": _wrap_reducer(library.Arithmetic),
         "core.BatteryCell": _wrap(library.BatteryCell),
+        "core.BatteryPack": BatteryPackBlock,
         # bus creator
         # bus selector
         "core.BandLimitedNoise": BandLimitedNoiseBlock,

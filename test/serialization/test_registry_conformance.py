@@ -575,6 +575,11 @@ FACTORIES = _single_kinds({
         lambda: library.BandLimitedNoise(sample_time=0.05, tau=0.3, seed=3, name="blk")
     ),
     "core.BatteryCell": (lambda: library.BatteryCell(name="blk")),
+    "core.BatteryPack": (
+        lambda: library.BatteryPack(
+            4, 2, capacity_spread=0.05, resistance_spread=0.1, seed=3, name="blk"
+        )
+    ),
     "core.Chirp": (lambda: library.Chirp(f0=1.0, f1=2.0, stop_time=5.0, name="blk")),
     "core.Clock": (lambda: library.Clock(name="blk")),
     "core.Comparator": (lambda: library.Comparator(operator=">", name="blk")),

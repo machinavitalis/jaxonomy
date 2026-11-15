@@ -211,6 +211,20 @@ def _band_limited_noise():
     return b.build(name="root")
 
 
+def _battery_pack():
+    """A pack under a current step, with a spread and a resistance per string."""
+    b = DiagramBuilder()
+    load = b.add(library.Step(start_value=0.0, end_value=20.0, step_time=0.5, name="load"))
+    pack = b.add(
+        library.BatteryPack(
+            6, 3, R=np.array([0.01, 0.012, 0.011]), initial_SOC=0.9,
+            capacity_spread=0.05, resistance_spread=0.1, seed=4, name="blk",
+        )
+    )
+    b.connect(load.output_ports[0], pack.input_ports[0])
+    return b.build(name="root")
+
+
 def _submodel(n_inputs):
     """A stateless sub-diagram: ``2 * (u_0 - u_1)``, or ``2 * u_0``."""
     b = DiagramBuilder()
@@ -318,6 +332,7 @@ CASES = {
     "core.PIDController2DOF": _pid_2dof,
     "core.PID-external-initial-state": _pid_external_initial_state,
     "core.BandLimitedNoise": _band_limited_noise,
+    "core.BatteryPack": _battery_pack,
     "core.EnabledSubsystem-reset": lambda: _enabled("reset", initial_value=-1.0)(),
     "core.EnabledSubsystem-hold": lambda: _enabled("hold", hold_period=0.05)(),
     "core.EnabledSubsystem-passthrough": lambda: _enabled("passthrough")(),
@@ -357,6 +372,7 @@ def _trajectory(diagram, t_end=2.0):
         library.TransportDelay,
         library.PIDController2DOF,
         library.BandLimitedNoise,
+        library.BatteryPack,
         library.EnabledSubsystem,
         library.TriggeredSubsystem,
         ZeroCrossingTriggeredSubsystem,
@@ -392,6 +408,30 @@ def test_export_load_export_is_byte_identical_and_simulates_the_same(case):
     t2, y2 = _trajectory(strict)
     np.testing.assert_array_equal(t2, t0)
     np.testing.assert_array_equal(y2, y0)
+
+
+def test_a_battery_pack_loads_strictly_with_the_same_cells_and_outputs():
+    diagram = _battery_pack()
+    strict = load_model_strict(json.loads(_dumps(diagram))).diagram
+    before, after = diagram["blk"], strict["blk"]
+    np.testing.assert_array_equal(after.cell_capacity, before.cell_capacity)
+    np.testing.assert_array_equal(after.cell_resistance, before.cell_resistance)
+
+    def outputs(d):
+        results = simulate(
+            d,
+            d.create_context(),
+            (0.0, 2.0),
+            recorded_signals={
+                port.name: port for port in d["blk"].output_ports
+            },
+        )
+        return {k: np.asarray(v) for k, v in results.outputs.items()}
+
+    want, got = outputs(diagram), outputs(strict)
+    assert set(want) == {"voltage", "soc", "string_current"}
+    for name in want:
+        np.testing.assert_array_equal(got[name], want[name])
 
 
 def _timed_submodel():
