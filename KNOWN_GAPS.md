@@ -185,7 +185,9 @@ Each entry has the same shape:
   solve, which keeps only the peaks `Ms` and `Mt`; a phase margin alone
   admits loops with a large sensitivity peak and a small gain margin,
   which `check` reports against the robustness floor (Ms <= 2, 6 dB) and
-  `tune` warns about
+  `tune` warns about. A suggested notch has one form (zeros on the mode,
+  poles damped 0.7) at one mode, the one nearest the sensitivity peak; its
+  coefficients are not tuned
 - **Workaround**: raise `points` or narrow `bounds` around the best
   design; ask for `Ms` as well as `phase_margin` for a robust loop
 

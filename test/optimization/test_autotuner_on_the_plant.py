@@ -160,43 +160,57 @@ def test_a_design_under_the_robustness_floor_is_called_out_though_it_meets_its_t
     assert [str(w.message) for w in caught if "misses" in str(w.message)] == []
 
 
-def _filtered_motor(num, den):
-    """The motor behind a filter on the controller output, and its trim."""
-    from jax.flatten_util import ravel_pytree
-
-    b = jaxonomy.DiagramBuilder()
-    f, m = b.add(lib.TransferFunction(num, den, name="filter")), b.add(motor())
-    b.connect(f.output_ports[0], m.input_ports[0])
-    b.export_input(f.input_ports[0], "v")
-    b.export_output(m.output_ports[0], "omega_meas")
-    plant = b.build(name="filtered_motor")
-    x_m, v0 = trim_state()
-    with plant.input_ports[0].fixed(jnp.array(v0)):
-        ctx = plant.create_context()
-    A, B = np.asarray(f.A), np.asarray(f.B)
-    ctx = ctx.with_subcontext(f.system_id, ctx[f.system_id].with_continuous_state(jnp.asarray(-np.linalg.solve(A, B).ravel() * v0)))
-    for name, value in zip(("i", "w", "w_load", "twist", "sensor"), x_m):
-        ctx = ctx.with_subcontext(m[name].system_id, ctx[m[name].system_id].with_continuous_state(value))
-    return plant, np.asarray(ravel_pytree(ctx.continuous_state)[0]), v0
+NOTCH = ([1.0, 2 * SHAFT_DAMPING * SHAFT_MODE, SHAFT_MODE**2], [1.0, 1.4 * SHAFT_MODE, SHAFT_MODE**2])
+LOW_PASS = ([SHAFT_MODE**2], [1.0, 1.4 * SHAFT_MODE, SHAFT_MODE**2])
 
 
-def _floor_tuner(plant, x_op, v0):
+def _floor_tuner(plant, x_op, v0, **kwargs):
     return AutoTuner(
         plant, n=N, sim_time=1.5, x_op=x_op, u_op=v0, pid_gains_0=START, pid_gains_upper_bounds=UPPER,
         Ms=FLOOR_MS, Mt=100.0, phase_margin=PM_DEG, structure="PI", output_min=-V_MAX, output_max=V_MAX,
         anti_windup_method="back_calc",
-        step=StepTarget(final_value=W_REF, initial_value=0.0, x0=np.zeros(len(x_op)), overshoot=OVERSHOOT_PCT,
+        step=StepTarget(final_value=W_REF, initial_value=0.0, x0=np.zeros(5), overshoot=OVERSHOOT_PCT,
                         settling_time=SETTLING_S),
+        **kwargs,
     )
+
+
+def test_the_linear_plant_names_its_shaft_mode():
+    tuner = AutoTuner(_linear_plant(), n=N, pid_gains_0=START)
+    (mode,) = tuner.lightly_damped_modes()
+    assert mode.frequency == pytest.approx(SHAFT_MODE, rel=1e-3)
+    assert mode.damping == pytest.approx(SHAFT_DAMPING, rel=0.05)
+
+
+def test_an_output_filter_sits_between_the_pid_and_the_plant():
+    """The tuner's plant is the filter then the plant, and its blocks are
+    the PID and the filter as a TransferFunction."""
+    plant = _linear_plant()
+    P = (np.asarray(plant.A), np.asarray(plant.B), np.asarray(plant.C), np.asarray(plant.D))
+    tuner = AutoTuner(plant, n=N, pid_gains_0=START, output_filter=NOTCH, output_min=-V_MAX, output_max=V_MAX)
+    assert np.shape(tuner.A) == (P[0].shape[0] + 2,) * 2
+
+    def response(A, B, C, D, w):
+        return (C @ np.linalg.solve(1j * w * np.eye(A.shape[0]) - A, B) + D)[0, 0]
+
+    for w in (1.0, 50.0, SHAFT_MODE, 1e3):
+        s = 1j * w
+        notch = np.polyval(NOTCH[0], s) / np.polyval(NOTCH[1], s)
+        got = response(*(np.asarray(m) for m in (tuner.A, tuner.B, tuner.C, tuner.D)), w)
+        assert got == pytest.approx(notch * response(*P, w), rel=1e-9)
+    pid, filt = tuner.blocks([0.4, 1.1, 0.0])
+    assert isinstance(pid, lib.PID) and pid.parameters["output_max"].get() == V_MAX
+    assert isinstance(filt, lib.TransferFunction) and filt.name == "output_filter"
+    assert list(np.asarray(filt.parameters["num"].get())) == pytest.approx(NOTCH[0])
+    assert list(np.asarray(filt.parameters["den"].get())) == pytest.approx(NOTCH[1])
 
 
 def test_the_check_of_a_stiff_loop_has_a_finite_linear_step():
     """Behind a second-order low-pass at the shaft mode the closed loop is
     stable but stiff and strongly coupled (a state matrix of norm 2e6): its
     linear step stays finite and the check completes."""
-    w = SHAFT_MODE
-    tuner = _floor_tuner(*_filtered_motor([w * w], [1.0, 1.4 * w, w * w]))
-    check = tuner.check([2.0, 6.19206869, 0.0])
+    x_op, v0 = _operating_point()
+    check = _floor_tuner(motor(), x_op, v0, output_filter=LOW_PASS).check([2.0, 6.19206869, 0.0])
     assert check.margins.closed_loop_stable
     assert np.isfinite(check.linear_step.overshoot) and np.isfinite(check.linear_step.settling_time)
     assert check.robustness == []
@@ -216,21 +230,50 @@ def test_under_the_robustness_floor_no_pi_settles_the_motor_in_half_a_second():
     assert 0.5 < best.step.settling_time < 0.6
 
 
+def _settled(t, y, band=0.02):
+    """2 % settling time and overshoot (%) of a step from 0 to W_REF."""
+    outside = np.flatnonzero(np.abs(y - W_REF) > band * W_REF)
+    return (t[outside[-1] + 1] if outside.size else 0.0), max(0.0, (np.max(y) - W_REF) / W_REF * 100.0)
+
+
 @pytest.mark.slow
-@pytest.mark.timeout(600)
-def test_a_notch_at_the_shaft_mode_lets_a_pi_settle_in_half_a_second_under_the_floor():
-    """A notch on the controller output (zeros on the mode, poles damped
-    0.7, a TransferFunction): a PI meets the step on the plant with no windup
-    overshoot, and the floor."""
-    w = SHAFT_MODE
-    plant = _filtered_motor([1.0, 2 * SHAFT_DAMPING * w, w * w], [1.0, 1.4 * w, w * w])
-    s = _floor_tuner(*plant).search(points=12)
-    best = s.best
-    assert s.met, best.problems
-    assert best.step.settling_time <= SETTLING_S and best.step.overshoot <= OVERSHOOT_PCT
-    assert best.phase_margin >= PM_DEG and best.gain_margin_db >= FLOOR_GM_DB
-    assert best.sensitivity_peak <= FLOOR_MS and best.robustness == []
-    assert best.windup_overshoot == 0.0
+@pytest.mark.timeout(900)
+def test_a_missed_floor_suggests_a_notch_at_the_shaft_mode_that_meets_every_target():
+    """Under the floor no PI settles in 0.5 s; the tuner names the 141.7 rad/s
+    shaft mode, suggests a notch there without adding it, and the design
+    behind the notch, placed as its blocks, settles in 0.38 s."""
+    x_op, v0 = _operating_point()
+    tuner = _floor_tuner(motor(), x_op, v0)
+    gains, res = _tune(tuner)
+    assert not res.success and "res.search.notch" in res.message
+    notch = res.search.notch
+    assert notch.mode.frequency == pytest.approx(SHAFT_MODE, rel=1e-3)
+    assert notch.mode.damping == pytest.approx(SHAFT_DAMPING, rel=0.05)
+    w, z = notch.mode.frequency, notch.mode.damping
+    assert notch.numerator == pytest.approx((1.0, 2 * z * w, w * w))
+    assert notch.denominator == pytest.approx((1.0, 1.4 * w, w * w))
+    assert tuner.output_filter is None and not np.allclose(gains, notch.gains)   # not added
+    assert notch.met, notch.check.problems
+    c = notch.check
+    assert c.step.settling_time <= SETTLING_S and c.step.overshoot <= OVERSHOOT_PCT
+    assert c.phase_margin >= PM_DEG and c.gain_margin_db >= FLOOR_GM_DB and c.sensitivity_peak <= FLOOR_MS
+    assert c.robustness == [] and c.windup_overshoot == 0.0
+
+    # The suggestion as the blocks a model places: ref -> err -> PID -> notch -> motor, from rest.
+    pid, filt = notch.blocks()
+    b = jaxonomy.DiagramBuilder()
+    m, p, f = b.add(motor()), b.add(pid), b.add(filt)
+    ref = b.add(lib.Step(0.0, W_REF, 0.0, name="ref"))
+    err = b.add(lib.Adder(2, operators="+-", name="err"))
+    for src, (dst, k) in ((ref, (err, 0)), (m, (err, 1)), (err, (p, 0)), (p, (f, 0)), (f, (m, 0))):
+        b.connect(src.output_ports[0], dst.input_ports[k])
+    loop = b.build()
+    run = jaxonomy.simulate(loop, loop.create_context(), (0.0, 1.5), recorded_signals={"y": m.output_ports[0]},
+                            options=jaxonomy.SimulatorOptions(rtol=1e-8, atol=1e-10, max_major_step_length=1e-3))
+    grid = np.linspace(0.0, 1.5, 1501)
+    settle, over = _settled(grid, np.interp(grid, np.asarray(run.time), np.asarray(run.outputs["y"]).ravel()))
+    assert settle <= SETTLING_S and over <= OVERSHOOT_PCT
+    assert settle == pytest.approx(c.step.settling_time, abs=2e-3)
 
 
 # --- the derivative filter against measurement noise, and the 2-DOF PID ------------------------------------------------

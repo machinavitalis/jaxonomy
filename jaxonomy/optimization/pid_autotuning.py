@@ -14,6 +14,8 @@ proportional–integral–derivative controller and measurement filter by optimi
 IET Control Theory & Applications, 11(3), pp.341-348.
 """
 
+import copy
+import dataclasses
 import warnings
 from dataclasses import dataclass
 from functools import partial
@@ -244,6 +246,8 @@ class StepSearch:
         gains: ``(feasible, 3)`` array of those gain sets.
         settling_times, overshoots: Their step's settling time (s) and
             overshoot (%).
+        notch: When `tune`'s search misses and the plant has a lightly
+            damped mode, the :class:`NotchSuggestion` at it; else None.
     """
 
     best: StepCheck
@@ -253,6 +257,66 @@ class StepSearch:
     gains: np.ndarray
     settling_times: np.ndarray
     overshoots: np.ndarray
+    notch: object = None
+
+
+@dataclass(frozen=True)
+class LightlyDampedMode:
+    """A lightly damped pair of the linear plant's poles.
+
+    Attributes:
+        frequency: Natural frequency (rad/s).
+        damping: Damping ratio.
+    """
+
+    frequency: float
+    damping: float
+
+
+@dataclass
+class NotchSuggestion:
+    """A notch at the lightly damped mode that limits the gains, and the
+    design the tuner finds behind it; see :meth:`AutoTuner.suggest_notch`.
+    The tuner never adds it: the caller places :meth:`blocks` to accept it.
+
+    Attributes:
+        mode: The :class:`LightlyDampedMode` the notch sits at.
+        numerator, denominator: The notch's transfer function, highest
+            power first: zeros on the mode, poles at its frequency with
+            damping 0.7, unity gain at DC and at high frequency.
+        search: The :class:`StepSearch` of the loop with the notch on the
+            controller output; None when no gains met the linear
+            constraints there.
+        tuner: The :class:`AutoTuner` of that loop (``output_filter`` the
+            notch).
+    """
+
+    mode: LightlyDampedMode
+    numerator: tuple
+    denominator: tuple
+    search: object
+    tuner: object
+
+    @property
+    def met(self) -> bool:
+        """True when the design behind the notch meets every target."""
+        return self.search is not None and self.search.met
+
+    @property
+    def gains(self) -> np.ndarray:
+        """``[kp, ki, kd]`` of the design behind the notch."""
+        return self.search.best.gains
+
+    @property
+    def check(self) -> StepCheck:
+        """That design's :class:`StepCheck`: the step, margins and peaks."""
+        return self.search.best
+
+    def blocks(self, kind="PID", **kwargs) -> list:
+        """The design as blocks: ``[pid, notch]``, a PID block and a
+        ``TransferFunction``, the PID's output into the notch and the
+        notch's output to the plant; see :meth:`AutoTuner.blocks`."""
+        return self.tuner.blocks(self.gains, kind, **kwargs)
 
 
 # The constraints are imposed this far (relative) below the requested Ms / Mt,
@@ -271,6 +335,23 @@ _MAX_GRID_REFINEMENTS = 3
 # 2 (6.02 dB) and a phase margin of 29 degrees.
 ROBUSTNESS_FLOOR_MS = 2.0
 ROBUSTNESS_FLOOR_GAIN_MARGIN_DB = 6.0
+# A pair of plant poles at most this damped is a lightly damped mode, and a
+# suggested notch's poles are damped this much.
+_LIGHT_DAMPING = 0.1
+_NOTCH_POLE_DAMPING = 0.7
+
+
+def _pristine(system):
+    """A copy of ``system``, which belongs to no diagram yet, for a loop of
+    its own later (the tuner's step loop takes the system itself)."""
+    return copy.deepcopy(system)
+
+
+def _filter_steady_state(A, B, u):
+    """The filter's state at rest under the constant input ``u``."""
+    if abs(np.linalg.det(A)) < 1e-300:
+        raise ValueError("AutoTuner: output_filter must have no pole at s = 0")
+    return -np.linalg.solve(A, B).ravel() * float(u)
 
 
 def _unit_step(A, B, C, D, t):
@@ -439,6 +520,13 @@ class AutoTuner:
             below it fails. The solve itself keeps only `Ms` and `Mt` (a
             sensitivity peak Ms implies a phase margin of at least
             2 asin(1 / (2 Ms))).
+        output_filter: (num, den), optional
+            A transfer function in series on the controller output, the
+            PID's output into it and its output to the plant (a notch at a
+            lightly damped mode, say): the tuner designs the PID for the
+            plant behind it, in the linear loop and in the step, and
+            `blocks` returns it with the PID. Its poles must not be at 0;
+            in the step it starts at rest under the step's `bias`.
 
     Notes:
 
@@ -464,6 +552,12 @@ class AutoTuner:
     The solve runs in gains scaled by the starting gains (a zero starting
     gain by 1), so that its first step is in proportion to them.
 
+    When the search misses the step and the linear plant has a lightly
+    damped mode (damping at most 0.1), `res.search.notch` names the mode the
+    design's sensitivity peaks nearest and suggests a notch there, with the
+    design the tuner finds behind it (`suggest_notch`); the tuner does not
+    add it.
+
     """
 
     def __init__(
@@ -488,9 +582,31 @@ class AutoTuner:
         anti_windup_gain=None,
         step=None,
         phase_margin=None,
+        output_filter=None,
     ):
         if structure not in ("PID", "PI"):
             raise ValueError(f"structure must be 'PID' or 'PI'; got {structure!r}")
+        # What a second tuner on the same plant (behind a suggested notch)
+        # is built from.
+        self._settings = dict(
+            n=n, sim_time=sim_time, metric=metric, pid_gains_0=list(pid_gains_0),
+            pid_gains_upper_bounds=pid_gains_upper_bounds, Ms=Ms, Mt=Mt, method=method,
+            omega_grid=None if omega_grid is None else omega_grid, structure=structure,
+            output_min=output_min, output_max=output_max, anti_windup_method=anti_windup_method,
+            anti_windup_gain=anti_windup_gain, phase_margin=phase_margin,
+        )
+        self._source = None
+        self._plant_is_lti = isinstance(plant, LTISystem)
+        if step is not None and not self._plant_is_lti and output_filter is None:
+            try:
+                self._source = (_pristine(plant), x_op, u_op, step)
+            except Exception:  # a plant that cannot be copied: no notch is suggested
+                self._source = None
+        self.output_filter = None
+        if output_filter is not None:
+            num, den = output_filter
+            self.output_filter = (tuple(float(c) for c in num), tuple(float(c) for c in den))
+            plant, x_op, step = self._behind_filter(plant, x_op, u_op, step)
         self.structure = structure
         if structure == "PI":
             # kd is held at 0: two gains, or three with kd ignored
@@ -576,6 +692,103 @@ class AutoTuner:
                 if isinstance(plant, LTISystem) else plant
             )
             self._build_step_loop(step_plant)
+
+    def _behind_filter(self, plant, x_op, u_op, step):
+        """The plant behind ``output_filter``, its operating point and the
+        step's initial state with the filter's states first."""
+        from ..library import TransferFunction
+
+        num, den = self.output_filter
+        filt = TransferFunction(list(num), list(den), name="output_filter")
+        Af, Bf, Cf, Df = (np.atleast_2d(np.asarray(m, dtype=float)) for m in (filt.A, filt.B, filt.C, filt.D))
+        bias = 0.0 if step is None else float(step.bias)
+        if isinstance(plant, LTISystem):
+            A, B, C, D = (np.atleast_2d(np.asarray(m, dtype=float)) for m in (plant.A, plant.B, plant.C, plant.D))
+            nf, n = Af.shape[0], A.shape[0]
+            series = LTISystem(
+                np.block([[Af, np.zeros((nf, n))], [B @ Cf, A]]), np.vstack([Bf, B @ Df]),
+                np.hstack([D @ Cf, C]), D @ Df, name=plant.name,
+            )
+            if step is not None and step.x0 is not None:
+                x0 = np.concatenate([_filter_steady_state(Af, Bf, bias), np.ravel(step.x0)])
+                step = dataclasses.replace(step, x0=x0)
+            return series, x_op, step
+        if x_op is None or u_op is None:
+            raise ValueError("Operating point x_op and u_op must be provided")
+        layout = _PlantStates(plant, u_op)
+        builder = jaxonomy.DiagramBuilder()
+        f, p = builder.add(filt), builder.add(plant)
+        builder.connect(f.output_ports[0], p.input_ports[0])
+        builder.export_input(f.input_ports[0], "u")
+        builder.export_output(p.output_ports[0], "y")
+        behind = builder.build(name=f"{plant.name}_behind_filter")
+
+        def flat(x_plant, u):
+            with behind.input_ports[0].fixed(jnp.asarray(float(u))):
+                ctx = behind.create_context()
+            ctx = ctx.with_subcontext(
+                f.system_id, ctx[f.system_id].with_continuous_state(jnp.asarray(_filter_steady_state(Af, Bf, u)))
+            )
+            for leaf, value in zip(layout.leaves, layout.split(x_plant)):
+                ctx = ctx.with_subcontext(leaf.system_id, ctx[leaf.system_id].with_continuous_state(value))
+            return np.asarray(ravel_pytree(ctx.continuous_state)[0])
+
+        x_op_behind = flat(x_op, u_op)
+        if step is not None:
+            x0 = step.x0 if step.x0 is not None else x_op
+            step = dataclasses.replace(step, x0=flat(x0, bias))
+        return behind, x_op_behind, step
+
+    def lightly_damped_modes(self, max_damping=_LIGHT_DAMPING) -> list:
+        """The linear plant's pole pairs damped at most ``max_damping``, as
+        :class:`LightlyDampedMode`, lowest frequency first."""
+        poles = np.linalg.eigvals(np.asarray(self.A, dtype=float))
+        modes = []
+        for p in poles[np.imag(poles) > 0]:
+            w = float(np.abs(p))
+            zeta = float(-np.real(p) / w)
+            if zeta <= max_damping:
+                modes.append(LightlyDampedMode(frequency=w, damping=zeta))
+        return sorted(modes, key=lambda m: m.frequency)
+
+    def suggest_notch(self, search=None, bounds=None, points=12, refine=True):
+        """A notch at the lightly damped mode that limits the gains, and the
+        design behind it, or None when the plant has no such mode.
+
+        The mode is the one nearest (in log frequency) the sensitivity peak
+        of ``search``'s best design (the lowest without a search). The notch
+        ``(s^2 + 2 z w s + w^2) / (s^2 + 1.4 w s + w^2)`` puts its zeros on
+        the mode (frequency ``w``, damping ``z``); on the controller output,
+        a second tuner with the same settings searches the gains behind it
+        (`search`'s ``bounds``, ``points`` and ``refine``). Needs a `step`;
+        a tuner with an ``output_filter`` suggests none.
+        """
+        if self.step is None:
+            raise ValueError("AutoTuner.suggest_notch needs a StepTarget (step=...)")
+        modes = self.lightly_damped_modes()
+        if self.output_filter is not None or not modes:
+            return None
+        if self._source is None and not self._plant_is_lti:
+            return None  # the plant could not be copied for a second loop
+        mode = modes[0]
+        if search is not None:
+            w_peak = float(search.best.margins.sensitivity_peak_frequency)
+            if np.isfinite(w_peak) and w_peak > 0:
+                mode = min(modes, key=lambda m: abs(np.log(m.frequency / w_peak)))
+        w, z = mode.frequency, mode.damping
+        num = (1.0, 2.0 * z * w, w * w)
+        den = (1.0, 2.0 * _NOTCH_POLE_DAMPING * w, w * w)
+        if self._source is not None:
+            plant, x_op, u_op, step = self._source
+            plant = _pristine(plant)
+        else:  # a linear plant, rebuilt from its matrices
+            plant, x_op, u_op, step = LTISystem(self.A, self.B, self.C, self.D, name="plant"), None, None, self.step
+        tuner = AutoTuner(plant, x_op=x_op, u_op=u_op, step=step, output_filter=(num, den), **self._settings)
+        try:
+            found = tuner.search(bounds=bounds, points=points, refine=refine)
+        except ValueError:
+            found = None
+        return NotchSuggestion(mode=mode, numerator=num, denominator=den, search=found, tuner=tuner)
 
     # ------------------------------------------------------------------
     # The loop the PID will run: the plant itself, limits included
@@ -991,6 +1204,19 @@ class AutoTuner:
         cls = PIDDiscrete if kind == "PIDDiscrete" else PIDController2DOF
         return cls(dt, kp=kp, ki=ki, kd=kd, name=name, **filt, **limits, **kwargs)
 
+    def blocks(self, pid_params, kind="PID", *, filter_name="output_filter", **kwargs) -> list:
+        """The design as the blocks to place: ``[pid]``, or ``[pid, filter]``
+        with an ``output_filter``, a ``TransferFunction`` the PID's output
+        feeds and whose output drives the plant. ``kind`` and the keyword
+        arguments are as for :meth:`block`."""
+        from ..library import TransferFunction
+
+        out = [self.block(pid_params, kind, **kwargs)]
+        if self.output_filter is not None:
+            num, den = self.output_filter
+            out.append(TransferFunction(list(num), list(den), name=filter_name))
+        return out
+
     @property
     def _nvar(self):
         return 2 if self.structure == "PI" else 3
@@ -1240,6 +1466,13 @@ class AutoTuner:
                             f"ones meets the step: the fastest settles in "
                             f"{b.settling_time:.4g} s with {b.overshoot:.4g} % overshoot"
                         )
+                        res.search.notch = notch = self.suggest_notch(res.search)
+                        if notch is not None and notch.met:
+                            problems.append(
+                                f"a notch at the plant's {notch.mode.frequency:.4g} rad/s mode "
+                                f"(damping {notch.mode.damping:.2g}) on the controller output "
+                                "allows a design that meets every target (res.search.notch)"
+                            )
                 else:
                     problems.append("give finite pid_gains_upper_bounds to search the gains")
         if problems:
