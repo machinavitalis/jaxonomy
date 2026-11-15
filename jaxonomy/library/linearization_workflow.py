@@ -349,6 +349,11 @@ def findop(
     A system with no input port (a closed loop with no reference) is
     trimmed with nothing held; ``OperatingPoint.u`` is then empty.
 
+    A ``TransportDelay`` is taken at its steady state, its output equal to
+    its input (its buffer full of the steady value), as :func:`linearize`
+    takes it; :func:`linearize` then reports the delay itself, and
+    :func:`loop_margins` folds it into the loop's phase.
+
     ``findop`` is traceable: ``jax.vmap`` over targets, initial guesses or
     parameters trims a whole grid in one call (and ``linearize(...,
     input_value=op.u)`` gives the family of linear models at those trims).
@@ -516,6 +521,16 @@ def _findop(
     def _full_from_z(z):
         return unravel(x0_flat.at[free_idx_j].set(z[:n_x]))
 
+    # At an equilibrium a TransportDelay's output is its input: its buffer
+    # holds the steady value. Pass each one through as linearize does.
+    from .dynamics import TransportDelay
+    from .linear_system import _pass_through
+
+    delays = [
+        leaf for leaf in (getattr(system, "leaf_systems", None) or ())
+        if isinstance(leaf, TransportDelay)
+    ]
+
     def _masked_residual(z):
         x = _full_from_z(z)
         ctx = base_context.with_continuous_state(x)
@@ -525,13 +540,14 @@ def _findop(
         for port, value in values:
             port.fix_value(value)
         try:
-            r = residual_fn(x) if residual_fn is not None else (
-                system.eval_time_derivatives(ctx)
-            )
-            errors = [
-                jnp.ravel(jnp.asarray(port.eval(ctx)) - jnp.asarray(target))
-                for port, target in targets
-            ]
+            with _pass_through(delays):
+                r = residual_fn(x) if residual_fn is not None else (
+                    system.eval_time_derivatives(ctx)
+                )
+                errors = [
+                    jnp.ravel(jnp.asarray(port.eval(ctx)) - jnp.asarray(target))
+                    for port, target in targets
+                ]
         finally:
             for port, _ in values:
                 port.unfix()

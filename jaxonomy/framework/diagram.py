@@ -1002,6 +1002,43 @@ class Diagram(SystemBase):
             )
         return block.get_parameter(remainder)
 
+    def subsystem(self, path: str) -> Diagram:
+        """A copy of the subsystem at ``path`` (its dot path below this
+        diagram) as a model of its own, at the top level: its exported ports
+        are its inputs and outputs, so :func:`~jaxonomy.linearize`,
+        :func:`~jaxonomy.library.findop` and :func:`~jaxonomy.simulate` take
+        it (fix or connect its inputs as for any model). This diagram is
+        unchanged; parameters of the subsystem that are expressions of a
+        parameter above it keep the value they have here.
+
+        Raises:
+            KeyError: no block has that path.
+            TypeError: the path names a block that is not a subsystem.
+        """
+        target = self
+        for part in path.split("."):
+            nxt = (
+                next((n for n in target.nodes if n.name == part), None)
+                if isinstance(target, Diagram) else None
+            )
+            if nxt is None:
+                names = [n.name for n in target.nodes] if isinstance(target, Diagram) else []
+                raise KeyError(
+                    f"No subsystem {path!r} in {self.name!r}: {part!r} is not one of "
+                    f"{names}"
+                )
+            target = nxt
+        if not isinstance(target, Diagram):
+            raise TypeError(f"{path!r} in {self.name!r} is a block, not a subsystem")
+        new = copy.deepcopy(target)  # the copy of its parent tree is dropped
+        new.system_id = next_system_id()
+        new.parent = None
+        new._dependency_graph = None
+        new.feedthrough_pairs = None
+        new._cache_update_events = None
+        _diagram_rebuild_leaf_systems(new)
+        return new
+
     def with_parameters(self, updates: dict[str, Any]) -> Diagram:
         """Return a new diagram with parameters replaced (dot-notation paths).
 

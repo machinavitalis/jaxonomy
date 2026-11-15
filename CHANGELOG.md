@@ -109,6 +109,7 @@ Pure internal refactors live in commits, not here.
 - **Units checked on a custom acausal component's equations** (`ComponentBase.check_units`, `declare_symbol(units=...)`, `UnitImbalance`): every term of each equation, from the declared units, the ports' units and the derivative relations; a term that does not balance is named with its dimension and the expected one.
 - **Blocks and their parameters in one influence report** (`InfluenceGraph.report`, `InfluenceReport`): the slice's ranked blocks and every scalar parameter's elasticity on the signal, ranked, from one gradient.
 - **A table fit that keeps the physics' shape, scored on data it did not see** (`fit_table_2d(monotone=...)`, `fit_lookup_table_2d(monotone=...)`, `score_table_2d`, `TableScore`, `propose_breakpoints_2d`, `BreakpointChoice`): a 2-D table constrained monotone along either axis or both, its held-out error and shape, and the grid that predicts validation data best among those tried.
+- **A subsystem as a model of its own** (`Diagram.subsystem(path)`): a top-level copy of a built or loaded model's subsystem, its exported ports its inputs and outputs, which `linearize`, `findop` and `simulate` take.
 
 ### Changed
 
@@ -159,6 +160,8 @@ Pure internal refactors live in commits, not here.
 - **A shape or dtype mismatch found at an input names where the value starts** (`ShapeMismatchError.origin`, `.path`, `DtypeMismatchError.origin`, `.path`): the receiving input is in `port_index` and `port_direction`, the output port the value starts at in `origin`, the ports between in `path`, and the message names them. Affects code matching those messages.
 - **A value change on `FastRestartSimulator` reuses its program in any numeric form**: a Python number, an `np.float64`, a 0-d array or a JAX scalar is cast to the parameter's dtype, where an `np.float64` or a strong JAX scalar compiled the program again; the structural-change `UserWarning` is now `RecompileWarning`, raised only when a run recompiles. Affects code filtering that warning by its text.
 - **A `ZeroOrderHold` into a continuous block clears its rate crossing** (`detect_rate_mismatches`, `check_rate_transitions`): the hold is the block's sampler. Affects code that expected that crossing reported.
+- **`findop` trims through a `TransportDelay`**, its output taken equal to its input at the equilibrium (its buffer at the steady value), as `linearize` takes it; a loop with a delay in it converges where it stopped short.
+- **An unknown parameter of a known block lists what that block takes** (`simulate_batch`, `with_parameters` paths, `resolve_parameter_path`): the message names every parameter of the block, case-sensitive, before the closest matches. Affects code matching that message.
 
 ### Fixed
 

@@ -147,3 +147,27 @@ def test_fast_restart_takes_the_nested_path():
     assert float(r.outputs["y"][-1]) == pytest.approx(3.0, rel=1e-6)
     with pytest.raises(KeyError, match="inner.g.gian"):
         sim.run({"inner.g.gian": jnp.asarray(3.0)})
+
+
+def test_an_unknown_name_of_a_known_block_lists_what_that_block_takes():
+    """A model document's ``Kp`` is the engine's ``kp``: the error names
+    every parameter of the block, so the right spelling is in the message."""
+    b = jaxonomy.DiagramBuilder()
+    src = b.add(lib.Constant(1.0, name="c"))
+    pid = b.add(lib.PID(1.0, 1.0, 0.0, 100.0, name="Speed controller"))
+    out = b.add(lib.Integrator(0.0, name="i"))
+    b.connect(src.output_ports[0], pid.input_ports[0])
+    b.connect(pid.output_ports[0], out.input_ports[0])
+    d = b.build()
+    from jaxonomy.framework.error import UnknownParameterError
+
+    with pytest.raises(UnknownParameterError) as info:
+        jaxonomy.simulate_batch(
+            d, (0.0, 0.1), {"Speed controller.Kp": jnp.array([1.0, 2.0])},
+            recorded_signals={"y": out.output_ports[0]},
+            options=jaxonomy.SimulatorOptions(max_major_steps=100),
+        )
+    text = str(info.value)
+    assert "'Speed controller' takes: " in text
+    for name in ("'kp'", "'ki'", "'kd'", "'n'", "'initial_state'"):
+        assert name in text

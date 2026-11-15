@@ -519,6 +519,13 @@ def resolve_parameter_path(system, path: str):
     )
     close = difflib.get_close_matches(path, known, n=3, cutoff=0.5)
     hint = f" Closest: {', '.join(map(repr, close))}." if close else ""
+    if owner is not None and owner is not system:
+        # The block exists: name every parameter it takes.
+        names = [*owner.dynamic_parameters, *owner.static_parameters]
+        hint = (
+            f" {'.'.join(parts[:-1])!r} takes: {', '.join(map(repr, names))}"
+            " (names are case-sensitive)." + hint
+        )
     raise UnknownParameterError(f"No parameter {path!r} in {system.name!r}.{hint}")
 
 
