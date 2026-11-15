@@ -241,9 +241,10 @@ class TestStructuralWarning:
             f"change warning; got: {[str(x.message) for x in relevant]}"
         )
 
-    def test_warns_when_param_pytree_changes(self):
-        """A run that adds/removes a parameter key relative to the first
-        cached call must warn (the patched-context signature differs)."""
+    def test_a_value_change_after_a_baseline_run_reuses_the_kernel(self):
+        """The base context holds ``gain.gain`` as the Python float it was
+        declared with; a later value given as a JAX scalar is cast to it,
+        so the run reuses the compiled program and says nothing."""
         diag = _build_diagram()
         sim = FastRestartSimulator(
             diag,
@@ -251,20 +252,31 @@ class TestStructuralWarning:
             options=_opts(),
             recorded_signals={"y": diag["integ"].output_ports[0]},
         )
-        # First call: no params override — base context as-is.  This
-        # establishes the cached signature.
-        sim.run()
-        # Second call: introduce a parameter override.  The base
-        # context's ``gain.gain`` was a Python float; the patched
-        # context's leaf is now a JAX array, which changes the
-        # abstract signature ⇒ warn.
+        assert sim.run().compiled is True
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            sim.run(parameters={"gain.gain": jnp.float64(2.0)})
+            res = sim.run(parameters={"gain.gain": jnp.float64(2.0)})
+        assert res.compiled is False
+        assert [x for x in w if "FastRestart" in str(x.message)] == []
+
+    def test_warns_when_the_state_dtype_changes(self):
+        """An initial state of another dtype changes the context's
+        signature: the run recompiles and says so."""
+        diag = _build_diagram()
+        sim = FastRestartSimulator(
+            diag,
+            t_span=(0.0, 0.5),
+            options=_opts(),
+            recorded_signals={"y": diag["integ"].output_ports[0]},
+        )
+        sim.run()
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            res = sim.run(initial_state=jnp.asarray(0.5, dtype=jnp.float32))
         relevant = [x for x in w if "FastRestart" in str(x.message)]
-        assert len(relevant) >= 1, (
-            "expected a FastRestart structural-change warning when the "
-            "patched context's pytree signature changes between runs; "
+        assert len(relevant) == 1 and res.compiled is True, (
+            "expected a FastRestart recompile warning when the patched "
+            "context's signature changes between runs; "
             f"got: {[str(x.message) for x in w]}"
         )
 
@@ -282,12 +294,11 @@ class TestStructuralWarning:
         # Trigger the warning once.
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            sim.run(parameters={"gain.gain": jnp.float64(2.0)})
-        # Second call with the same shape: must NOT re-warn (same
-        # signature as the previous call).
+            sim.run(initial_state=jnp.asarray(0.5, dtype=jnp.float32))
+        # Second call with the same signature: must NOT re-warn.
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
-            sim.run(parameters={"gain.gain": jnp.float64(3.0)})
+            sim.run(initial_state=jnp.asarray(0.25, dtype=jnp.float32))
         relevant = [x for x in w if "FastRestart" in str(x.message)]
         assert relevant == [], (
             "should not re-warn for the same structural pattern; got: "

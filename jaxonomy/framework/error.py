@@ -178,8 +178,36 @@ class BlockParameterError(StaticError):
     pass
 
 
-class ShapeMismatchError(StaticError):
-    """Block parameters or input/outputs have mismatched shapes."""
+class _MismatchOrigin:
+    """Where a mismatched value starts: set when the context's type check
+    traces it upstream (``origin``, ``path``, the receiving port in
+    ``port_index`` and ``port_direction``)."""
+
+    #: The output port the mismatched value starts at (a :class:`LoopItem`).
+    origin: LoopItem = None
+    #: The ports from ``origin`` to the receiving input, in order.
+    path: list = None
+
+    def _origin_info(self) -> str:
+        if self.origin is None:
+            return ""
+
+        def label(item):
+            return f"{'.'.join(item.name_path)}.{item.port_direction}[{item.port_index}]"
+
+        through = [label(p) for p in self.path[1:-1] if p.port_direction == "out"]
+        via = f", through {', '.join(through)}" if through else ""
+        return f"; the value starts at {label(self.origin)}{via}"
+
+
+class ShapeMismatchError(_MismatchOrigin, StaticError):
+    """Block parameters or input/outputs have mismatched shapes.
+
+    When the type check of a context finds it at an input, ``port_index``
+    and ``port_direction`` name that input, ``origin`` the output port the
+    shape starts at and ``path`` the ports between them (:class:`LoopItem`
+    each: name path, direction, index).
+    """
 
     def __init__(self, expected_shape=None, actual_shape=None, **kwargs):
         super().__init__(**kwargs)
@@ -190,13 +218,17 @@ class ShapeMismatchError(StaticError):
         if self.expected_shape or self.actual_shape:
             return (
                 f"Shape mismatch: expected {self.expected_shape}, "
-                f"got {self.actual_shape}" + self._context_info()
+                f"got {self.actual_shape}" + self._context_info() + self._origin_info()
             )
-        return f"Shape mismatch{self._context_info()}"
+        return f"Shape mismatch{self._context_info()}{self._origin_info()}"
 
 
-class DtypeMismatchError(StaticError):
-    """Block parameters or input/outputs have mismatched dtypes."""
+class DtypeMismatchError(_MismatchOrigin, StaticError):
+    """Block parameters or input/outputs have mismatched dtypes.
+
+    Located as :class:`ShapeMismatchError` is: ``port_index``,
+    ``port_direction``, ``origin`` and ``path``.
+    """
 
     def __init__(self, expected_dtype=None, actual_dtype=None, **kwargs):
         super().__init__(**kwargs)
@@ -208,9 +240,9 @@ class DtypeMismatchError(StaticError):
             return (
                 f"Data type mismatch: "
                 f"expected {self.expected_dtype}, got {self.actual_dtype}"
-                + self._context_info()
+                + self._context_info() + self._origin_info()
             )
-        return f"Dtype mismatch{self._context_info()}"
+        return f"Dtype mismatch{self._context_info()}{self._origin_info()}"
 
 
 class ParameterError(StaticError):

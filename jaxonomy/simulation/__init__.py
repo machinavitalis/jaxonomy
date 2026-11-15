@@ -9,7 +9,7 @@ from .batch import (
     estimate_batch_cost,
     simulate_batch,
 )
-from .fast_restart import FastRestartSimulator, fast_restart
+from .fast_restart import FastRestartSimulator, RecompileWarning, fast_restart
 from .simulate_distributed import simulate_distributed
 from .simulator import (
     clear_simulate_cache,
@@ -98,6 +98,7 @@ __all__ = [
     "event_times_gradient",
     "fast_restart",
     "FastRestartSimulator",
+    "RecompileWarning",
     "Decay",
     "load_manifest",
     "ManifestMismatch",

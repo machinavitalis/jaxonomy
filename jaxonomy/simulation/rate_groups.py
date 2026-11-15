@@ -74,6 +74,7 @@ __all__ = [
     "check_connection_rate_compat",
     "assert_no_rate_mismatches",
     "compute_execution_order",
+    "executed_order",
 ]
 
 
@@ -725,6 +726,17 @@ def _find_rate_crossings(
             if bridged is not None:
                 bridged.append((input_locator, output_locator))
             continue
+        if (
+            getattr(src_sys, "_jaxonomy_resamples_input", False)
+            and src_st.is_discrete()
+            and dst_st.kind == "continuous"
+        ):
+            # A ZeroOrderHold into a continuous block is that block's
+            # sampler: the piecewise-constant signal is the explicit hold
+            # the crossing asks for.
+            if bridged is not None:
+                bridged.append((input_locator, output_locator))
+            continue
 
         crossings.append(
             (
@@ -767,6 +779,8 @@ def detect_rate_mismatches(
       (its output reaches, directly or through memoryless blocks, a
       block whose own period is the hold's) is not a mismatch: the hold
       samples its input at its own period.
+    * The connection out of a ``ZeroOrderHold`` into a continuous block
+      is not a mismatch either: the hold is that block's sampler.
 
     Blocks that set their period in ``initialize()`` (``PIDDiscrete``,
     ``UnitDelay``, ``FilterDiscrete``, ...) are initialized first when no
@@ -1045,6 +1059,35 @@ def _build_leaf_dependency_graph(
     return graph
 
 
+def executed_order(diagram: "Diagram") -> list["LeafSystem"]:
+    """The leaves in the order the simulator updates them at a tick.
+
+    Read from the event lists the simulator runs
+    (``SystemBase.handle_discrete_update``): first every sample-and-hold
+    output, in dependency order (by rate, priority and name instead when
+    a leaf declares a ``priority``), then every discrete state, in
+    declared order (each reads the values from before the tick, so their
+    order does not change the result). A leaf appears once, at its first
+    update; leaves with no discrete update (continuous or memoryless
+    blocks, evaluated on demand) are not listed.
+    """
+    from ..framework.system_base import _build_priority_tiebreak
+
+    diagram.create_context()  # the events of initialize() and the sort
+    phase1 = [e for e in diagram.cache_update_events]
+    tiebreak = _build_priority_tiebreak(diagram)
+    if tiebreak is not None:
+        phase1 = sorted(phase1, key=lambda e: tiebreak(e.system_id))
+    by_id = {leaf.system_id: leaf for leaf in diagram.leaf_systems}
+    order, seen = [], set()
+    for event in [*phase1, *diagram.state_update_events]:
+        leaf = by_id.get(event.system_id)
+        if leaf is not None and event.system_id not in seen:
+            seen.add(event.system_id)
+            order.append(leaf)
+    return order
+
+
 def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
     """Return leaves in the order the scheduler *would* process them.
 
@@ -1070,9 +1113,9 @@ def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
     A appears after B in the returned list regardless of priorities.
 
     The function is purely advisory: it does not mutate the diagram
-    and the simulator does not (yet) consult it.  Future work will
-    plumb this ordering into ``handle_discrete_update``'s Phase 2 so
-    that same-rate state updates honour the user's priority.
+    and the simulator does not (yet) consult it.  The order the
+    simulator updates the discrete blocks in at a tick is
+    :func:`executed_order`.
 
     Raises:
         DependencyCycleError: if the leaf-connection graph contains a
@@ -1252,10 +1295,16 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
             cycle_kind = "algebraic"
             cycle_blocks = None
 
+    try:
+        update_order = [leaf.name for leaf in executed_order(diagram)]
+    except Exception:  # an unbuildable diagram has no run to report
+        update_order = None
+
     return {
         "rate_groups": groups_payload,
         "mismatches": mismatch_payload,
         "execution_order": order,
+        "update_order": update_order,
         "cycle_kind": cycle_kind,
         "cycle_discrete_blocks": cycle_blocks,
     }
@@ -1316,6 +1365,10 @@ def _render_rate_summary_text(payload: dict) -> str:
         lines.append("    <no leaves>")
     else:
         lines.append("    " + " -> ".join(order))
+
+    if payload.get("update_order"):
+        lines.append("  discrete updates, in the order the simulator runs them:")
+        lines.append("    " + " -> ".join(payload["update_order"]))
 
     return "\n".join(lines)
 
@@ -1385,6 +1438,13 @@ def _render_rate_summary_markdown(payload: dict) -> str:
         lines.append("_no leaves_")
     else:
         for idx, name in enumerate(order, start=1):
+            lines.append(f"{idx}. `{name}`")
+
+    if payload.get("update_order"):
+        lines.append("")
+        lines.append("## Discrete Updates, In The Order The Simulator Runs Them")
+        lines.append("")
+        for idx, name in enumerate(payload["update_order"], start=1):
             lines.append(f"{idx}. `{name}`")
 
     return "\n".join(lines)

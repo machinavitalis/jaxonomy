@@ -894,6 +894,12 @@ class SimulationResults(NamedTuple):
     # True)``: a :class:`~jaxonomy.simulation.step_sizes.StepSizeProfile`.
     step_sizes: Optional[Any] = None
 
+    # For a run of :class:`~jaxonomy.simulation.FastRestartSimulator`: True
+    # when the run compiled its program (the first run, a new diagram, a
+    # context whose shapes or dtypes changed), False when it reused one.
+    # ``None`` for results made otherwise.
+    compiled: Optional[bool] = None
+
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.
 

@@ -91,6 +91,7 @@ from typing import Any, Iterable, Iterator, Sequence
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 from ..framework.diagram import Diagram
 from ..framework.port import OutputPort
@@ -103,8 +104,46 @@ from .types import SimulationResults, SimulatorOptions
 
 __all__ = [
     "FastRestartSimulator",
+    "RecompileWarning",
     "fast_restart",
 ]
+
+
+class RecompileWarning(UserWarning):
+    """A :class:`FastRestartSimulator` run compiles its program again: the
+    simulator was reset or given a new diagram (a structural edit), or the
+    context's shapes or dtypes changed. Raised for no other run; the first
+    run, which must compile, sets ``SimulationResults.compiled`` only."""
+
+
+def _scalars_as_arrays(ctx):
+    """Python-number leaves of ``ctx`` as the arrays a jitted function sees
+    them as (weakly typed, of the default dtype): a parameter declared as
+    ``0.4`` then matches a value given later as ``0.4``, ``np.float64(0.4)``
+    or ``np.array(0.4)``, and all share one compiled program."""
+
+    def leaf(x):
+        if isinstance(x, (bool, int, float, complex)):
+            return jnp.asarray(x)
+        return x
+
+    return jax.tree_util.tree_map(leaf, ctx)
+
+
+def _run_values(parameters):
+    """Values for :func:`_pure_patch_context`, which casts a number or a
+    NumPy value to the dtype and weak type of the value it replaces: a
+    concrete JAX array is handed over as NumPy, a list as an array."""
+    out = {}
+    for path, value in parameters.items():
+        if isinstance(value, (list, tuple)):
+            value = np.asarray(value)
+        elif isinstance(value, jax.Array) and not isinstance(value, jax.core.Tracer):
+            value = np.asarray(value)
+            if value.ndim == 0:
+                value = value[()]
+        out[path] = value
+    return out
 
 
 class FastRestartSimulator:
@@ -181,13 +220,6 @@ class FastRestartSimulator:
         self._opts_resolved: SimulatorOptions | None = None
         self._kernel = None
 
-        # Cached abstract-pytree signature of the context the kernel
-        # was last driven with — used to emit a one-time warning when
-        # a :meth:`run` invocation will force a JIT recompile.  The
-        # JIT cache key is the context's treedef + leaf shapes/dtypes;
-        # mismatched signature ⇒ recompile.  ``None`` until the
-        # kernel has been driven at least once.
-        self._cached_ctx_sig: tuple | None = None
 
         # Per-diagram-identity kernel cache for
         # :meth:`run_with_diagram` (T-112-followup-multi-system).
@@ -202,6 +234,12 @@ class FastRestartSimulator:
 
         # Track call counts for diagnostics / tests.
         self.n_runs: int = 0
+
+        # Whether any kernel of this simulator has compiled yet, and why the
+        # next run of ``self.system`` compiles again, if it does.
+        self._compiled_before = False
+        self._seen_sigs: set = set()
+        self._why_rebuilt: str | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -227,7 +265,6 @@ class FastRestartSimulator:
         self._base_ctx = None
         self._sim = None
         self._opts_resolved = None
-        self._cached_ctx_sig = None
         self._diagram_kernel_cache.clear()
         self._diagram_pool.clear()
 
@@ -254,6 +291,11 @@ class FastRestartSimulator:
         if diagram is not None:
             self.system = diagram
         self.close()
+        if self._compiled_before:
+            self._why_rebuilt = (
+                "the simulator was given a new diagram (a structural edit)"
+                if diagram is not None else "the simulator was reset"
+            )
 
     # ------------------------------------------------------------------
     # First-run build
@@ -271,7 +313,8 @@ class FastRestartSimulator:
 
         # Creating the context first builds the dependency graph that
         # option checking (event discovery) reads.
-        self._base_ctx = self.system.create_context()
+        self._base_ctx = _scalars_as_arrays(self.system.create_context())
+        self._seen_sigs = set()
 
         opts = _check_options(
             self.system,
@@ -342,8 +385,7 @@ class FastRestartSimulator:
         # Patch the base context with the per-run parameter overrides.
         ctx = self._base_ctx
         if parameters:
-            updates = {k: jnp.asarray(v) for k, v in parameters.items()}
-            ctx = _pure_patch_context(ctx, updates)
+            ctx = _pure_patch_context(ctx, _run_values(parameters))
 
         # Apply the initial-state override (if any) on top of the
         # parameter patch.  We do this *after* the parameter patch so
@@ -352,11 +394,10 @@ class FastRestartSimulator:
         if initial_state is not None:
             ctx = self._apply_initial_state(ctx, initial_state)
 
-        # Emit a one-time structural-change warning if this run will
-        # force a JIT recompile.  Compute the signature *after* all
-        # context patches are applied so we compare against what the
-        # kernel actually sees.
-        self._maybe_warn_structural_change(ctx)
+        # Say whether this run compiles: the signature is taken *after*
+        # all context patches, so it is what the kernel actually sees.
+        compiled = self._note_compile(self._seen_sigs, ctx, self._why_rebuilt)
+        self._why_rebuilt = None
 
         # Drive the JIT-compiled kernel.
         sim_state = self._kernel(ctx)
@@ -376,6 +417,7 @@ class FastRestartSimulator:
             outputs=outputs,
             parameters=dict(parameters) if parameters else None,
             units=recorded_signal_units(self.recorded_signals),
+            compiled=compiled,
         )
 
     # ------------------------------------------------------------------
@@ -587,10 +629,8 @@ class FastRestartSimulator:
         """Build a Simulator + JIT kernel bundle for ``diagram``.
 
         Returns a dict with keys ``sim``, ``base_ctx``, ``opts_resolved``,
-        ``kernel``, ``recorded_signals``, ``cached_ctx_sig`` (the latter
-        is initially ``None`` and is populated on first kernel drive,
-        mirroring the structural-change-warning behaviour of the
-        ``self`` kernel).
+        ``kernel``, ``recorded_signals`` and ``seen_sigs`` (the context
+        signatures the kernel has compiled for, empty until its first run).
         """
         import jax
 
@@ -600,7 +640,7 @@ class FastRestartSimulator:
         set_backend("jax")
 
         # Context first: it builds the dependency graph _check_options reads.
-        base_ctx = diagram.create_context()
+        base_ctx = _scalars_as_arrays(diagram.create_context())
         opts = _check_options(
             diagram,
             self._user_options,
@@ -623,7 +663,7 @@ class FastRestartSimulator:
             "opts_resolved": opts,
             "kernel": _kernel,
             "recorded_signals": dict(recorded_signals),
-            "cached_ctx_sig": None,
+            "seen_sigs": set(),
         }
 
     def run_with_diagram(
@@ -698,6 +738,8 @@ class FastRestartSimulator:
                     "in this call."
                 )
             bundle = self._build_for_diagram(diagram, sigs)
+            if self._compiled_before:
+                bundle["why"] = "it is a diagram this simulator has not run (a structural edit)"
             self._diagram_kernel_cache[cache_key] = bundle
             # Hold a strong reference so ``id(diagram)`` stays valid
             # (Python may otherwise reuse the id of a GC'd object).
@@ -706,13 +748,11 @@ class FastRestartSimulator:
         # Patch the cached base context with per-run overrides.
         ctx = bundle["base_ctx"]
         if parameters:
-            updates = {k: jnp.asarray(v) for k, v in parameters.items()}
-            ctx = _pure_patch_context(ctx, updates)
+            ctx = _pure_patch_context(ctx, _run_values(parameters))
         if initial_state is not None:
             ctx = self._apply_initial_state(ctx, initial_state)
 
-        # Per-diagram structural-change warning.
-        self._maybe_warn_structural_change_for_bundle(bundle, ctx)
+        compiled = self._note_compile(bundle["seen_sigs"], ctx, bundle.pop("why", None))
 
         # Drive the cached JIT kernel.
         sim_state = bundle["kernel"](ctx)
@@ -732,30 +772,8 @@ class FastRestartSimulator:
             outputs=outputs,
             parameters=dict(parameters) if parameters else None,
             units=recorded_signal_units(bundle["recorded_signals"]),
+            compiled=compiled,
         )
-
-    def _maybe_warn_structural_change_for_bundle(
-        self, bundle: dict[str, Any], ctx
-    ) -> None:
-        """Per-diagram analogue of :meth:`_maybe_warn_structural_change`."""
-        ctx_sig = self._signature(ctx)
-        cached = bundle["cached_ctx_sig"]
-        if cached is None:
-            bundle["cached_ctx_sig"] = ctx_sig
-            return
-        if ctx_sig != cached:
-            warnings.warn(
-                "FastRestartSimulator: detected a structural change in "
-                "the context (parameter pytree or continuous-state "
-                "shape/dtype) between runs of the same cached diagram — "
-                "the JIT cache will miss and the kernel will be "
-                "recompiled, defeating the fast-restart benefit.  "
-                "Ensure parameter / initial_state values keep the same "
-                "shapes/dtypes across runs.",
-                UserWarning,
-                stacklevel=3,
-            )
-            bundle["cached_ctx_sig"] = ctx_sig
 
     # ------------------------------------------------------------------
     # Initial-state override + structural-change detection
@@ -831,41 +849,32 @@ class FastRestartSimulator:
         )
         return (str(treedef), leaf_sig)
 
-    def _maybe_warn_structural_change(self, ctx) -> None:
-        """Emit a ``UserWarning`` if this run will force a JIT recompile.
+    def _note_compile(self, seen: set, ctx, why: str | None) -> bool:
+        """Whether running the kernel on ``ctx`` compiles it, warning with
+        :class:`RecompileWarning` when it compiles again.
 
-        The kernel is JIT-compiled with ``ctx`` as its single argument,
-        so the cache key is the abstract signature (treedef + leaf
-        shapes/dtypes) of the patched context.  If that signature
-        differs from what the kernel was last driven with, JAX will
-        recompile — defeating the fast-restart benefit.
-
-        On the first invocation we just record the baseline signature
-        (no warning — the first call is expected to compile).
+        A jitted kernel compiles once per abstract signature of its
+        argument (treedef, leaf shapes, dtypes and weak types): ``seen``
+        holds the signatures it was driven with.
         """
-        ctx_sig = self._signature(ctx)
-
-        if self._cached_ctx_sig is None:
-            self._cached_ctx_sig = ctx_sig
-            return
-
-        if ctx_sig != self._cached_ctx_sig:
+        sig = self._signature(ctx)
+        if sig in seen:
+            return False
+        if seen:
+            why = why or (
+                "the shapes or dtypes of the context (its parameters or "
+                "initial state) changed"
+            )
+        seen.add(sig)
+        if why is not None:
             warnings.warn(
-                "FastRestartSimulator: detected a structural change in "
-                "the context (parameter pytree or continuous-state "
-                "shape/dtype) between runs — the JIT cache will miss "
-                "and the kernel will be recompiled, defeating the "
-                "fast-restart benefit.  Call sim.reset(diagram=...) "
-                "and rebuild with the new structure if this is "
-                "intentional, or ensure parameter / initial_state "
-                "values keep the same shapes/dtypes across runs.",
-                UserWarning,
+                f"FastRestartSimulator: this run recompiles, because {why}; "
+                "runs that change only parameter values reuse the compiled program.",
+                RecompileWarning,
                 stacklevel=3,
             )
-            # Update the cached signature so we only warn once per
-            # structural change (not on every subsequent run with the
-            # new shape).
-            self._cached_ctx_sig = ctx_sig
+        self._compiled_before = True
+        return True
 
 
 # ---------------------------------------------------------------------------

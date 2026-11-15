@@ -93,8 +93,8 @@ def _build(*faults):
 # The element each planted fault is reported at.
 PLANTED_AT = {
     "units": "err.in_1",  # the adder input whose unit disagrees
-    "types": "total",
-    "shapes": "narrow",
+    "types": "total.in_0",  # the integrator input the integer constant drives
+    "shapes": "narrow.in_0",  # the integrator input the wider constant drives
     "algebraic_loops": "echo.in_0",
     "unconnected_inputs": "idle.in_0",
     "dead_outputs": "probe.out_0",

@@ -305,7 +305,18 @@ class DiagramContextFactory(ContextFactory):
         # NOTE: Must check types only after the full graph has finished initializing in
         # order to be able to call the callbacks of ports.
         if check_types:
-            self.check_types(ctx, error_collector=error_collector)
+            from .error import DtypeMismatchError, ShapeMismatchError
+
+            collected = len(error_collector.errors) if error_collector is not None else 0
+            try:
+                self.check_types(ctx, error_collector=error_collector)
+            except (ShapeMismatchError, DtypeMismatchError) as exc:
+                _locate_mismatch(exc, self.system, ctx)
+                raise
+            if error_collector is not None:
+                for exc in error_collector.errors[collected:]:
+                    if isinstance(exc, (ShapeMismatchError, DtypeMismatchError)):
+                        _locate_mismatch(exc, self.system, ctx)
 
         port_cache = {}
         for slot, port in enumerate(self.system._sorted_output_ports()):
@@ -322,3 +333,91 @@ class DiagramContextFactory(ContextFactory):
         ctx = ctx.mark_initialized()
 
         return ctx
+
+
+def _driver(system, index):
+    """The leaf output port that drives input ``index`` of ``system``,
+    across subsystem boundaries; None if none does."""
+    from .diagram import Diagram
+
+    loc, parent = (system, index), system.parent
+    while parent is not None:
+        if loc in parent.connection_map:
+            src, k = parent.connection_map[loc]
+            while isinstance(src, Diagram):
+                src, k = src._inv_output_port_map[k]
+            return src.output_ports[k]
+        if loc in parent._input_port_map:
+            loc, parent = (parent, parent._input_port_map[loc]), parent.parent
+            continue
+        break
+    return None
+
+
+def _locate_mismatch(exc, root, context):
+    """Fill in the input port where a shape or dtype mismatch was found, and
+    trace the value upstream, through the blocks that pass it on unchanged
+    (a direct feedthrough carrying the same shape or dtype), to the output
+    port it starts at."""
+    import numpy as np
+
+    from .diagram import Diagram
+    from .error import LoopItem, ShapeMismatchError
+
+    if exc.origin is not None or not isinstance(root, Diagram) or exc.system_id is None:
+        return
+    block = next((s for s in root.leaf_systems or () if s.system_id == exc.system_id), None)
+    if block is None:
+        return
+    shape_error = isinstance(exc, ShapeMismatchError)
+    bad = exc.actual_shape if shape_error else exc.actual_dtype
+
+    def carries(value):
+        value = np.asarray(value)
+        return tuple(value.shape) == tuple(bad) if shape_error else value.dtype == bad
+
+    def value_of(port):
+        try:
+            return port.eval(context)
+        except Exception:  # an input that cannot be evaluated is not the one
+            return None
+
+    receiving = None
+    if exc.port_direction in (None, "in"):
+        candidates = (
+            [block.input_ports[exc.port_index]] if exc.port_index is not None else block.input_ports
+        )
+        receiving = next(
+            (p for p in candidates if value_of(p) is not None and carries(value_of(p))), None
+        )
+    if receiving is None:
+        return
+
+    def item(port):
+        return LoopItem(
+            name_path=port.system.name_path, ui_id_path=port.system.ui_id_path,
+            port_direction=port.direction, port_index=port.index,
+        )
+
+    path = [receiving]
+    out = _driver(block, receiving.index)
+    seen = set()
+    while out is not None and id(out) not in seen:
+        seen.add(id(out))
+        path.append(out)
+        leaf = out.system
+        passing = [
+            leaf.input_ports[u] for u, v in leaf.get_feedthrough()
+            if v == out.index and value_of(leaf.input_ports[u]) is not None
+            and carries(value_of(leaf.input_ports[u]))
+        ]
+        if not passing:
+            break
+        path.append(passing[0])
+        out = _driver(leaf, passing[0].index)
+    if len(path) < 2:
+        return
+    path.reverse()
+    exc.port_index, exc.port_direction = receiving.index, "in"
+    exc.path = [item(p) for p in path]
+    exc.origin = exc.path[0]
