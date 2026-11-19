@@ -83,6 +83,7 @@ from jaxonomy.library import (
     ReferenceSubdiagram,
     Ros2Publisher,
     Ros2Subscriber,
+    RuntimeAssurance,
     StateMachine,
     TransferFunction,
     TransferFunctionDiscrete,
@@ -142,6 +143,10 @@ class PlantExportError(Exception):
 
 class TruthTableExportError(Exception):
     """A TruthTable row output or its default output is a Python callable."""
+
+
+class RuntimeAssuranceExportError(Exception):
+    """A RuntimeAssurance's safe set is a barrier function ``h``, a callable."""
 
 
 def _derive_uuid(*path: str) -> str:
@@ -294,6 +299,12 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
         return params
     elif isinstance(block, TruthTable):
         return _truth_table_parameters(block)
+    elif isinstance(block, RuntimeAssurance) and block._h is not None:
+        raise RuntimeAssuranceExportError(
+            f"RuntimeAssurance {block.name_path_str!r} takes its safe set from a "
+            f"barrier function h, which has no document form; give the set as "
+            f"lower/upper bounds to export it"
+        )
     elif block_interface.kind_for_class(type(block)) in block_interface.PLANT_KINDS:
         # its parameters are the functions derived from these literals
         return {k: _api_parameter(v) for k, v in block.plant_arguments.items()}

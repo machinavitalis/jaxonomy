@@ -568,6 +568,10 @@ _FORBIDDEN_FIELDS = (
     "finalize_script",
 )
 
+# Fields of one kind that only code fills: a RuntimeAssurance's barrier
+# function ``h`` (the document form is the box).
+_FORBIDDEN_KIND_FIELDS = {"core.RuntimeAssurance": ("h",)}
+
 
 def _dotted_name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Name):
@@ -732,6 +736,9 @@ def _check_strict_fields(
 ):
     parameters = block_spec.parameters or {}
     forbidden = [f for f in _FORBIDDEN_FIELDS if f in parameters]
+    forbidden += [
+        f for f in _FORBIDDEN_KIND_FIELDS.get(block_spec.type, ()) if f in parameters
+    ]
     # A file name is refused when it names a file; the exporter writes an
     # empty one for a block that loads nothing (an MLP built from its seed
     # or its literal ``weights``).

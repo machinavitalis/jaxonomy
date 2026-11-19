@@ -740,6 +740,11 @@ FACTORIES = _single_kinds({
         lambda: library.RateTransition(0.2, 0.05, hold="foh", initial_state=1.0, name="blk")
     ),
     "core.Reciprocal": (lambda: library.Reciprocal(name="blk")),
+    "core.RuntimeAssurance": (
+        lambda: library.RuntimeAssurance(
+            lower=-1.0, upper=2.0, margin=0.1, hysteresis=0.2, name="blk"
+        )
+    ),
     "core.Relay": (
         lambda: library.Relay(
             on_threshold=1.0, off_threshold=0.0, on_value=1.0, off_value=0.0,

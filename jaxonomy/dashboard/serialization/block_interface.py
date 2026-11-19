@@ -697,6 +697,34 @@ def BatteryPackBlock(n_series, n_parallel, seed=0, **kwargs):
     )
 
 
+@_loads(library.RuntimeAssurance)
+def RuntimeAssuranceBlock(
+    lower=None,
+    upper=None,
+    margin=0.0,
+    hysteresis=0.1,
+    block_spec=None,
+    discrete_interval=None,
+    **kwargs,
+):
+    # The box form only: the safe set's barrier function `h` is code, which
+    # a document never carries.
+    if "h" in kwargs:
+        raise ValueError(
+            f"RuntimeAssurance {kwargs.get('name')!r}: a document gives the safe "
+            "set as the box `lower` <= x <= `upper`; a barrier function `h` is "
+            "code and has no document form"
+        )
+    kwargs = _filter_init_kwargs(library.RuntimeAssurance, kwargs)
+    return library.RuntimeAssurance(
+        lower=lower,
+        upper=upper,
+        margin=margin,
+        hysteresis=hysteresis,
+        **_convert_bools(kwargs),
+    )
+
+
 @_loads()
 def RateTransitionBlock(
     input_dt,
@@ -1550,6 +1578,7 @@ _fcn_map = MappingProxyType(
         "core.Ramp": _wrap(library.Ramp),
         "core.RandomNumber": RandomNumberBlock,
         "core.RateTransition": RateTransitionBlock,
+        "core.RuntimeAssurance": RuntimeAssuranceBlock,
         "core.RateLimiter": _wrap_discrete(library.RateLimiter),
         "core.Reciprocal": _wrap(library.Reciprocal),
         # "core.ReferenceSubmodel": implemented in model_interface.py
