@@ -941,6 +941,7 @@ def fit_table_1d(
     weights=None,
     smoothness: float = 0.0,
     rcond: float | None = None,
+    monotone=None,
 ):
     """Fit table values ``yp`` at the fixed grid ``xp`` to ``(x_data, y_data)``.
 
@@ -971,11 +972,18 @@ def fit_table_1d(
             coarse data.  Acts as a soft prior toward linear table
             shapes.
         rcond: Forwarded to :func:`jnp.linalg.lstsq`.
+        monotone: ``None``, ``"increasing"`` or ``"decreasing"``: the
+            table is constrained to be non-decreasing (non-increasing)
+            along the breakpoints, every step ``yp[i+1] - yp[i]`` of that
+            sign exactly, and is the least-squares table among those that
+            are (same convention as ``fit_table_2d``'s per-axis
+            ``monotone``). Solved by SciPy's bounded least squares; the
+            result is not traced by JAX and ``rcond`` is not used.
 
     Returns:
         ``yp`` of shape ``(len(xp),)`` — the optimal table values.
         Differentiable through ``y_data`` (and through ``x_data`` modulo
-        the discrete bucket index).
+        the discrete bucket index), unless ``monotone`` is given.
 
     Honest fallback (``T-124-followup-regularization``): on very coarse
     grids with regions of zero data coverage the design matrix is
@@ -997,6 +1005,10 @@ def fit_table_1d(
     if smoothness < 0:
         raise ValueError(
             f"fit_table_1d: smoothness must be >= 0, got {smoothness}"
+        )
+    if monotone not in (None, "increasing", "decreasing"):
+        raise ValueError(
+            f"fit_table_1d: monotone must be None, 'increasing' or 'decreasing'; got {monotone!r}"
         )
 
     A = _build_linear_design(xp, x_data)
@@ -1026,8 +1038,36 @@ def fit_table_1d(
         A = jnp.concatenate([A, jnp.sqrt(smoothness) * D], axis=0)
         b = jnp.concatenate([b, jnp.zeros(n - 1, dtype=b.dtype)], axis=0)
 
+    if monotone is not None:
+        return _monotone_lstsq_1d(A, b, monotone)
     yp, *_ = jnp.linalg.lstsq(A, b, rcond=rcond)
     return yp
+
+
+def _monotone_lstsq_1d(A, b, monotone):
+    """``min ||A yp - b||`` over tables ``yp`` whose every step has the sign
+    ``monotone`` asks for.
+
+    ``yp = cumsum(d)``: the first value free, every later step bounded at
+    zero, so a bounded least squares solves it exactly; the cumulative sum
+    of same-signed steps keeps every step's sign in floating point.
+    """
+    import numpy as _np
+    from scipy.optimize import lsq_linear
+
+    sign = 1.0 if monotone == "increasing" else -1.0
+    A_np = _np.asarray(A, dtype=_np.float64)
+    n = A_np.shape[1]
+    lower = _np.full(n, -_np.inf)
+    upper = _np.full(n, _np.inf)
+    (lower if sign > 0 else upper)[1:] = 0.0
+    res = lsq_linear(
+        A_np @ _np.tril(_np.ones((n, n))), _np.asarray(b, dtype=_np.float64),
+        bounds=(lower, upper), method="bvls",
+    )
+    steps = res.x.copy()
+    steps[1:] = sign * _np.maximum(sign * steps[1:], 0.0)
+    return jnp.asarray(_np.cumsum(steps), dtype=A.dtype)
 
 
 __all__ = [

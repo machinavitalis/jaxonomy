@@ -45,6 +45,7 @@ def fit_lookup_table_1d(
     weights=None,
     smoothness: float = 0.0,
     name: str | None = None,
+    monotone=None,
     **block_kwargs,
 ):
     """Fit a 1-D lookup table to data and return a ``LookupTable1d`` block.
@@ -64,6 +65,9 @@ def fit_lookup_table_1d(
         smoothness: Non-negative discrete first-difference penalty.
             Use small values (1e-3 .. 1.0) on noisy / sparse data.
         name: Optional block name, forwarded to ``LookupTable1d``.
+        monotone: ``None``, ``"increasing"`` or ``"decreasing"``: the
+            table's shape constraint along the breakpoints, as for
+            :func:`jaxonomy.library.lookup_table.fit_table_1d`.
         **block_kwargs: Additional kwargs forwarded to the
             ``LookupTable1d`` constructor (e.g. ``dtype=``).
 
@@ -77,6 +81,7 @@ def fit_lookup_table_1d(
         y_data,
         weights=weights,
         smoothness=smoothness,
+        monotone=monotone,
     )
     # Lazy import: the block layer pulls in the rest of the library and
     # we don't want a fitting helper to drag that in at module-load
