@@ -90,7 +90,11 @@ class Demultiplexer(LeafSystem):
                 prerequisites_of_calc=[self.input_ports[0].ticket],
             )
 
-        for i in npa.arange(n_out):
+        # A Python int index lowers to a static slice. An array index would be
+        # a runtime dynamic slice (a gather under jacfwd) that XLA cannot fold,
+        # and XLA:CPU (jaxlib 0.9) can fail to compile a fusion holding both
+        # JAX's `dynamic_slice.N` and its own `dynamic-slice.N`.
+        for i in range(n_out):
             _declare_output(i)
 
 

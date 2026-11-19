@@ -13,6 +13,9 @@ In the future, this is also where buses should be tested.
 import pytest
 import numpy as np
 
+import jax
+import jax.numpy as jnp
+
 import jaxonomy
 from jaxonomy import library
 
@@ -165,6 +168,29 @@ class TestDemux:
         for i in range(3):
             assert np.allclose(y[i], u[i])
             assert y[i].dtype == dtype
+
+    def test_outputs_are_static_slices(self):
+        """Each output reads its component at a fixed index, so neither the
+        outputs nor their Jacobian carry a dynamic slice or a gather: XLA sees
+        literal slices it can fold."""
+        demux = library.Demultiplexer(3)
+        source = library.Constant(np.zeros(3))
+        builder = jaxonomy.DiagramBuilder()
+        builder.add(demux, source)
+        builder.connect(source.output_ports[0], demux.input_ports[0])
+        ctx = builder.build().create_context()
+
+        def outputs(u):
+            leaf = ctx[source.system_id].with_parameter("value", u)
+            c = ctx.with_subcontext(source.system_id, leaf)
+            return jnp.stack([port.eval(c) for port in demux.output_ports])
+
+        u = jnp.array([1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(outputs(u), u)
+        np.testing.assert_array_equal(jax.jacfwd(outputs)(u), np.eye(3))
+        for f in (outputs, jax.jacfwd(outputs)):
+            jaxpr = str(jax.make_jaxpr(f)(u))
+            assert "dynamic_slice" not in jaxpr and "gather" not in jaxpr, jaxpr
 
 
 if __name__ == "__main__":
