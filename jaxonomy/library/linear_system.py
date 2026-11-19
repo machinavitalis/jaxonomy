@@ -1585,6 +1585,15 @@ class LTISystemDiscrete(LTISystemBase):
     def __init__(self, A, B, C, D, dt, initialize_states=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
 
+        # A model document gives `dt` as a 0-d array, which python-control's
+        # `ss` (built when the simulator describes the timed events) refuses
+        # as a time base: a concrete scalar period is held as a float.
+        if (
+            isinstance(dt, (np.ndarray, np.generic, jax.Array))
+            and not isinstance(dt, jax.core.Tracer)
+            and np.ndim(dt) == 0
+        ):
+            dt = float(dt)
         self.dt = dt
         self.declare_periodic_update(
             self._update,

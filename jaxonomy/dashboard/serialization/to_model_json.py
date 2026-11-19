@@ -299,10 +299,14 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     ):
         num = str(block.parameters["num"])
         den = str(block.parameters["den"])
-        return {
+        params = {
             "numerator_coefficients": Parameter(value=num),
             "denominator_coefficients": Parameter(value=den),
         }
+        if isinstance(block, TransferFunctionDiscrete):
+            # its period is not a declared parameter
+            params["dt"] = _api_parameter(block.dt)
+        return params
 
     all_parameters = {**block.dynamic_parameters, **block.static_parameters}
 

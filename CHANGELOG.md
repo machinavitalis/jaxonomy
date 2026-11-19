@@ -215,6 +215,7 @@ Pure internal refactors live in commits, not here.
 - **`Diagram.check_no_algebraic_loops` runs before `create_context`**, on a diagram fresh from its builder.
 - **A nonlinear Kalman filter's plant takes the input the filter is given** (`ExtendedKalmanFilter.for_continuous_plant`, `UnscentedKalmanFilter.for_continuous_plant`): the plant's input was sized by the process noise `Q`, so a plant built from blocks whose input is smaller than its noise (one current, two noise channels) failed with a shape mismatch; it is now evaluated at the input's own shape.
 - **A `RandomNumber` keeps its period through a model document**: it was written without its `dt` and loaded at the document's default sample time, drawing at another rate than the one it was built with.
+- **A discrete transfer function from a model document runs** (`TransferFunctionDiscrete`, `LTISystemDiscrete`): a sample time given as a 0-d array, the loader's form, made python-control refuse the time base when the simulator described its events, so every run failed before its first step; a scalar period is now held as a float. The exporter also writes the transfer function's `dt`, which a document lost, so it loaded at the document's default sample time.
 
 ## [3.5.0] - 2026-10-27
 
