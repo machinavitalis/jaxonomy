@@ -64,6 +64,7 @@ from .zero_crossing_handler import (
 from .results_recorder import (
     FixedResultsGrid,
     ResultsRecorder,
+    RecordingCutWarning,
     fixed_results_grid_spec,
 )
 from .early_stop import EventStats, diagnose_quietly, report_early_stop, stop_facts
@@ -888,7 +889,40 @@ def _check_options(
         enable_tracing=enable_tracing,
         buffer_length=buffer_length,
         _explicit_max_major_steps=explicit_max_major_steps,
+        _tick_ring_rows=_tick_ring_rows(options, recorded_signals, t_span, buffer_length),
     )
+
+
+def _tick_ring_rows(options, recorded_signals, t_span, buffer_length):
+    """``((name, rows), ...)`` for each signal recorded once per tick whose
+    ticks in ``t_span`` outnumber ``buffer_length``; ``None`` if there is none
+    or the span is not known before the run (traced)."""
+    if not (
+        options.per_signal_timestamps
+        and getattr(options, "per_signal_timestamps_mode", "auto") == "ticks"
+        and recorded_signals
+    ):
+        return None
+    try:
+        t0, tf = float(t_span[0]), float(t_span[1])
+    except (TypeError, jax.errors.ConcretizationTypeError):
+        return None
+    import math
+
+    rows = {}
+    cadence = ResultsRecorder.classify_signal_cadence(
+        recorded_signals, once_per_tick=True
+    )
+    for name, cls in cadence.items():
+        if not cls.get("once_per_tick"):
+            continue
+        period, offset = cls["period"], cls["offset"]
+        first = max(0, math.ceil((t0 - offset) / period - 1e-9))
+        last = math.floor((tf - offset) / period + 1e-9)
+        n = last - first + 2  # both ends, and one to spare
+        if n > buffer_length:
+            rows[name] = n
+    return tuple(sorted(rows.items())) or None
 
 
 def _apply_results_options(
@@ -1376,6 +1410,7 @@ def simulate(
 
     sever_prev = _event._SEVER_DISCRETE_COTANGENTS[0]
     _event._SEVER_DISCRETE_COTANGENTS[0] = bool(options.enable_autodiff)
+    _per_signal_cuts = {}
     try:
         system.cache_enabled = True
         # The system the kernel was traced for; another one only for a shared
@@ -1420,6 +1455,7 @@ def simulate(
             )
             if finalize_per_signal is not None:
                 per_signal_finalized = finalize_per_signal()
+                _per_signal_cuts = _inner_results.per_signal_cuts()
             if per_signal_finalized is not None:
                 _global_t, per_outputs, per_times = per_signal_finalized
                 # Keep ``time`` as the legacy global vector (some
@@ -1462,6 +1498,24 @@ def simulate(
     _bdf_cond_monitor = getattr(sim, "_bdf_cond_monitor", None)
     if _bdf_cond_monitor is not None:
         _bdf_cond_monitor.maybe_warn()
+
+    # A per-signal ring that filled keeps its first rows: say which signal was
+    # cut and where, never a silent cut.
+    if _per_signal_cuts:
+        listed = "; ".join(
+            f"'{name}' kept {kept} of {rows} rows, up to t = {t_last:g}"
+            for name, (kept, rows, t_last) in sorted(_per_signal_cuts.items())
+        )
+        most = max(rows for _, rows, _ in _per_signal_cuts.values())
+        warnings.warn(
+            f"jaxonomy.simulate: a per-signal recording was cut at the end of "
+            f"its buffer ({listed}; the run ends at t = {float(t_span[1]):g}). "
+            f"Each signal is recorded from t0 up to the time named. Set "
+            f"SimulatorOptions(buffer_length={most}) or larger to keep every "
+            f"row.",
+            RecordingCutWarning,
+            stacklevel=2,
+        )
 
     # Post-run early-stop report: a solver that gave up, a state that went
     # non-finite, a major-step budget that ran out, or a switching frozen or
@@ -2274,6 +2328,9 @@ class Simulator:
                     options.recorded_signals, once_per_tick=psts_mode == "ticks"
                 )
             )
+            for name, rows in getattr(options, "_tick_ring_rows", None) or ():
+                if name in per_signal_buffers_classifications:
+                    per_signal_buffers_classifications[name]["rows"] = rows
 
         # T-012a-followup: thread record_solver_states through to the
         # recorder so the JaxResultsData allocates a per-step interpolant

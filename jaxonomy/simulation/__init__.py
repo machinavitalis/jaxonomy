@@ -35,6 +35,7 @@ from .dae_drift import (
 )
 from .errors import SimulationError
 from .early_stop import EarlyStop, EarlyStopWarning, EventBurst
+from .results_recorder import RecordingCutWarning
 from .event_gradient import (
     event_time_gradient,
     event_time_jacobian,
@@ -98,6 +99,7 @@ __all__ = [
     "derive_block_seed",
     "EarlyStop",
     "EarlyStopWarning",
+    "RecordingCutWarning",
     "estimate_batch_cost",
     "estimate_max_major_steps",
     "EventBurst",

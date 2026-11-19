@@ -17,6 +17,12 @@ if TYPE_CHECKING:
     from ..backend.typing import Array
 
 
+class RecordingCutWarning(UserWarning):
+    """A signal recorded in its own buffer (``per_signal_timestamps``) had
+    more rows than the buffer holds: ``simulate`` names each one, the rows it
+    kept and the time of the last, and the ``buffer_length`` that keeps all."""
+
+
 def maybe_warn_recording_truncation(
     results_data,
     options_buffer_length: int | None,

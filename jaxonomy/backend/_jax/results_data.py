@@ -182,9 +182,15 @@ def _make_empty_solution(
 
         per_signal_buffers = {}
         for key, value_buf in signals.items():
-            once = per_signal_classifications.get(key, {}).get("once_per_tick")
+            cls = per_signal_classifications.get(key, {})
+            once = cls.get("once_per_tick")
+            # A signal recorded once per tick has a ring for every tick of
+            # the run (``rows``, from its span) when they outnumber the buffer.
+            rows = max(buffer_length, int(cls.get("rows", 0)))
+            if rows != buffer_length:
+                value_buf = jnp.zeros((rows, *value_buf.shape[1:]), value_buf.dtype)
             per_signal_buffers[key] = PerSignalBuffer(
-                times=jnp.full((buffer_length,), jnp.inf),
+                times=jnp.full((rows,), jnp.inf),
                 values=value_buf,
                 valid_count=jnp.int32(0),
                 last_tick=jnp.asarray(-1, dtype=IntegerTime.dtype) if once else None,
@@ -666,24 +672,23 @@ class JaxResultsData(AbstractResultsData):
                     tick, row_time = _latest_tick(cls, t)
                     fired = tick > last_tick
                     last_tick = jnp.where(fired, tick, last_tick)
-                # Where to write: the current valid_count.
+                # Where to write: the current valid_count. A full ring keeps
+                # its first rows and goes on counting the ones it drops, so
+                # ``simulate`` can say which signal was cut and where.
                 write_idx = buf.valid_count
                 new_t = jnp.where(
                     fired,
-                    buf.times.at[write_idx].set(row_time),
+                    buf.times.at[write_idx].set(row_time, mode="drop"),
                     buf.times,
                 )
                 new_v = jnp.where(
                     fired,
-                    buf.values.at[write_idx].set(y[key]),
+                    buf.values.at[write_idx].set(y[key], mode="drop"),
                     buf.values,
                 )
                 new_count = buf.valid_count + jnp.where(
                     fired, jnp.int32(1), jnp.int32(0),
                 )
-                # Saturate at buffer length to mirror the legacy
-                # silent-overflow semantics.
-                new_count = jnp.minimum(new_count, jnp.int32(self.buffer_length))
                 new_per_signal[key] = PerSignalBuffer(
                     times=new_t,
                     values=new_v,
@@ -776,6 +781,18 @@ class JaxResultsData(AbstractResultsData):
         if self.per_signal_buffers is None:
             return None
         return _trim_per_signal(self)
+
+    def per_signal_cuts(self) -> dict[str, tuple[int, int, float]]:
+        """Each per-signal ring that filled: ``{name: (kept, rows, t_last)}``,
+        the rows it kept, the rows the run gave it and the time of the last
+        one kept. Empty when every ring held its signal."""
+        cuts = {}
+        for key, buf in (self.per_signal_buffers or {}).items():
+            rows = int(np.asarray(buf.valid_count))
+            kept = int(np.asarray(buf.times).shape[0])
+            if rows > kept:
+                cuts[key] = (kept, rows, float(np.asarray(buf.times)[kept - 1]))
+        return cuts
 
     @classmethod
     def _scan(cls, *args, **kwargs):

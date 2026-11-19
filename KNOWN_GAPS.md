@@ -624,9 +624,12 @@ Each entry has the same shape:
 - **What doesn't**: `simulate` on the JAX backend only (the NumPy backend
   falls back to the `"auto"` trim; `simulate_batch` and
   `simulate_distributed` ignore the per-signal options); other signals
-  are recorded every step; each ring is `buffer_length` long and keeps
-  its first entries when full; an unknown mode name behaves as `"auto"`
-- **Workaround**: size `buffer_length` for the longest signal
+  are recorded every step; a signal recorded every step keeps its first
+  `buffer_length` rows (named in a `RecordingCutWarning`), and so does a
+  ticked signal when the run's end time is traced; an unknown mode name
+  behaves as `"auto"`
+- **Workaround**: size `buffer_length` for the longest signal recorded every
+  step (the warning gives the length)
 
 ### Units — scope
 

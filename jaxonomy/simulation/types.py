@@ -677,6 +677,11 @@ class SimulatorOptions:
     _fixed_results_grid: tuple | None = dataclasses.field(
         default=None, repr=False
     )
+    # Internal: ``((name, rows), ...)`` for each signal recorded once per tick
+    # (``per_signal_timestamps_mode="ticks"``) whose ticks over the run's span
+    # outnumber ``buffer_length``: its ring is sized to hold every one. Set by
+    # ``simulate`` from ``t_span``, so the compiled-kernel cache keys on it.
+    _tick_ring_rows: tuple | None = dataclasses.field(default=None, repr=False)
 
     def __post_init__(self):
         # T-A3 follow-up: reconcile the ``max_major_step_size`` alias with
@@ -912,9 +917,12 @@ class SimulationResults(NamedTuple):
         with a ``period`` (a discrete filter's outputs, a ``ZeroOrderHold``)
         is recorded once per tick, after its update, at the tick's own time,
         and this is its tick times; other signals are recorded at every
-        step. Each signal's record holds at most ``buffer_length`` entries
-        and keeps its first ones when full: size ``buffer_length`` for the
-        signal with the most rows (``T / dt + 1`` for a sampled one).
+        step. A signal recorded once per tick holds every tick of the run
+        (when its end time is known before the run); a signal recorded at
+        every step holds at most ``buffer_length`` rows and keeps its first
+        ones when full, which ``simulate`` reports in a
+        ``RecordingCutWarning`` naming the signal and the time of its last
+        row.
         """
         if self.per_signal_times is not None and signal in self.per_signal_times:
             return self.per_signal_times[signal]
