@@ -27,6 +27,19 @@ else:
 _MLP_BUILDERS = {}
 
 
+def _io_size(value, label, name):
+    """An input or output size as ``eqx.nn.MLP`` takes it: a whole number, or ``"scalar"``."""
+    if isinstance(value, str) and value == "scalar":
+        return "scalar"
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'MLP block {name!r}: {label} must be a whole number or "scalar", '
+            f"got {value!r}."
+        ) from None
+
+
 def _mlp_builder(in_size, out_size, width_size, depth, activation_str,
                  final_activation_str, use_bias, use_final_bias, match_activation):
     """Jitted ``key -> eqx.nn.MLP`` for one architecture, built once per process."""
@@ -116,10 +129,14 @@ class MLP(FeedthroughBlock):
         (0) The output of the MLP.
 
     Parameters:
-        in_size (int):
-            The dimension of the input to the MLP.
-        out_size (int):
-            The dimension of the output of the MLP.
+        in_size (int or "scalar"):
+            The dimension of the input to the MLP, or ``"scalar"`` (equinox's
+            spelling) for a scalar, shape ``()``, input.
+        out_size (int or "scalar"):
+            The dimension of the output of the MLP, or ``"scalar"`` for a
+            scalar, shape ``()``, output that feeds a scalar input directly.
+            A ``"scalar"`` size has the parameters of size 1 (same count,
+            same ``weights`` layout, same draw from ``seed``).
         width_size (int):
             The width of every hidden layers of the MLP.
         depth (int):
@@ -246,8 +263,8 @@ class MLP(FeedthroughBlock):
             raise ValueError("Must specify in_size, out_size, width_size, and depth.")
         else:
             # Cast to int for safety
-            in_size = int(in_size)
-            out_size = int(out_size)
+            in_size = _io_size(in_size, "in_size", self.name)
+            out_size = _io_size(out_size, "out_size", self.name)
             width_size = int(width_size)
             depth = int(depth)
 
