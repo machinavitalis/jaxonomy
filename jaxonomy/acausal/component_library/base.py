@@ -413,6 +413,9 @@ class Eqn:
 
     def __init__(self, e, kind=None, node_id=None):
         self.e = e
+        # As declared: compiling rewrites `e` in place (aliases substituted,
+        # an identity reduced to True); ComponentBase.check_units reads this.
+        self.declared = e
         self.kind = kind
         self.node_id = node_id  #
 

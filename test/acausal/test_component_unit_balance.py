@@ -49,3 +49,45 @@ def test_a_wrong_term_fails_with_that_term_named():
     assert bad.expected == (1, 2, -3, -1, 0, 0, 0)     # volts
     assert bad.units == (1, 2, -4, -1, 0, 0, 0)        # volts per second
     assert "the term" in str(bad) and bad.term in str(bad)
+
+
+def _network(wrong_term):
+    """The actuator driven by a voltage source, its flange on a spring to a
+    wall; returns the components and the network's compiler."""
+    from jaxonomy.acausal import AcausalCompiler, AcausalDiagram
+    from jaxonomy.acausal import electrical as elec
+    from jaxonomy.acausal import translational as trans
+
+    ev = EqnEnv()
+    ad = AcausalDiagram()
+    actuator = LinearActuator(ev, wrong_term=wrong_term)
+    source = elec.VoltageSource(ev, name="source", v=1.0)
+    ground = elec.Ground(ev, name="ground")
+    spring = trans.Spring(ev, name="spring", K=1.0)
+    wall = trans.FixedPosition(ev, name="wall")
+    ad.connect(source, "p", actuator, "pos")
+    ad.connect(source, "n", actuator, "neg")
+    ad.connect(source, "n", ground, "p")
+    ad.connect(actuator, "flange", spring, "flange_a")
+    ad.connect(spring, "flange_b", wall, "flange")
+    return (actuator, source, ground, spring, wall), AcausalCompiler(ev, ad)
+
+
+@pytest.mark.parametrize("wrong_term", [False, True])
+def test_a_network_s_components_are_checked_before_and_after_compiling(wrong_term):
+    """Compiling rewrites the components' equations in place (aliases
+    substituted, some reduced to True); the check reads the equations as
+    declared, so it gives the same answer after compiling as before."""
+    components, compiler = _network(wrong_term)
+    before = [c.check_units() for c in components]
+    compiler()
+    assert any(eqn.e is sp.true for c in components for eqn in c.eqs)
+    after = [c.check_units() for c in components]
+    assert after == before
+    if not wrong_term:
+        assert after == [()] * len(components)
+    else:
+        (bad,) = after[0]
+        assert "actuator_flange_a" in bad.term and "actuator_K" in bad.term
+        assert bad.expected == (1, 2, -3, -1, 0, 0, 0)
+        assert after[1:] == [()] * (len(components) - 1)

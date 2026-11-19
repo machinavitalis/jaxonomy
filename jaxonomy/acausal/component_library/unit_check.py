@@ -136,7 +136,7 @@ def check_component_units(component) -> tuple:
     t = None
     found = []
     for eqn in component.eqs:
-        eq = eqn.e
+        eq = eqn.declared
         terms = [*sp.Add.make_args(eq.lhs), *sp.Add.make_args(eq.rhs)]
         dims = []
         for term in terms:

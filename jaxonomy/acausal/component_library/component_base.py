@@ -831,6 +831,9 @@ class ComponentBase(metaclass=AcausalBlockMeta):
         checked. A number is dimensionless; the argument of a function
         (``sin``, ``exp``) must be dimensionless, and so is its value.
 
+        The equations are checked as declared, so the answer is the same
+        after the network is compiled, which rewrites them in place.
+
         Returns:
             A :class:`UnitImbalance` for each term whose dimension differs
             from the equation's (the dimension most of its terms share);
