@@ -124,7 +124,9 @@ class ZeroCrossingHandler:
         """
         return self.system.handle_zero_crossings(events, context)
 
-    def localize(self, solver_state, context_tf, zc_events, int_t0, int_t1):
+    def localize(
+        self, solver_state, context_tf, zc_events, int_t0, int_t1, bracket=False
+    ):
         """Localize zero-crossing events via bisection search.
 
         Uses the ODE solver's dense interpolant to narrow down the time interval
@@ -136,9 +138,12 @@ class ZeroCrossingHandler:
             zc_events: EventCollection with triggered flags set.
             int_t0: Integer time at the start of the interval.
             int_t1: Integer time at the end of the interval.
+            bracket: Also return the integer time of the bracket's left end,
+                the last instant found before the crossing.
 
         Returns:
-            tuple: (context_at_zc, updated_zc_events) after bisection.
+            tuple: (context_at_zc, updated_zc_events) after bisection, and
+            the bracket's left end when ``bracket`` is set.
         """
         _body_fun = partial(_bisection_step_fun, solver_state)
         carry = GuardIsolationData(int_t0, int_t1, zc_events, context_tf)
@@ -161,6 +166,8 @@ class ZeroCrossingHandler:
             _, search_data = backend.while_loop(_cond, _body, (bounds[0], carry))
         else:
             search_data = backend.fori_loop(*bounds, _body_fun, carry)
+        if bracket:
+            return search_data.context, search_data.guards, search_data.zc_before_time
         return search_data.context, search_data.guards
 
     def localize_in_time(self, context_tf, zc_events, int_t0, int_t1):

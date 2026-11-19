@@ -203,11 +203,15 @@ class DeadZone(FeedthroughBlock):
             and not self.has_zero_crossing_events
             and (self.output_ports[0])
         ):
+            # The shifted output is continuous at the band's edges; the
+            # legacy one jumps there.
             self.declare_zero_crossing(
-                self._lower_limit_event_value, direction="crosses_zero"
+                self._lower_limit_event_value, direction="crosses_zero",
+                continuous=self.output_shifted,
             )
             self.declare_zero_crossing(
-                self._upper_limit_event_value, direction="crosses_zero"
+                self._upper_limit_event_value, direction="crosses_zero",
+                continuous=self.output_shifted,
             )
 
         return super().initialize_static_data(context)
@@ -861,11 +865,13 @@ class Saturate(LeafSystem):
                 self._lower_limit_event_value,
                 direction="positive_then_non_positive",
                 name="llim",
+                continuous=True,
             )
             self.declare_zero_crossing(
                 self._upper_limit_event_value,
                 direction="negative_then_non_negative",
                 name="ulim",
+                continuous=True,
             )
 
         return super().initialize_static_data(context)

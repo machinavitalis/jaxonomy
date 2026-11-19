@@ -56,6 +56,7 @@ from .errors import remap_simulation_errors
 from .seeding import apply_seed, check_job_seed, find_random_blocks, require_seeded
 from .timing import CallClock
 from .zero_crossing_handler import (
+    _is_zc_event,
     ZeroCrossingHandler,
     guard_interval_start,
     guard_interval_end,
@@ -2649,6 +2650,67 @@ class Simulator:
                 f=_func(solver_state.y, solver_state.t).astype(solver_state.f.dtype),
             )
 
+        # Only an event that may mark a jump (``ZeroCrossingEvent.marks_jump``)
+        # needs the state at its crossing stepped to; the others keep the
+        # crossing step's dense output, and compile no second solver step.
+        restep_at_crossings = any(
+            getattr(event, "marks_jump", False)
+            for event in jax.tree_util.tree_leaves(
+                self.system.zero_crossing_events, is_leaf=_is_zc_event
+            )
+        )
+
+        def _state_at_crossing(step_state, context_t0, context_zc, int_before):
+            # The step that crossed an event evaluated the right-hand side on
+            # both sides of it, so where the right-hand side jumps there (a
+            # switch driven by a comparison) its dense output is not the
+            # trajectory before the crossing. The crossing is found on that
+            # output, but its state is taken from steps that start where this
+            # one did and end at the last instant before the crossing, which
+            # evaluate the right-hand side on the near side only; a jump the
+            # tolerances absorb over the step keeps the dense output, so a
+            # smooth crossing (an impact) is unchanged.
+            t_before = IntegerTime.as_decimal(int_before)
+            t_dtype = npa.result_type(step_state.t)
+            t_before = npa.asarray(t_before, dtype=t_dtype)
+            t_after = npa.asarray(context_zc.time, dtype=t_dtype)
+            y_before = step_state.ravel(step_state.eval_interpolant(t_before))
+            y_after = step_state.ravel(step_state.eval_interpolant(t_after))
+            f_after, f_before = _func(y_after, t_after), _func(y_before, t_before)
+            jump = npa.abs(f_after - f_before)
+            h = step_state.t - context_t0.time
+            scale = solver.atol + solver.rtol * npa.abs(y_after)
+            # A jump: more than a smooth right-hand side moves in one tick (a
+            # millionth of itself), and more than the tolerances absorb over
+            # the step.
+            jumped = (jump > 1e-6 * (npa.abs(f_after) + npa.abs(f_before))) & (
+                h * jump > scale
+            )
+            redo = npa.any(jumped) & (t_before > context_t0.time)
+
+            def _restep(_):
+                start = solver.initialize(context_t0, dt=t_before - context_t0.time)
+
+                def _cond(s):
+                    failed = npa.asarray(getattr(s, "failed", False), dtype=bool)
+                    return (s.t < t_before) & ~failed
+
+                end = backend.while_loop(
+                    _cond, lambda s: solver.step(_func, t_before, s), start
+                )
+                return end.y.astype(y_after.dtype)
+
+            def _located(_):
+                # The state the bisection located, unchanged.
+                return context_zc.continuous_state
+
+            def _stepped(_):
+                return step_state.unravel(_restep(None))
+
+            return context_zc.with_continuous_state(
+                backend.cond(redo, _stepped, _located, None)
+            )
+
         def _localize_zc_minor(
             solver_state, context_t0, context_tf, zc_events, results_data
         ):
@@ -2662,9 +2724,13 @@ class Simulator:
                 npa.round(context_t0.time * IntegerTime.inv_time_scale),
                 dtype=IntegerTime.dtype,
             )
-            context_tf, zc_events = self.zc_handler.localize(
-                solver_state, context_tf, zc_events, int_t0, int_t1
+            context_tf, zc_events, int_before = self.zc_handler.localize(
+                solver_state, context_tf, zc_events, int_t0, int_t1, bracket=True
             )
+            if restep_at_crossings:
+                context_tf = _state_at_crossing(
+                    solver_state, context_t0, context_tf, int_before
+                )
 
             # record results sample for the ZC having 'occurred'
             minor_step_end_time = IntegerTime.as_decimal(int_t1)

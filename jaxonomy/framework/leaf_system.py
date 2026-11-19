@@ -1553,6 +1553,7 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
         enable_tracing: bool = None,
         zeno_tolerance: float | None = None,
         grad_guard: Callable = None,
+        continuous: bool = False,
     ):
         """Declare an event triggered by a zero-crossing of a guard function.
 
@@ -1603,6 +1604,14 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
                 The name of the event. Defaults to None.
             enable_tracing (bool, optional):
                 If True, enable tracing for this event. Defaults to None.
+            continuous (bool, optional):
+                For an event with no reset map and no mode change, which only
+                stops the solver at the crossing: True when the block's output
+                is continuous there (a saturation's kink). Otherwise such an
+                event is taken to mark a jump (a comparison's), and the state
+                at the crossing comes from steps that end just before it, not
+                from the dense output of the step that crossed it. Defaults to
+                False.
 
         Notes:
             By default the system state does not have a "mode" component, so in
@@ -1680,6 +1689,10 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
             event_data=ZeroCrossingEventData(active=True, triggered=False),
             enable_tracing=enable_tracing,
             active_mode=start_mode,
+            marks_jump=(
+                reset_map is None and start_mode is None and end_mode is None
+                and not terminal and not continuous
+            ),
         )
 
         event_index = len(self._zero_crossing_events)

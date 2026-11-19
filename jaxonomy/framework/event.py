@@ -187,7 +187,6 @@ class IntegerTime:
         return 2 * cls.time_scale + 16 * eps * npa.abs(time)
 
 
-
 @dataclasses.dataclass(frozen=True)
 class EventData:
     active: bool
@@ -471,6 +470,12 @@ class ZeroCrossingEvent(Event):
     # leaf system.
     active_mode: int = None
 
+    # Whether the crossing may mark a jump of a block's output that the
+    # right-hand side reads (an event that only stops the solver there, on a
+    # comparison, a quantizer): the simulator then takes the state at the
+    # crossing from steps that end just before it (``declare_zero_crossing``).
+    marks_jump: bool = False
+
     def __post_init__(self, reset_map):  # pylint: disable=arguments-differ
         if self.callback is None:
             self.callback = reset_map
@@ -530,6 +535,7 @@ class ZeroCrossingEvent(Event):
             self.enable_tracing,
             self.active_mode,
             self.grad_guard,
+            self.marks_jump,
         )
         return children, aux_data
 
@@ -547,6 +553,7 @@ class ZeroCrossingEvent(Event):
             enable_tracing,
             active_mode,
             grad_guard,
+            marks_jump,
         ) = aux_data
         return cls(
             system_id=system_id,
@@ -560,6 +567,7 @@ class ZeroCrossingEvent(Event):
             passthrough=passthrough,
             enable_tracing=enable_tracing,
             active_mode=active_mode,
+            marks_jump=marks_jump,
         )
 
 

@@ -170,13 +170,16 @@ Each entry has the same shape:
 
 ### Discontinuities — what a step sees at an edge
 
-- **Area**: `simulate` with a timed event or a zero crossing where the
+- **Area**: `simulate` with a zero crossing or a timed event where the
   right-hand side jumps
 - **Status**: partial
-- **What works**: on an ODE the step that ends at a timed event reads the
+- **What works**: the state at a crossing marked as a jump (an event with
+  no reset that only stops the solver, `ZeroCrossingEvent.marks_jump`) is
+  stepped to; on an ODE the step that ends at a timed event reads the
   right-hand side before it; Dopri5 takes its first stage again after a
   discrete update; `Step` and `Pulse` read an edge at its event as reached
-  (`test/simulation/test_held_state_at_an_enable_edge.py`)
+  (`test/simulation/test_state_at_a_located_switch.py`,
+  `test/simulation/test_held_state_at_an_enable_edge.py`)
 - **What doesn't**: a model with a mass matrix reads the right-hand side
   at the event, as nothing solves its algebraic variables again after the
   update (`dae_reproject_after_events` does), so its last step before an
@@ -188,9 +191,10 @@ Each entry has the same shape:
   history before it, so its error control meets the tolerance only by
   taking smaller steps, and can end above it (an integrator of a
   zero-order hold: 7.9e-7 at 1 s against a 4.6e-7 tolerance, Dopri5 exact);
-  the state at a located zero crossing comes from the dense output of the
-  step that crossed it, which, where the right-hand side jumps there (a
-  comparison feeding an integrator), mixes both sides of the jump
+  a guard on the state whose crossing changes the right-hand side is
+  located on the crossing step's dense output, so its time is as accurate
+  as that output; an event declared without a reset at a kink compiles the
+  extra steps unless it says `continuous=True`
 - **Workaround**: on a sampled-data model under BDF, a tighter `rtol` or a
   `max_minor_step_size` at the sample period
 

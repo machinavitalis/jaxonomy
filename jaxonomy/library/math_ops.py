@@ -95,7 +95,10 @@ class Abs(FeedthroughBlock):
         # through a discontinuity. For efficiency, only do this if the output is
         # fed to an ODE.
         if not self.has_zero_crossing_events and is_discontinuity(self.output_ports[0]):
-            self.declare_zero_crossing(self._zero_crossing, direction="crosses_zero")
+            # A kink: the output is continuous across the crossing.
+            self.declare_zero_crossing(
+                self._zero_crossing, direction="crosses_zero", continuous=True
+            )
 
         return super().initialize_static_data(context)
 
