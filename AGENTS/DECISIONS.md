@@ -23,6 +23,65 @@ format.
 
 <!-- Newest first. When adding, insert above existing entries. -->
 
+## DEC-036: An acausal component written as data has its equations read through a grammar
+
+**Status**: Accepted
+
+### Context
+
+The model format named acausal components by built-in kind only
+(`acausal.<domain>.<Component>`). A component written in Python by
+subclassing `ComponentBase` had no document form, so a network using one
+could not be exported, and neither loader could take a component a
+document defines.
+
+### Decision
+
+The kind `acausal.Component` builds an `EquationComponent` from four string
+parameters, each a JSON list: `ports` (name, domain, side, and the
+`declare_<domain>_port` initial conditions), `parameters` (name, number,
+unit), `variables` (name, unit, initial condition, `der_of`) and
+`equations`. Both loaders hand the strings over unevaluated; `json` reads
+them, and `equation_component` parses each equation with `ast`, checks the
+tree against a grammar and builds the SymPy equation by walking it. Names
+are the component's parameters and variables, and its ports' variables as
+`port.symbol`, the symbols `declare_<domain>_port` returns. An equation is
+`lhs = rhs` over numbers, names, unary `+` / `-`, `+ - * /`, `**` with a
+numeric (size at most 16) or parameter exponent on a base that is not a
+number, `der(name)`, and calls to `abs`, `exp`, `log`, `sin`, `sqrt` and
+`tanh`, the functions the built-in components call. Anything else is
+refused with the equation's index, line, column and the reason, as a
+`StrictLoadError` on the strict path and a `BlockParameterError` on the
+permissive one. `der(name)` is the symbol already declared as the
+derivative (`der(flange.v)` is `flange.a`) or a new variable `der_<name>`
+whose `int_sym` is the name's symbol, so `ComponentBase` is unchanged. The
+exporter writes the definition back, a parameter replaced after
+compilation at its new value.
+
+### Rationale
+
+- One grammar serves both loaders, so a document means the same whichever
+  loads it, and the component compiles to the equations the same component
+  written in Python declares and simulates identically (tested).
+- A walked tree keeps `eval` and `exec` out, as in DEC-035; the static pin
+  on the serialization package is unchanged.
+- Each function is one the compiler and its backends already handle;
+  `der()` reuses `int_sym` / `der_sym`, which index reduction and the unit
+  check already read.
+- The limits (length, nesting, exponent, no number raised to a power) keep
+  parsing and building cheap. They do not bound the compiler's symbolic
+  work, so a service compiling untrusted documents sets its own time limit.
+
+### Alternatives considered
+
+- `sympy.sympify` or `parse_expr`: rejected, both evaluate the text.
+- Writing any `ComponentBase` subclass by reading back its equations:
+  rejected, its constructor and validators are Python; such a component
+  still raises `AcausalExportError`, naming its class.
+- Causal input and output ports, time `t`, the `EqnEnv` constants, `cos`
+  and other functions, conditionals and lookup tables: deferred, each a new
+  name or semantic to match through index reduction and the unit check.
+
 ## DEC-035: The strict loader reads state machine guards and actions through a literal-only grammar
 
 **Status**: Accepted

@@ -63,6 +63,12 @@ Supported physical domains (component libraries):
   incompressible hydraulic oil; Pump, Accumulator, Pipe, PressureSource,
   MassflowSource, HydraulicActuatorLinear, sensors.
 
+A component of your own can be written as data instead of a
+:class:`~jaxonomy.acausal.component_library.component_base.ComponentBase`
+subclass: :class:`EquationComponent` takes its ports, parameters and
+variables as data and its equations as text (``"flange_a.f = k * x"``), and
+is what a model document's ``acausal.Component`` node builds.
+
 There is no valve component yet in either fluid domain: model orifices/valves
 with a resistive ``Pipe(R=...)`` (optionally with ``enable_resistance_port``)
 or a small custom component.
@@ -98,6 +104,7 @@ from .component_library import (
     battery,
 )
 from .component_library import fluid_media
+from .component_library.equation_component import EquationComponent
 from .error import AcausalCompilerError, AcausalModelError
 from ..library.neural_dae import NeuralDAEBlock, add_neural_correction
 
@@ -106,6 +113,7 @@ __all__ = [
     "AcausalCompiler",
     "AcausalDiagram",
     "EqnEnv",
+    "EquationComponent",
     "NeuralDAEBlock",
     "add_neural_correction",
     "electrical",

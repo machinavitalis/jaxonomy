@@ -43,6 +43,7 @@ from jaxonomy.acausal.component_library import (
     thermal as ht,
     translational as trans,
 )
+from jaxonomy.acausal.component_library.equation_component import EquationComponent
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.dashboard.serialization.from_model_json import load_model
@@ -473,6 +474,31 @@ def _trans_speed(ev):
     return ad
 
 
+def _equation_component(ev):
+    # a mass on a cubic spring written as data, against a wall
+    spring = EquationComponent(
+        ev,
+        name="spring",
+        ports=[
+            {"name": "flange_a", "domain": "translational"},
+            {"name": "flange_b", "domain": "translational", "side": "outputs"},
+        ],
+        parameters=[{"name": "k", "value": 2.0, "units": "N/m"}, {"name": "k3", "value": 5.0}],
+        variables=[{"name": "x", "units": "m"}],
+        equations=[
+            "x = flange_a.x - flange_b.x",
+            "flange_a.f = k * x + k3 * x**3",
+            "0 = flange_a.f + flange_b.f",
+        ],
+    )
+    m1 = trans.Mass(ev, name="m1", initial_position=0.5, initial_position_fixed=True)
+    ref = trans.FixedPosition(ev, name="ref")
+    ad = AcausalDiagram()
+    ad.connect(m1, "flange", spring, "flange_a")
+    ad.connect(spring, "flange_b", ref, "flange")
+    return ad
+
+
 def _hyd_pump(ev):
     fp = hd.HydraulicProperties(ev, name="fp", fluid_name="HydraulicFluid")
     ps1 = hd.PressureSource(ev, name="ps1", pressure=0.01)
@@ -511,6 +537,7 @@ def _hyd_actuator(ev):
 
 
 _ACAUSAL_FACTORIES = {
+    "acausal.Component": _network(_equation_component),
     "acausal.electrical.Battery": _fixture("battery.json"),
     "acausal.electrical.Capacitor": _fixture("lowpass_filter.json"),
     "acausal.electrical.CurrentSensor": _fixture("mimo.json"),

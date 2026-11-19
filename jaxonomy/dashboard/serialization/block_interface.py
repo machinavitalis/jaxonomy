@@ -24,6 +24,10 @@ from jaxonomy.acausal import (
     translational,
     thermal,
 )
+from jaxonomy.acausal.component_library.equation_component import (
+    ComponentDefinitionError,
+    EquationComponent,
+)
 
 # The ClassNameBlock functions are thin layers between a serialized JSON
 # description of the block and its actual implementation in Jaxonomy. In
@@ -1263,6 +1267,73 @@ def TruthTableBlock(block_spec: model_json.Node, rows, default_output, **kwargs)
     )
 
 
+# A component written as data, and its node's parameters: each a string
+# holding a JSON list, which the loader hands over unevaluated (DEC-036).
+ACAUSAL_COMPONENT_KIND = "acausal.Component"
+ACAUSAL_COMPONENT_FIELDS = ("ports", "parameters", "variables", "equations")
+
+
+@_loads(EquationComponent)
+def AcausalComponentBlock(ev, block_spec: model_json.Node = None, name=None, **definition):
+    """An acausal.Component node, read with ``json`` and the equation grammar
+    of ``equation_component`` and never evaluated, so both loaders read it
+    the same way. The node's port lists, when it has any, are the
+    definition's ports, side by side and in order."""
+    unknown = sorted(set(definition) - set(ACAUSAL_COMPONENT_FIELDS))
+    if unknown:
+        raise ComponentDefinitionError(
+            f"the parameters {unknown} are not part of an acausal.Component, "
+            f"which takes {', '.join(ACAUSAL_COMPONENT_FIELDS)}",
+            unknown[0],
+        )
+    parts = {}
+    for field in ACAUSAL_COMPONENT_FIELDS:
+        text = definition.get(field, "[]")
+        if not isinstance(text, str):
+            raise ComponentDefinitionError(
+                f"{field} must be a string parameter holding a JSON list, got "
+                f"{text!r}",
+                field,
+            )
+        try:
+            parts[field] = json.loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise ComponentDefinitionError(f"{field} is not JSON ({exc})", field) from None
+        if not isinstance(parts[field], list):
+            raise ComponentDefinitionError(f"{field} must be a JSON list, got {text}", field)
+    comp = EquationComponent(ev, name=name, **parts)
+    if block_spec is not None and (block_spec.inputs or block_spec.outputs):
+        _check_component_ports(block_spec, comp)
+    return comp
+
+
+def _check_component_ports(block_spec: model_json.Node, comp: EquationComponent):
+    for side, listed, sign in (
+        ("inputs", block_spec.inputs, -1),
+        ("outputs", block_spec.outputs, 1),
+    ):
+        declared = [
+            comp.port_idx_to_name[i]
+            for i in sorted(comp.port_idx_to_name, key=abs)
+            if i * sign > 0
+        ]
+        names = [port.name for port in listed]
+        acausal = all(
+            getattr(port.variant, "variant_kind", None) == "acausal"
+            and getattr(port.variant, "acausal_domain", None)
+            in (None, str(comp.ports[port.name].domain))
+            for port in listed
+            if port.name in comp.ports
+        )
+        if names != declared or not acausal:
+            raise ComponentDefinitionError(
+                f"the node's {side} are {names} but the definition's ports on "
+                f"that side are {declared}; list each port on the node as an "
+                "acausal port of its domain, in the definition's order",
+                "ports",
+            )
+
+
 def CustomLeafSystemBlock(
     block_spec: model_json.Node,
     inline: bool = False,
@@ -1518,6 +1589,8 @@ _fcn_map = MappingProxyType(
             ZeroCrossingTriggeredSubsystem
         ),
         "core.ZeroOrderHold": _wrap_discrete(library.ZeroOrderHold),
+        # An acausal component written as data
+        "acausal.Component": AcausalComponentBlock,
         # Acausal electrical blocks
         # "BLDC" is the legacy Collimator-era JSON type name for the
         # combined motor-inverter model that was ported as IntegratedMotor

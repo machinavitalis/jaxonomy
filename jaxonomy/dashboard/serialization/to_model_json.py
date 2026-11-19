@@ -27,9 +27,11 @@ written the same way, its plant as the sub-diagram and the arguments it was
 built from as the node's parameters.
 
 A `TruthTable`'s rows are written as JSON text in its `rows` parameter, which
-the loader parses with `json` and never evaluates. A block made by
-`RateTransition` is written as a `core.RateTransition` node with the rates and
-hold it was made from, rather than as the hold, decimator or delay it chose.
+the loader parses with `json` and never evaluates; so are the ports,
+parameters, variables and equations of an `EquationComponent`, an
+`acausal.Component` node (DEC-036). A block made by `RateTransition` is
+written as a `core.RateTransition` node with the rates and hold it was made
+from, rather than as the hold, decimator or delay it chose.
 """
 
 import dataclasses
@@ -60,6 +62,7 @@ from jaxonomy.dashboard.serialization.from_model_json import CURRENT_SCHEMA_VERS
 from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.acausal.acausal_compiler import AcausalSystem
 from jaxonomy.acausal.component_library.base import SymKind
+from jaxonomy.acausal.component_library.equation_component import EquationComponent
 from jaxonomy.library.ros2 import _attr2name
 from jaxonomy.framework import (
     Diagram as JaxonomyDiagram,
@@ -599,14 +602,17 @@ def _component_node(comp, system: AcausalSystem, path: tuple[str, ...]):
     inputs, in_index = _acausal_side(left, causal_in, domains)
     outputs, out_index = _acausal_side(right, causal_out, domains)
 
-    parameters = {}
-    for key, value in init_kwargs.items():
-        # The compiled system's parameter is what simulates; it moves when
-        # the diagram's parameters are replaced after compilation. Its value
-        # is the recorded argument itself (a model-parameter reference stays
-        # one) or the replacement.
-        live = system.dynamic_parameters.get(f"{comp.name}_{key}")
-        parameters[key] = _api_parameter(value if live is None else live.value)
+    if isinstance(comp, EquationComponent):
+        parameters = _equation_component_parameters(comp, system)
+    else:
+        parameters = {}
+        for key, value in init_kwargs.items():
+            # The compiled system's parameter is what simulates; it moves when
+            # the diagram's parameters are replaced after compilation. Its value
+            # is the recorded argument itself (a model-parameter reference stays
+            # one) or the replacement.
+            live = system.dynamic_parameters.get(f"{comp.name}_{key}")
+            parameters[key] = _api_parameter(value if live is None else live.value)
 
     uuid = _derive_uuid(*path, comp.name)
     node = Node(
@@ -622,6 +628,26 @@ def _component_node(comp, system: AcausalSystem, path: tuple[str, ...]):
         {name: Port(node=uuid, port=i, port_side="outputs") for name, i in out_index.items()}
     )
     return node, ports
+
+
+def _equation_component_parameters(
+    comp: EquationComponent, system: AcausalSystem
+) -> dict[str, Parameter]:
+    """The definition an EquationComponent was built from, one JSON text per
+    part; a parameter's value is the compiled system's, as for any component."""
+    definition = dict(comp.definition)
+    parameters = []
+    for entry in definition["parameters"]:
+        live = system.dynamic_parameters.get(f"{comp.name}_{entry['name']}")
+        if live is not None:
+            value = SystemParameter.unwrap(live)
+            entry = {**entry, "value": float(np.asarray(value))}
+        parameters.append(entry)
+    definition["parameters"] = parameters
+    return {
+        field: Parameter(value=json.dumps(definition[field]), is_string=True)
+        for field in block_interface.ACAUSAL_COMPONENT_FIELDS
+    }
 
 
 def _export_acausal_system(system: AcausalSystem, path: tuple[str, ...]) -> _AcausalNodes:

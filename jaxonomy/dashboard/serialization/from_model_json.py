@@ -19,6 +19,9 @@ from jaxonomy import backend
 from jaxonomy.backend import numpy_api as npa
 from jaxonomy.logging import logger
 from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
+from jaxonomy.acausal.component_library.equation_component import (
+    ComponentDefinitionError,
+)
 from jaxonomy.framework import (
     Diagram,
     DiagramBuilder,
@@ -227,6 +230,12 @@ def load_model_strict(
       the machine does not declare or any other syntax is refused naming
       the state, transition and text. Nothing is passed to ``eval`` or
       ``exec``.
+    - an ``acausal.Component`` node (a component written as data) loads when
+      its definition holds together and every equation is inside the
+      grammar of ``equation_component`` (arithmetic on the component's own
+      names, ``der()`` and a few functions); anything else is refused naming
+      the equation, its line and column. The permissive loader reads the
+      kind the same way, never evaluating it.
     - a node carrying a ``file_path``, ``class_name``, ``source_code``,
       ``init_script``, ``user_statements`` or ``finalize_script`` field is
       refused whatever its kind.
@@ -1742,21 +1751,40 @@ def build_acausal_system(
         block_name_path = parent_path + [block_spec.name]
         block_ui_id_path = parent_ui_id_path + [block_spec.uuid]
         common_kwargs = {"name": block_spec.name}
-        parameters = _evaluate_parameters(
-            strict,
-            instance_parameters=block_spec.parameters,
-            call_site_namespace=namespace_params,
-            name_path=block_name_path,
-            ui_id_path=block_ui_id_path,
-        )
-        comp = _resolve_block_fcn(
+        if block_spec.type == block_interface.ACAUSAL_COMPONENT_KIND:
+            # JSON text read by the component's own grammar on both paths,
+            # never evaluated (DEC-036)
+            parameters = {
+                k: p.value for k, p in (block_spec.parameters or {}).items()
+            }
+        else:
+            parameters = _evaluate_parameters(
+                strict,
+                instance_parameters=block_spec.parameters,
+                call_site_namespace=namespace_params,
+                name_path=block_name_path,
+                ui_id_path=block_ui_id_path,
+            )
+        block_fcn = _resolve_block_fcn(
             block_spec, strict, block_name_path, block_ui_id_path
-        )(
-            ev,
-            block_spec=block_spec,
-            **common_kwargs,
-            **parameters,
         )
+        try:
+            comp = block_fcn(
+                ev,
+                block_spec=block_spec,
+                **common_kwargs,
+                **parameters,
+            )
+        except ComponentDefinitionError as error:
+            message = f"block {'.'.join(block_name_path)!r} ({block_spec.type}): {error}"
+            fields = dict(
+                name_path=block_name_path,
+                ui_id_path=block_ui_id_path,
+                parameter_name=error.parameter,
+            )
+            if strict:
+                raise StrictLoadError(message, **fields) from None
+            raise BlockParameterError(message=message, **fields) from None
         uuid_to_comp[block_spec.uuid] = comp
         comp_to_uuid[comp] = block_spec.uuid
 

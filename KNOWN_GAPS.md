@@ -431,18 +431,29 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 157 of the 163 registered kinds round-trip through
+  registry, and 158 of the 164 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 148 kinds (a `StateMachine` whose guards and
+  deterministic; the strict loader accepts 149 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`), and builds kinds its caller
-  supplies in code (`kinds=`) from literal parameters
+  supplies in code (`kinds=`) from literal parameters; an acausal component
+  written as data (`acausal.Component`) loads on both paths, its equations
+  read by a literal-only grammar (DEC-036)
 - **What doesn't**:
+  - an `acausal.Component` has acausal ports only (no causal input or
+    output ports, no fluid ports); its equations name only its own
+    parameters, variables and port variables (no time `t`) and call only
+    `abs`, `exp`, `log`, `sin`, `sqrt` and `tanh` (no `cos`, conditionals
+    or lookup tables); its parameter values are literals and cannot name
+    model parameters; the grammar bounds an equation's length, nesting and
+    exponents, but compiling one from an untrusted document is not
+    time-bounded (SymPy's expansion and solve), so a service should set its
+    own time limit
   - an acausal component class with no JSON kind cannot be exported:
     `convert` raises `AcausalExportError` for a network holding one
     (`fluid.*`, `planar.PlanarPendulum`, the battery-module cells,
@@ -510,7 +521,8 @@ Each entry has the same shape:
     function): it exports as `core.CustomLeafSystem` and loads permissively
     only
 - **Workaround**: build acausal components the registry lacks from
-  registered ones, or keep that network in Python and the document for
+  registered ones or write one as an `acausal.Component`, or keep that
+  network in Python and the document for
   the rest; write a state machine's guards in the strict grammar or load
   it permissively; inline
   reference submodels as groups and write literal values before sending
