@@ -48,6 +48,38 @@ __all__ = [
 EPS = np.finfo(float).eps
 
 MAX_ORDER = 5
+
+# An ODE with at most this many states keeps the inverse of its Newton matrix
+# ``I - c J`` rather than its LU factors: each Newton iteration is then one
+# matrix-vector product instead of a pivot permutation and two triangular
+# solves in the linear-algebra library, whose calls cost far more than the
+# arithmetic at this size. The inverse is taken where the factors would be,
+# only when ``c`` or ``J`` changes.
+DENSE_INVERSE_MAX_STATES = 16
+
+
+def _factor(A, inverse):
+    """``A``'s factors as the Newton iteration uses them: ``(lu, piv)``, or
+    ``(inv(A), empty pivots)`` when ``inverse`` (nothing to carry a step)."""
+    if inverse:
+        return jnp.linalg.inv(A), jnp.zeros((0,), dtype=jnp.int32)
+    return lu_factor(A)
+
+
+def _is_inverse(factors):
+    """Whether ``factors`` are ``_factor``'s inverse form (empty pivots). The
+    form travels with the factors, so a solver shared by a problem and its
+    adjoint keeps each one's."""
+    return factors[1].shape[0] == 0
+
+
+def _solve(factors, b):
+    """``A^-1 b`` from ``_factor(A, inverse)``. The small product is written
+    as a row sum, which XLA fuses into one kernel with what follows rather
+    than dispatching a dot of its own."""
+    if _is_inverse(factors):
+        return jnp.sum(factors[0] * b[None, :], axis=1)
+    return lu_solve(factors, b)
 NEWTON_MAXITER = 4
 ROOT_SOLVE_MAXITER = 15
 MIN_FACTOR = 0.2
@@ -395,6 +427,7 @@ class BDFSolver(ODESolverImpl):
     """
 
     _reuse_jacobian = False  # set per problem in _initialize_state
+    _dense_inverse = False  # set per problem in _initialize_state
 
     def _finalize(self):
         self.supports_mass_matrix = True
@@ -430,6 +463,7 @@ class BDFSolver(ODESolverImpl):
         # A DAE (singular mass matrix) needs a fresh Jacobian every step to
         # stay robust across switching; an ODE can reuse it as scipy does.
         self._reuse_jacobian = mass is None
+        self._dense_inverse = mass is None and len(xc0) <= DENSE_INVERSE_MAX_STATES
         if mass is None:
             M = np.eye(len(xc0), dtype=xc0.dtype)
         else:
@@ -628,7 +662,7 @@ class BDFSolver(ODESolverImpl):
         def _body_fun(carry):
             _done, converged, y, d, dy_norm_old, k, J, LU, current_jac = carry
             f = func(y, t)
-            dy = lu_solve(LU, c * f - (psi + d))
+            dy = _solve(LU, c * f - (psi + d))
             dy_norm = norm(dy / scale)
             # As in ``_solve_newton_system_impl``: see its notes on the tests.
             rate = jnp.where(jnp.isfinite(dy_norm_old), dy_norm / dy_norm_old, inf)
@@ -646,7 +680,7 @@ class BDFSolver(ODESolverImpl):
 
             def _refreshed():
                 J_new = jac_fn(y_predict, t)
-                lu, piv = lu_factor(eye - c * J_new)
+                lu, piv = _factor(eye - c * J_new, _is_inverse(LU))
                 return J_new.astype(J.dtype), (lu.astype(dtype), piv)
 
             J, LU = lax.cond(refresh, _refreshed, lambda: (J, LU))
@@ -671,8 +705,11 @@ class BDFSolver(ODESolverImpl):
     def _lu_factor(self, A, c=None, J=None, pred=None, LU=None):
         """Factor ``A`` or, given ``pred``, ``A - c*J`` only where ``pred`` holds."""
         if pred is None:
-            return lu_factor(A)
-        return lax.cond(pred, lambda: lu_factor(A - c * J), lambda: LU)
+            # A refactor keeps the form of the factors it replaces.
+            inverse = self._dense_inverse if LU is None else _is_inverse(LU)
+            return _factor(A, inverse)
+        inverse = _is_inverse(LU)
+        return lax.cond(pred, lambda: _factor(A - c * J, inverse), lambda: LU)
 
     def _maybe_emit_condition(self, A, t):
         """T-038a-followup-bdf-condition-check.
@@ -711,7 +748,7 @@ class BDFSolver(ODESolverImpl):
         c = (h / ALPHA[order]).astype(dtype)
 
         # Redo LU factorization (timestep changed)
-        LU = self._lu_factor(state.M - c * state.J)
+        LU = self._lu_factor(state.M - c * state.J, LU=state.LU)
         LU = (LU[0].astype(dtype), LU[1])
         return dataclasses.replace(state, n_equal_steps=0, dt=h, D=D, LU=LU)
 
@@ -739,7 +776,7 @@ class BDFSolver(ODESolverImpl):
         D = D.at[1].set(f0 * h)
         J = jax.jacfwd(func, argnums=0)(y, t).astype(state.J.dtype)
         c = (h / ALPHA[1]).astype(dtype)
-        LU = self._lu_factor(state.M - c * J)
+        LU = self._lu_factor(state.M - c * J, LU=state.LU)
         LU = (LU[0].astype(state.LU[0].dtype), LU[1].astype(state.LU[1].dtype))
         return dataclasses.replace(
             state,
@@ -954,19 +991,26 @@ class BDFSolver(ODESolverImpl):
         hmax = self.hmax
         hmin = self.hmin
         # The clips are compiled in only when a bound is set: without one
-        # (no maximum, a zero minimum) neither can apply.
+        # (no maximum, a zero minimum) neither can apply. A set bound
+        # rescales the difference table only on a step it clips, under a
+        # conditional: a bound far above the steps (a maximum of 1e6 s) then
+        # costs a comparison a step, not the rescale.
+        def _clip(h, D, n_equal_steps, bound, clipped):
+            def _to_bound(h, D, n_equal_steps):
+                return (
+                    jnp.asarray(bound, dtype=h.dtype),
+                    _update_D(D, order, bound / h),
+                    jnp.zeros_like(n_equal_steps),
+                )
+
+            return lax.cond(
+                clipped, _to_bound, lambda *a: a, h, D, jnp.asarray(n_equal_steps)
+            )
+
         if np.isfinite(hmax):
-            (h, D, n_equal_steps) = jax.tree.map(
-                partial(jnp.where, h > hmax),
-                (hmax, _update_D(D, order, hmax / h), 0),
-                (h, D, n_equal_steps),
-            )
+            (h, D, n_equal_steps) = _clip(h, D, n_equal_steps, hmax, h > hmax)
         if hmin > 0:
-            (h, D, n_equal_steps) = jax.tree.map(
-                partial(jnp.where, h < hmin),
-                (hmin, _update_D(D, order, hmin / h), 0),
-                (h, D, n_equal_steps),
-            )
+            (h, D, n_equal_steps) = _clip(h, D, n_equal_steps, hmin, h < hmin)
         solver_state = dataclasses.replace(
             solver_state,
             dt=h,
