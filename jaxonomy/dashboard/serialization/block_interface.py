@@ -28,6 +28,7 @@ from jaxonomy.acausal.component_library.equation_component import (
     ComponentDefinitionError,
     EquationComponent,
 )
+from jaxonomy.models import Battery
 
 # The ClassNameBlock functions are thin layers between a serialized JSON
 # description of the block and its actual implementation in Jaxonomy. In
@@ -1488,6 +1489,7 @@ _fcn_map = MappingProxyType(
         "core.Abs": _wrap(library.Abs),
         "core.Adder": _wrap_reducer(library.Adder),
         "core.Arithmetic": _wrap_reducer(library.Arithmetic),
+        "core.Battery": _wrap(Battery),
         "core.BatteryCell": _wrap(library.BatteryCell),
         "core.BatteryPack": BatteryPackBlock,
         # bus creator

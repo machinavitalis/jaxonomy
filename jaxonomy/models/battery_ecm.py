@@ -34,6 +34,10 @@ class Battery(LeafSystem):
         self.Q = Q
 
         self.soc_points = soc_points
+        # fixed at construction; declared so that a model document carries them
+        self.declare_static_parameters(
+            soc_0=soc_0, vc1_0=vc1_0, Q=Q, soc_points=soc_points
+        )
         self.declare_dynamic_parameter(
             "v0_points", v0_points
         )  # declare as parameters so that these can be changed in the context

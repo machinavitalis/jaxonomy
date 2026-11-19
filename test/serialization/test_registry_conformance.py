@@ -48,6 +48,7 @@ from jaxonomy.dashboard.serialization import block_interface
 from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.dashboard.serialization.from_model_json import load_model
 from jaxonomy.dashboard.serialization.to_model_json import convert
+from jaxonomy.models import Battery
 
 pytestmark = pytest.mark.minimal
 
@@ -600,6 +601,18 @@ FACTORIES = _single_kinds({
     "core.Arithmetic": (lambda: library.Arithmetic(2, operators="+-", name="blk")),
     "core.BandLimitedNoise": (
         lambda: library.BandLimitedNoise(sample_time=0.05, tau=0.3, seed=3, name="blk")
+    ),
+    "core.Battery": (
+        lambda: Battery(
+            soc_0=0.8,
+            Q=2.5,
+            soc_points=np.array([0.0, 0.5, 1.0]),
+            v0_points=np.array([3.2, 3.7, 4.1]),
+            Rs_points=np.array([0.02, 0.015, 0.016]),
+            R1_points=np.array([0.03, 0.025, 0.026]),
+            C1_points=np.array([1800.0, 2000.0, 1900.0]),
+            name="blk",
+        )
     ),
     "core.BatteryCell": (lambda: library.BatteryCell(name="blk")),
     "core.BatteryPack": (
