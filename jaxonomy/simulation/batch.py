@@ -667,7 +667,9 @@ def _canonical_parameter_names(diagram, param_batches: dict[str, Any]) -> dict[s
     return canonical
 
 
-def _pure_patch_context(ctx, updates: dict[str, Any]):
+def _pure_patch_context(
+    ctx, updates: dict[str, Any], reseed: bool = False, keep=()
+):
     """Inject parameter values into a context tree without ``ParameterCache`` mutations.
 
     The context is a JAX pytree; this function performs only structural
@@ -683,6 +685,13 @@ def _pure_patch_context(ctx, updates: dict[str, Any]):
     Args:
         ctx: Root :class:`DiagramContext` or :class:`LeafContext`.
         updates: Dot-path → value mapping, e.g. ``{"gain.gain": 2.0}``.
+        reseed: Also give each block that owns a replaced parameter the
+            default state its new parameters give (an ``Integrator``'s
+            ``initial_state``), as a ``with_parameters`` copy's fresh context
+            has it. For a context that starts from the defaults (a batch's
+            members); a state set by hand on such a block is replaced.
+        keep: System ids whose state ``reseed`` leaves as it is (the random
+            blocks a member's seed already started).
 
     Returns:
         New context with updated parameter values.
@@ -717,7 +726,51 @@ def _pure_patch_context(ctx, updates: dict[str, Any]):
         overrides[param] = _coerce_param_for_jit_cache(current, val)
 
     with ParameterCache.overrides(overrides) as affected:
-        return ctx._with_affected_parameters(affected)
+        patched = ctx._with_affected_parameters(affected)
+    if reseed:
+        patched = _reseeded(patched, affected, frozenset(keep))
+    return patched
+
+
+def _reseeded(ctx, affected, keep=frozenset()):
+    """``ctx`` with each leaf that owns a parameter in ``affected`` started
+    from the default state its context's parameters give, each state array in
+    the dtype and shape it had (so a compiled kernel takes it unchanged)."""
+
+    def _like(new, old):
+        return jax.tree_util.tree_map(
+            lambda n, o: jnp.reshape(jnp.asarray(n, dtype=jnp.result_type(o)), jnp.shape(o)),
+            new, old,
+        )
+
+    def _leaf(sub):
+        if sub.owning_system.system_id in keep:
+            return sub
+        declared = sub.owning_system.dynamic_parameters.values()
+        if not any(p in affected for p in declared):
+            return sub
+        fresh = sub.with_new_state().state
+        state = sub.state
+        try:
+            state = dataclasses.replace(
+                state,
+                continuous_state=_like(fresh.continuous_state, state.continuous_state),
+                discrete_state=_like(fresh.discrete_state, state.discrete_state),
+                mode=_like(fresh.mode, state.mode),
+            )
+        except (TypeError, ValueError):
+            # A state whose structure its parameters change cannot be swept
+            # under one kernel; keep it, as before.
+            return sub
+        return dataclasses.replace(sub, state=state)
+
+    subcontexts = getattr(ctx, "subcontexts", None)
+    if subcontexts is None:
+        return _leaf(ctx)
+    return dataclasses.replace(
+        ctx,
+        subcontexts=type(subcontexts)((k, _leaf(v)) for k, v in subcontexts.items()),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -811,7 +864,9 @@ class _Members:
 
     def context(self, i):
         """Member ``i``'s initial context: its parameter values, then its seed."""
-        return self.start(_pure_patch_context(self.base_ctx, self.updates(i)), i)
+        return self.start(
+            _pure_patch_context(self.base_ctx, self.updates(i), reseed=True), i
+        )
 
     def stacked_random_leaves(self):
         """``{system_id: leaf context}`` of the seeded blocks, stacked over
@@ -1503,6 +1558,9 @@ def _vmap_path(
     t0 = float(t_span[0])
     tf = float(t_span[1])
     n = members.n
+    # The random blocks a member's seed starts keep that start when the
+    # swept parameters seed the other blocks' states again.
+    keep = frozenset(members.seeded_ids)
 
     def build():
         ode_solver = ODESolver(diagram, options=opts.ode_options)
@@ -1514,7 +1572,7 @@ def _vmap_path(
             """Unbatched kernel used as vmap target."""
             # Patched per member, so a parameter computed from a varied one is
             # recomputed from that member's value.
-            context = _pure_patch_context(context, updates)
+            context = _pure_patch_context(context, updates, reseed=True, keep=keep)
             return sim.advance_to(tf, context.with_time(t0))
 
         vmapped = jax.vmap(_kernel_single, axis_name=_MEMBER_AXIS)
@@ -1536,6 +1594,8 @@ def _vmap_path(
         return sim, jax.jit(sharded)
 
     kind = "vmap" if devices is None else ("vmap", tuple(d.id for d in devices))
+    if keep:
+        kind = (kind, tuple(sorted(keep, key=repr)))
     batched_kernel = _cached_batch_kernel(kind, diagram, opts, t_span, build)
 
     # Over devices the batch is padded to a multiple of their number with
