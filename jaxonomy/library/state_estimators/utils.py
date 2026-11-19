@@ -9,7 +9,6 @@ import jax.scipy as jsp
 from jax.flatten_util import ravel_pytree
 
 from .. import linearize
-from ..utils import make_ode_rhs
 from ...framework import Diagram
 
 
@@ -292,16 +291,28 @@ def noise_as_functions(G, Q, R):
     return _function(G), _function(Q), _function(R), constant
 
 
-def record_plant_form(estimator, plant, constant_noise, arguments):
+# The options of a nonlinear filter a model document writes with its plant.
+FILTER_OPTIONS = (
+    "enable_output_innovation",
+    "enable_output_state_covariance",
+    "enable_validity",
+)
+
+
+def record_plant_form(estimator, plant, constant_noise, arguments, options=None):
     """Keep on ``estimator`` what a model document holds for a filter built
     on ``plant``: the plant ``Diagram`` (``plant_diagram``, an inline
     sub-diagram of the document) and the literal arguments it was built
-    from (``plant_arguments``). Nothing is kept when the plant is not a
-    ``Diagram`` or a noise term is a function: such a filter has no
-    document form."""
+    from (``plant_arguments``), with the filter's options that are set in
+    ``options`` (its validity input, its innovation and covariance
+    outputs). Nothing is kept when the plant is not a ``Diagram`` or a
+    noise term is a function: such a filter has no document form."""
     if constant_noise and isinstance(plant, Diagram):
+        set_options = {
+            k: True for k in FILTER_OPTIONS if (options or {}).get(k, False)
+        }
         estimator.plant_diagram = plant
-        estimator.plant_arguments = dict(arguments)
+        estimator.plant_arguments = {**arguments, **set_options}
 
 
 @staticmethod
@@ -315,16 +326,28 @@ def prepare_continuous_plant_for_nonlinear_kalman_filter(
     discretization_method,
     discretized_noise,
 ):
-    nu = Q_func(0.0).shape[0]
-
     nx = x_hat_0.size
 
-    ode_rhs = make_ode_rhs(plant, nu)
+    # The plant's context is made once per shape of the input the filter is
+    # given (not of the process noise, which may differ in size), from
+    # concrete zeros at trace time so that no traced value is kept.
+    contexts = {}
+
+    def plant_context(x_k, u_k):
+        key = (jnp.shape(u_k), jnp.result_type(u_k))
+        if key not in contexts:
+            with jax.ensure_compile_time_eval():
+                with plant.input_ports[0].fixed(jnp.zeros(*key)):
+                    context = plant.create_context()
+            contexts[key] = (context, ravel_pytree(context.continuous_state)[1])
+        context, unravel = contexts[key]
+        return context.with_continuous_state(unravel(x_k))
 
     def rhs(x_k, u_k):
-        # forward operator of the plant doesn't take time,
-        # so use a dummy value for time argument
-        return ode_rhs(x_k, u_k, 0.0)
+        context = plant_context(x_k, u_k)
+        with plant.input_ports[0].fixed(u_k):
+            dot_x = plant.eval_time_derivatives(context)
+        return ravel_pytree(dot_x)[0]
 
     rhs_jac_x = jax.jacfwd(rhs)
 
@@ -342,15 +365,9 @@ def prepare_continuous_plant_for_nonlinear_kalman_filter(
         )
         return x_kp1
 
-    # generate the unravel utility function
-    with plant.input_ports[0].fixed(jnp.zeros(nu)):
-        base_context = plant.create_context()
-        _, unravel = ravel_pytree(base_context.continuous_state)
-
     def observation(x_k, u_k):
+        context = plant_context(x_k, u_k)
         with plant.input_ports[0].fixed(u_k):
-            base_context = plant.create_context()
-            context = base_context.with_continuous_state(unravel(x_k))
             y_k = plant.output_ports[0].eval(context)
         return y_k
 

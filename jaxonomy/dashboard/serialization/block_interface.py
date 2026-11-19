@@ -14,6 +14,7 @@ from jaxonomy.framework import ZeroCrossingTriggeredSubsystem
 from jaxonomy.framework.error import BlockParameterError
 from jaxonomy.dashboard.serialization import model_json
 import jaxonomy.library.state_machine as sm_lib
+from jaxonomy.library.state_estimators.utils import FILTER_OPTIONS
 from jaxonomy.dashboard.serialization import strict_state_machine
 from jaxonomy.logging import logger
 from jaxonomy.acausal import (
@@ -519,17 +520,31 @@ def KalmanFilterBlock(discrete_interval, **kwargs):
 
 
 def _filter_on_plant(
-    filter_cls, plant, discrete_interval, dt=None, G=None, Q=None, R=None, **kwargs
+    filter_cls,
+    plant,
+    discrete_interval,
+    dt=None,
+    G=None,
+    Q=None,
+    R=None,
+    block_spec=None,
+    **kwargs,
 ):
     """A nonlinear Kalman filter whose plant is the node's own sub-diagram
-    (``PLANT_KINDS``) and whose noise terms G, Q and R are literal arrays."""
-    return _wrap(filter_cls.for_continuous_plant)(
+    (``PLANT_KINDS``) and whose noise terms G, Q and R are literal arrays.
+    The filter's options (its validity input, its innovation and covariance
+    outputs) are passed on by name: `for_continuous_plant` takes them as
+    keyword arguments, which `_filter_init_kwargs` would drop."""
+    build = filter_cls.for_continuous_plant
+    options = {k: kwargs.pop(k) for k in FILTER_OPTIONS if k in kwargs}
+    kwargs = _filter_init_kwargs(build, kwargs)
+    return build(
         plant=plant,
         dt=dt if dt is not None else discrete_interval,
         G_func=G,
         Q_func=Q,
         R_func=R,
-        **kwargs,
+        **_convert_bools({**kwargs, **options}),
     )
 
 
@@ -675,6 +690,30 @@ def BatteryPackBlock(n_series, n_parallel, seed=0, **kwargs):
     # integer-valued parameters arrive as float arrays
     return _wrap(library.BatteryPack)(
         n_series=int(n_series), n_parallel=int(n_parallel), seed=int(seed), **kwargs
+    )
+
+
+@_loads()
+def RateTransitionBlock(
+    input_dt,
+    output_dt,
+    initial_state=0.0,
+    hold="zoh",
+    dtype=None,
+    block_spec=None,
+    discrete_interval=None,
+    **kwargs,
+):
+    # The factory returns a ZeroOrderHold, FirstOrderHold, Decimator or
+    # UnitDelay by the two rates, so the kind has no class of its own; the
+    # exporter writes it from the block's `rate_transition_arguments`.
+    return library.RateTransition(
+        float(input_dt),
+        float(output_dt),
+        initial_state=initial_state,
+        hold=hold,
+        dtype=None if dtype is None else np.dtype(dtype),
+        **_convert_bools(kwargs),
     )
 
 
@@ -1439,6 +1478,7 @@ _fcn_map = MappingProxyType(
         "core.Quantizer": _wrap(library.Quantizer),
         "core.Ramp": _wrap(library.Ramp),
         "core.RandomNumber": RandomNumberBlock,
+        "core.RateTransition": RateTransitionBlock,
         "core.RateLimiter": _wrap_discrete(library.RateLimiter),
         "core.Reciprocal": _wrap(library.Reciprocal),
         # "core.ReferenceSubmodel": implemented in model_interface.py

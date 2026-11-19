@@ -117,6 +117,7 @@ class RandomNumber(LeafSystem):
         **distribution_parameters,
     ):
         super().__init__(name=name, ui_id=ui_id)
+        self.dt = dt
 
         # Declare config parameters for serialization
         self.declare_static_parameters(**distribution_parameters)

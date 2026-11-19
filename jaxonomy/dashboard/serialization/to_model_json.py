@@ -27,7 +27,9 @@ written the same way, its plant as the sub-diagram and the arguments it was
 built from as the node's parameters.
 
 A `TruthTable`'s rows are written as JSON text in its `rows` parameter, which
-the loader parses with `json` and never evaluates.
+the loader parses with `json` and never evaluates. A block made by
+`RateTransition` is written as a `core.RateTransition` node with the rates and
+hold it was made from, rather than as the hold, decimator or delay it chose.
 """
 
 import dataclasses
@@ -73,6 +75,7 @@ from jaxonomy.library import (
     TensorFlow,
     IOPort,
     PID,
+    RandomNumber,
     ReduceBlock,
     ReferenceSubdiagram,
     Ros2Publisher,
@@ -256,6 +259,14 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     if isinstance(block, JaxonomyDiagram):
         return _jaxonomy_to_model_model_parameters(block)
 
+    rate_transition = getattr(block, "rate_transition_arguments", None)
+    if rate_transition is not None:
+        params = {k: _api_parameter(v) for k, v in rate_transition.items()}
+        if "dtype" in rate_transition:
+            dtype = np.dtype(rate_transition["dtype"]).name
+            params["dtype"] = Parameter(value=dtype, is_string=True)
+        return params
+
     # Following blocks are instances of LTISystem so we want to ignore A, B, C, D
     # TFDiscrete is not an instance of LTISystem, but needs the same treatment as TF.
     if isinstance(block, PID):
@@ -307,6 +318,10 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
             params["file_name"] = Parameter(
                 value=name[len(_VIDEO_SINK_DIRECTORY):], is_string=True
             )
+
+    if isinstance(block, RandomNumber):
+        # its period is not a declared parameter
+        params["dt"] = _api_parameter(block.dt)
 
     if isinstance(block, (Ros2Publisher, Ros2Subscriber)):
         # The message class and the field map are not literals: the first is a
@@ -386,6 +401,8 @@ def _get_block_type(node: SystemBase) -> str:
             return "core.ReferenceSubmodel"
         else:
             return "core.Group"
+    if getattr(node, "rate_transition_arguments", None) is not None:
+        return "core.RateTransition"
     return block_interface.kind_for_class(type(node))
 
 

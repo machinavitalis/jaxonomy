@@ -485,7 +485,7 @@ class UnscentedKalmanFilter(KalmanFilterBase):
             ui_id=ui_id,
             **kwargs,
         )
-        record_plant_form(ukf, plant, constant_noise, arguments)
+        record_plant_form(ukf, plant, constant_noise, arguments, kwargs)
 
         return ukf
 

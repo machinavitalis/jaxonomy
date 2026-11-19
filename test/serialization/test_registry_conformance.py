@@ -709,6 +709,9 @@ FACTORIES = _single_kinds({
     "core.RateLimiter": (
         lambda: library.RateLimiter(dt=0.05, upper_limit=1.0, lower_limit=-1.0, name="blk")
     ),
+    "core.RateTransition": (
+        lambda: library.RateTransition(0.2, 0.05, hold="foh", initial_state=1.0, name="blk")
+    ),
     "core.Reciprocal": (lambda: library.Reciprocal(name="blk")),
     "core.Relay": (
         lambda: library.Relay(
@@ -978,10 +981,12 @@ def _exported_kinds(document: dict) -> dict[str, str]:
 
 
 def _parameter_values(block) -> dict:
-    """The block's parameters; for a filter built on a plant sub-diagram,
-    the literal arguments it was built from (its parameters are the
-    functions derived from them)."""
+    """The block's parameters; for a filter built on a plant sub-diagram or
+    a rate transition, the literal arguments it was built from (its
+    parameters are the functions derived from them, or the block it chose)."""
     params = getattr(block, "plant_arguments", None)
+    if params is None:
+        params = getattr(block, "rate_transition_arguments", None)
     if params is None:
         params = {**block.dynamic_parameters, **block.static_parameters}
     return {name: Parameter.unwrap(p) for name, p in params.items()}

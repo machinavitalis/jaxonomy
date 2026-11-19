@@ -2555,7 +2555,10 @@ def RateTransition(
 
     Returns:
         A :class:`LeafSystem` instance: ``ZeroOrderHold``,
-        :class:`FirstOrderHold`, :class:`Decimator`, or :class:`UnitDelay`.
+        :class:`FirstOrderHold`, :class:`Decimator`, or :class:`UnitDelay`,
+        carrying the arguments it was made from as
+        ``rate_transition_arguments`` (a model document writes them as a
+        ``core.RateTransition`` node).
     """
     if hold not in _RATE_TRANSITION_HOLDS:
         raise ValueError(
@@ -2570,7 +2573,7 @@ def RateTransition(
                 f"got input_dt={input_dt}, output_dt={output_dt}. Use the "
                 f"default hold='zoh' here."
             )
-        return FirstOrderHold(
+        block = FirstOrderHold(
             input_dt=input_dt,
             output_dt=output_dt,
             initial_state=initial_state,
@@ -2578,7 +2581,7 @@ def RateTransition(
             dtype=dtype,
             **kwargs,
         )
-    if input_dt > output_dt:
+    elif input_dt > output_dt:
         # Slow → fast: ZOH at the fast rate.  Tag the instance with the
         # rate-transition marker so ``detect_rate_mismatches`` recognises
         # it as a bridge.
@@ -2590,11 +2593,10 @@ def RateTransition(
         # ZOH at a single rate, not as a bridge), so we tag the
         # individual instance returned by this factory.
         block._jaxonomy_rate_transition = True
-        return block
-    if input_dt < output_dt:
+    elif input_dt < output_dt:
         # Fast → slow: explicit Decimator (which sets the marker on the
         # class).
-        return Decimator(
+        block = Decimator(
             input_dt=input_dt,
             output_dt=output_dt,
             initial_state=initial_state,
@@ -2602,16 +2604,28 @@ def RateTransition(
             dtype=dtype,
             **kwargs,
         )
-    # Same rate: a one-step UnitDelay so users can still break a
-    # feedthrough loop at a same-rate boundary.  No bridge marker
-    # needed — the rate is identical on both sides.
-    return UnitDelay(
-        dt=input_dt,
+    else:
+        # Same rate: a one-step UnitDelay so users can still break a
+        # feedthrough loop at a same-rate boundary.  No bridge marker
+        # needed — the rate is identical on both sides.
+        block = UnitDelay(
+            dt=input_dt,
+            initial_state=initial_state,
+            name=name,
+            dtype=dtype,
+            **kwargs,
+        )
+    # What a model document holds for the bridge (``core.RateTransition``):
+    # the returned block does not keep both rates or the hold.
+    block.rate_transition_arguments = dict(
+        input_dt=input_dt,
+        output_dt=output_dt,
         initial_state=initial_state,
-        name=name,
-        dtype=dtype,
-        **kwargs,
+        hold=hold,
+        **({} if dtype is None else {"dtype": dtype}),
+        **{k: v for k, v in kwargs.items() if k != "ui_id"},
     )
+    return block
 
 
 # T-123 phase 1 end-of-file marker.

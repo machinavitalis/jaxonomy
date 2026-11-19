@@ -410,13 +410,13 @@ Each entry has the same shape:
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 156 of the 162 registered kinds round-trip through
+  registry, and 157 of the 163 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 147 kinds (a `StateMachine` whose guards and
+  deterministic; the strict loader accepts 148 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`), and builds kinds its caller
@@ -480,8 +480,11 @@ Each entry has the same shape:
     `SystemBase` nor `Parameter` has a display-only field for it
   - options that add ports or units are not written: `enable_output_integrator`
     on the PIDs, `enable_output_innovation`, `enable_output_state_covariance`
-    and `enable_validity` on the Kalman filters, `record_coverage` on a
-    chart, and a `Gain`'s `gain_units`
+    and `enable_validity` on `KalmanFilter` (the extended and unscented
+    filters built on a plant keep theirs), `record_coverage` on a chart,
+    and a `Gain`'s `gain_units`
+  - a `Decimator` or `FirstOrderHold` built directly, not through
+    `RateTransition`, has no kind and exports as `core.CustomLeafSystem`
   - `RuntimeAssurance` has no kind (its safe set may be a Python
     function): it exports as `core.CustomLeafSystem` and loads permissively
     only
