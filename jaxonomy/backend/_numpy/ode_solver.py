@@ -51,6 +51,10 @@ class ScipySolverState(ODESolverState):
 class ScipySolver(ODESolverBase):
     # FIXME (WC-290): Test that solvers besides RK45 work
     # At minimum check BDF and DOP853
+
+    # RK45 starts a step from the derivative the last one ended with, so the
+    # simulator takes it again after a discrete update.
+    reuses_last_derivative = True
     supported_methods = {
         "auto": "RK45",
         "default": "RK45",  # legacy support

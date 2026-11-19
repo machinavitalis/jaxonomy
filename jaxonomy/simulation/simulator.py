@@ -381,6 +381,15 @@ def _simulate_cache_key(system, options, t_span, context) -> tuple | None:
     return key
 
 
+def _refresh_derivative(solver, context, solver_state):
+    """``solver_state`` with its stored derivative taken again at its own
+    state and time from ``context`` (after a discrete update)."""
+    f = solver.flat_ode_rhs(solver_state.y, solver_state.t, context)
+    return dataclasses.replace(
+        solver_state, f=npa.asarray(f).astype(npa.result_type(solver_state.f))
+    )
+
+
 def _emit_dae_drift_warning(t_val, residual_val, threshold_val):
     """T-003b: ``UserWarning`` emitter for DAE constraint drift.
 
@@ -2549,9 +2558,25 @@ class Simulator:
         func = solver.flat_ode_rhs  # Raveled ODE RHS function
 
         # Close over the additional arguments so that the RHS function has the
-        # signature `func(y, t)`.
-        def _func(y, t):
-            return func(y, t, context)
+        # signature `func(y, t)`. The major step ends where a timed event may
+        # change a source or a held input; for an ODE its last stages read the
+        # right-hand side just before that instant (its left limit), as the
+        # event's update is applied after the step. A model with a mass
+        # matrix reads it at the instant, as before: its algebraic variables
+        # at the event then agree with the inputs after it, which nothing
+        # solves for again after the update. Under autodiff the
+        # differentiable pass integrates the solver's own right-hand side, so
+        # the forward run reads it at the instant too, as its gradient does.
+        if self.enable_autodiff or getattr(self.system, "has_mass_matrix", False):
+            def _func(y, t):
+                return func(y, t, context)
+        else:
+            t_left = npa.maximum(
+                tf - 2 * IntegerTime.edge_tolerance(tf), solver_state.t
+            ).astype(npa.result_type(solver_state.t))
+
+            def _func(y, t):
+                return func(y, npa.minimum(t, t_left), context)
 
         # Steps are measured against their major step (``close_window``).
         h_ref = jnp.minimum(tf - solver_state.t, getattr(solver, "hmax", jnp.inf))
@@ -3796,6 +3821,19 @@ class Simulator:
                 ode_solver_state = jax.tree.map(_cast_leaf, sim_state.ode_solver_state)
             else:
                 ode_solver_state = sim_state.ode_solver_state
+            if ode_solver_state is not None and getattr(
+                self.ode_solver, "reuses_last_derivative", False
+            ):
+                # A solver that starts a step from the derivative it stored at
+                # the end of the last one (Dopri5's first stage is the last
+                # one's) takes it afresh after a discrete update, which can
+                # change the right-hand side (a held input, a source's level).
+                ode_solver_state = backend.cond(
+                    timed_events.has_active,
+                    partial(_refresh_derivative, self.ode_solver, context),
+                    lambda s: s,
+                    ode_solver_state,
+                )
         else:
             ode_solver_state = sim_state.ode_solver_state
 

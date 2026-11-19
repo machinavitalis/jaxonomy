@@ -168,6 +168,32 @@ Each entry has the same shape:
   CPU client's thread pool to one thread (read when JAX creates its CPU
   client); it does not change the answer
 
+### Discontinuities — what a step sees at an edge
+
+- **Area**: `simulate` with a timed event or a zero crossing where the
+  right-hand side jumps
+- **Status**: partial
+- **What works**: on an ODE the step that ends at a timed event reads the
+  right-hand side before it; Dopri5 takes its first stage again after a
+  discrete update; `Step` and `Pulse` read an edge at its event as reached
+  (`test/simulation/test_held_state_at_an_enable_edge.py`)
+- **What doesn't**: a model with a mass matrix reads the right-hand side
+  at the event, as nothing solves its algebraic variables again after the
+  update (`dae_reproject_after_events` does), so its last step before an
+  input's edge takes the value after it; so does a run with
+  `enable_autodiff`, whose gradient integrates the solver's own right-hand
+  side; `Sawtooth` reads its edge with two
+  ulps of slack, so a sample time rounded further below an edge reads the
+  value before it; BDF starts the step after a discrete update from the
+  history before it, so its error control meets the tolerance only by
+  taking smaller steps, and can end above it (an integrator of a
+  zero-order hold: 7.9e-7 at 1 s against a 4.6e-7 tolerance, Dopri5 exact);
+  the state at a located zero crossing comes from the dense output of the
+  step that crossed it, which, where the right-hand side jumps there (a
+  comparison feeding an integrator), mixes both sides of the jump
+- **Workaround**: on a sampled-data model under BDF, a tighter `rtol` or a
+  `max_minor_step_size` at the sample period
+
 ### Performance — a diagram copy per sweep value costs a copy and a context
 
 - **Area**: `Diagram.with_parameters({...})` in a Python loop

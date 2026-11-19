@@ -174,6 +174,19 @@ class IntegerTime:
         """Convert an integer time to a floating-point time."""
         return time * cls.time_scale
 
+    @classmethod
+    def edge_tolerance(cls, time, dtype=None):
+        """How far a timed event's instant, read back as a float, can lie from
+        the edge it was scheduled for: two integer ticks and sixteen ulps of
+        ``time``. A source whose output jumps at a timed event reads the jump
+        as reached within this distance, so its value at the event's own
+        instant is the one after the edge; the step that ends at the event
+        evaluates the right-hand side twice as far before it
+        (``Simulator``), on the near side of the edge."""
+        eps = np.finfo(dtype if dtype is not None else npa.result_type(time)).eps
+        return 2 * cls.time_scale + 16 * eps * npa.abs(time)
+
+
 
 @dataclasses.dataclass(frozen=True)
 class EventData:

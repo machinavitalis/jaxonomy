@@ -14,7 +14,7 @@ import numpy as np
 
 from ..logging import logger
 from ..framework.error import BlockParameterError, ErrorCollector
-from ..framework.event import LeafEventCollection, ZeroCrossingEvent
+from ..framework.event import IntegerTime, LeafEventCollection, ZeroCrossingEvent
 from ..framework.system_base import UpstreamEvalError
 from ..framework import (
     LeafSystem,
@@ -367,14 +367,16 @@ class Pulse(SourceBlock):
             self._periodic_update_idx,
             lambda *args, **kwargs: True,
             period=period,
-            offset=period + period * pulse_width,
+            offset=period * pulse_width,
         )
 
     def _func(self, time, **parameters):
-        # Add a floating-point tolerance to the modulo operation to avoid
-        # accuracy issues when the time is an "exact" multiple of the period.
+        # An edge is reached within the distance a timed event's instant can
+        # lie from it (``IntegerTime.edge_tolerance``), so the output at an
+        # edge's event is the level after it.
         period_fraction = (
-            npa.remainder(time + self.eps, parameters["period"]) / parameters["period"]
+            npa.remainder(time + IntegerTime.edge_tolerance(time), parameters["period"])
+            / parameters["period"]
         )
         return npa.where(
             period_fraction >= parameters["pulse_width"],
@@ -627,11 +629,13 @@ class Step(SourceBlock):
         )
 
     def _func(self, time, **parameters):
-        return npa.where(
-            time >= self._step_time,
-            parameters["end_value"],
-            parameters["start_value"],
+        # The step is reached within the distance its event's instant can lie
+        # from ``step_time`` (``IntegerTime.edge_tolerance``), so the output
+        # at the event is the end value, whatever the rounding.
+        reached = time >= self._step_time - IntegerTime.edge_tolerance(
+            self._step_time, npa.result_type(time)
         )
+        return npa.where(reached, parameters["end_value"], parameters["start_value"])
 
 
 

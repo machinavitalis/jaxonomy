@@ -463,6 +463,10 @@ class Dopri5Solver(ODESolverImpl):
     # constant term (``interp_fit_dopri``), and ``t_prev`` its time.
     defers_last_finite = True
 
+    # A step's first stage is the derivative the last one ended with (first
+    # same as last), so the simulator takes it again after a discrete update.
+    reuses_last_derivative = True
+
     def last_finite(self, state, entered_finite):
         ok = jnp.all(jnp.isfinite(state.y)) & jnp.isfinite(state.t)
         moved = ~ok & entered_finite
