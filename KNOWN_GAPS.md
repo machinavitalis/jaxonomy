@@ -816,13 +816,17 @@ Each entry has the same shape:
 
 ### Disturbance models and campaigns — scope
 
-- **Area**: `DiscreteGust`, `DrydenTurbulence`, `Sensor`, `uq.campaign`
+- **Area**: `DiscreteGust`, `DrydenTurbulence`, `Sensor`, `allan_terms`,
+  `uq.campaign`
 - **Status**: partial
 - **What works**: the MIL-F-8785C discrete gust and Dryden turbulence,
   exact at their sample time and seeded by the job seed
   (`test/library/test_gust_turbulence.py`); a sensor from its datasheet
   noise figures, quantisation, latency and dropout, whose output matches
   the Allan deviation its figures predict (`test/library/test_sensor.py`);
+  N, B and K read back from a sensor's Allan deviation, N and K within
+  10 % and B within 15 % on a 20 000 s record
+  (`test/library/test_allan_terms.py`);
   a campaign that maps pass and fail over a box and brackets the
   boundary (`test/uq/test_campaign.py`)
 - **What doesn't**: Dryden only, no von Kármán form; intensities and
@@ -830,7 +834,9 @@ Each entry has the same shape:
   rotational gust components. The sensor's bias-instability floor holds
   from about 30 sample periods to about 1000 s; it has no turn-on bias;
   its latency is a whole number of samples; a dropout is independent per
-  sample and loses every channel together. A campaign samples with a
+  sample and loses every channel together. `allan_terms` fits the white
+  noise, bias instability and rate random walk only (no quantisation or
+  rate-ramp term), one channel at a time. A campaign samples with a
   Latin hypercube only and finds the boundary only along segments
   between neighbouring samples of opposite outcome
 - **Workaround**: shape a von Kármán spectrum with a transfer function

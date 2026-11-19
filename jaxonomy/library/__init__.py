@@ -208,7 +208,9 @@ from .random import (
     RandomNumber,
     Sensor,
     WhiteNoise,
+    AllanTerms,
     allan_deviation,
+    allan_terms,
 )
 
 from .runtime_assurance import RuntimeAssurance, Takeover
@@ -577,6 +579,8 @@ __all__ = [
     "WhiteNoise",
     "Sensor",
     "allan_deviation",
+    "AllanTerms",
+    "allan_terms",
     "FAULT_KINDS",
     "Fault",
     "FaultSpec",

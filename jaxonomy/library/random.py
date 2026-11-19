@@ -23,6 +23,8 @@ __all__ = [
     "WhiteNoise",
     "Sensor",
     "allan_deviation",
+    "AllanTerms",
+    "allan_terms",
 ]
 
 # NOTE: Pure-numpy versions of RandomNumber and WhiteNoise are not yet implemented.
@@ -684,3 +686,98 @@ def allan_deviation(y, dt, taus):
         d = theta[2 * mi :] - 2 * theta[mi : n + 1 - mi] + theta[: n + 1 - 2 * mi]
         adev[i] = np.sqrt(np.mean(d**2, axis=0) / 2) / (mi * dt)
     return m * dt, adev
+
+
+class AllanTerms(NamedTuple):
+    """The noise terms :func:`allan_terms` reads from an Allan deviation.
+
+    Attributes:
+        N: The white noise density (angle or velocity random walk), in
+            units/sqrt(Hz), i.e. units * sqrt(s); ``Sensor``'s ``noise_density``.
+        B: The bias instability, in units; ``Sensor``'s ``bias_instability``
+            (the floor of the deviation is ``0.664 * B``).
+        K: The rate random walk, in units/sqrt(s); ``Sensor``'s
+            ``rate_random_walk``.
+        tau: The cluster times fitted, in seconds.
+        fitted_adev: The fitted Allan deviation at each of them, in units.
+    """
+
+    N: float
+    B: float
+    K: float
+    tau: np.ndarray
+    fitted_adev: np.ndarray
+
+
+def allan_terms(tau, adev, samples, dt) -> AllanTerms:
+    """The white noise ``N``, bias instability ``B`` and rate random walk ``K``
+    of an Allan deviation, as IEEE Std 952-1997 (Annex C) defines them.
+
+    Fits
+    ```
+    sigma(tau)**2 = N**2 / tau + (2 ln 2 / pi) * B**2 + K**2 * tau / 3
+    ```
+    the standard's form, whose flat term is ``(2 ln 2 / pi) B**2`` (a floor
+    of ``sqrt(2 ln 2 / pi) B = 0.664 B``), as ``Sensor`` takes ``B``. The fit
+    is a weighted non-negative least squares on ``sigma**2``, linear in
+    ``(N**2, B**2, K**2)``. Each cluster time is weighted by its confidence:
+    with ``n = samples`` and ``m = tau / dt`` samples per cluster, the
+    estimate's relative error is ``d = 1 / sqrt(2 (n / m - 1))`` (IEEE Std
+    952-1997, Annex C; El-Sheimy, Hou and Niu, IEEE Trans. Instrum. Meas.
+    57(1), 2008), so ``sigma**2`` has standard error ``2 d sigma**2`` and
+    weight ``1 / (2 d sigma**2)**2``. ``sigma**2`` in the weights is the
+    fitted curve, refined from the measured one over three passes, so a
+    point that happens to scatter low does not pull the fit down.
+
+    Args:
+        tau: The cluster times, in seconds, as :func:`allan_deviation`
+            returns them; each at most half the record.
+        adev: The Allan deviation of one channel at each, in the units of the
+            signal, shape ``(len(tau),)``.
+        samples: The number of samples of the record ``adev`` was computed
+            from.
+        dt: Its sample period, in seconds.
+
+    Returns:
+        An :class:`AllanTerms` with ``N``, ``B``, ``K`` and the fitted curve.
+        A term the data does not support is 0.
+    """
+    from scipy.optimize import nnls
+
+    tau = np.asarray(tau, dtype=float)
+    adev = np.asarray(adev, dtype=float)
+    if tau.ndim != 1 or adev.shape != tau.shape:
+        raise ValueError(
+            f"allan_terms takes one channel: adev must have the shape of tau "
+            f"{tau.shape}, got {adev.shape}; pass adev[:, i] for channel i"
+        )
+    if not (np.isfinite(adev).all() and np.all(adev >= 0)):
+        raise ValueError("allan_terms: adev must be finite and non-negative")
+    m = tau / dt
+    if np.any(m < 1 - 1e-9) or np.any(2 * m > samples * (1 + 1e-9)):
+        raise ValueError(
+            f"cluster times must lie between dt = {dt} and samples * dt / 2 = "
+            f"{samples * dt / 2} for {samples} samples, got {tau}"
+        )
+    relative = 1.0 / np.sqrt(2.0 * (samples / m - 1.0))
+    variance = adev**2
+    basis = np.stack(
+        [1.0 / tau, np.full_like(tau, 2.0 * np.log(2.0) / np.pi), tau / 3.0], axis=1
+    )
+
+    def solve(expected):
+        w = 1.0 / (2.0 * relative * expected)
+        design = basis * w[:, None]
+        scale = np.linalg.norm(design, axis=0)
+        coef, _ = nnls(design / scale, variance * w)
+        return coef / scale
+
+    coef = np.zeros(3)
+    if np.any(variance > 0):
+        coef = solve(np.where(variance > 0, variance, variance[variance > 0].min()))
+        for _ in range(3):
+            coef = solve(basis @ coef)
+    n_, b_, k_ = np.sqrt(coef)
+    return AllanTerms(
+        N=float(n_), B=float(b_), K=float(k_), tau=tau, fitted_adev=np.sqrt(basis @ coef)
+    )
