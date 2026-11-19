@@ -2645,6 +2645,22 @@ class Simulator:
         )
         track_finite = (lambda prev, new: new) if defer_finite else track_last_finite
 
+        # A window's steps record into a small stage, written to the results
+        # buffers when it fills (``_stage_rows``). Not with fixed-interval
+        # results, per-signal buffers or the solver states on the record,
+        # which write their own buffers on every step.
+        stage_rows = 0
+        if (
+            windowed
+            and results_data is not None
+            and not record_fixed
+            and not self.results_recorder.record_solver_states
+            and not self.enable_autodiff
+            and backend.active_backend == "jax"
+            and getattr(results_data._solution_data, "per_signal_buffers", None) is None
+        ):
+            stage_rows = _stage_rows(results_data)
+
         def _ode_step(carry):
             _, solver_state, context_t0, results_data, zc_events = carry
 
@@ -2788,7 +2804,21 @@ class Simulator:
                     def _inner(c):
                         return _cond_fun(c) & window_open(c[1])
 
-                carry = loop(_inner, _ode_step, carry)
+                if stage_rows:
+                    # Steps fill the stage while the window is open, with
+                    # room for a step's two rows (its start and a crossing).
+                    def _filling(c):
+                        return _inner(c) & (c[3].count <= stage_rows - 2)
+
+                    def _stage_and_flush(c):
+                        staged = loop(
+                            _filling, _ode_step, (*c[:3], c[3].stage(stage_rows), c[4])
+                        )
+                        return (*staged[:3], c[3].flush(staged[3]), staged[4])
+
+                    carry = backend.while_loop(_inner, _stage_and_flush, carry)
+                else:
+                    carry = loop(_inner, _ode_step, carry)
                 state = carry[1]
                 if defer_finite:
                     state = solver.last_finite(state, entered)
@@ -4278,6 +4308,29 @@ def _has_results_data(val: Any) -> bool:
             val, is_leaf=lambda x: isinstance(x, JaxResultsData)
         )
     )
+
+
+# The stage's arrays are at most this many bytes (``_stage_rows``): XLA:CPU
+# runs a loop body whose buffers are all small on one thread, and may split a
+# body that writes the results buffers over its intra-op thread pool, where
+# each step then moves between threads and costs several times its work.
+_STAGE_BYTES = 512
+_STAGE_MAX_ROWS = 32
+
+
+def _stage_rows(results_data) -> int:
+    """How many rows a window's stage holds for ``results_data``'s signals
+    (0: too wide a signal to stage)."""
+    solution = results_data._solution_data
+    widest = max(
+        [solution.time.dtype.itemsize]
+        + [
+            int(np.prod(v.shape[1:])) * v.dtype.itemsize
+            for v in solution.outputs.values()
+        ]
+    )
+    rows = min(_STAGE_MAX_ROWS, _STAGE_BYTES // widest, solution.buffer_length)
+    return rows if rows >= 3 else 0
 
 
 def _recording_while_loop(

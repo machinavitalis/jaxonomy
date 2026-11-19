@@ -53,7 +53,7 @@ if TYPE_CHECKING:
     from ..typing import Array
 
 
-__all__ = ["JaxResultsData", "PerSignalBuffer", "InterpolantBuffer"]
+__all__ = ["JaxResultsData", "PerSignalBuffer", "InterpolantBuffer", "StagedRows"]
 
 
 class InterpolantBuffer(NamedTuple):
@@ -484,41 +484,16 @@ class JaxResultsData(AbstractResultsData):
             interpolant_template=interpolant_template,
         )
 
-    def update(
-        self,
-        context: ContextBase,
-        ode_solver_state: Optional[object] = None,
-    ) -> JaxResultsData:
-        """Update the simulation solution with the results of a simulation step.
-
-        This stores the current state of the system in the buffer arrays corresponding
-        to the recorded signals.
-
-        Args:
-            context (ContextBase):
-                The simulation context at the end of the simulation step.
-
-        Returns:
-            JaxResultsData: The updated simulation solution data.
-        """
-
-        # Index of the current major step in the solution data buffer.
+    def _record_row(self, t, y):
+        """The plain buffers after recording the row ``(t, y)``: the outputs,
+        the time vector, the next free index and the stride."""
         index = self.buffer_index
-
-        # The time buffer is created all-inf (``_make_empty_solution``) and its
-        # index never returns to 0 (an overflow decimates to ``half``), so it
-        # needs no reset here: a select over it was a full pass over the buffer
-        # on every recorded step.
 
         # T-138 decimation: only every ``record_stride``-th update call
         # consumes a buffer slot.  Unfired calls write to an out-of-bounds
         # index with mode="drop" — an O(1) no-op — so the hot path stays
         # at legacy cost while stride == 1 (the pre-overflow common case).
         fired = (self.step_count % self.record_stride) == 0
-
-        # In this case we only need to get the signal at the current step,
-        # since there are no intermediate steps from the ODE solver.
-        y = self.eval_sources(context)
 
         write_idx = jnp.where(fired, index, self.buffer_length)
         outputs = {
@@ -528,7 +503,7 @@ class JaxResultsData(AbstractResultsData):
 
         # Set the current entry of the time vector to the current time.
         # Unused entries stay inf, indicating unused buffer slots.
-        time = self.time.at[write_idx].set(context.time, mode="drop")
+        time = self.time.at[write_idx].set(t, mode="drop")
 
         buffer_index = index + jnp.where(fired, 1, 0)
 
@@ -567,6 +542,104 @@ class JaxResultsData(AbstractResultsData):
         buffer_index = jnp.where(buffer_full, half, buffer_index)
         record_stride = jnp.where(
             buffer_full, self.record_stride * 2, self.record_stride
+        )
+        return outputs, time, buffer_index, record_stride
+
+    def stage(self, capacity: int) -> "StagedRows":
+        """An empty stage of ``capacity`` rows for this buffer's signals."""
+        return StagedRows(
+            time=jnp.full((capacity,), jnp.inf, dtype=self.time.dtype),
+            values={
+                key: jnp.zeros((capacity, *v.shape[1:]), dtype=v.dtype)
+                for key, v in self.outputs.items()
+            },
+            count=jnp.zeros((), dtype=jnp.asarray(self.buffer_index).dtype),
+            source_dict=self.source_dict,
+        )
+
+    def append_staged(self, stage: "StagedRows") -> JaxResultsData:
+        """The buffer after recording the staged rows in order: what as many
+        ``update`` calls at those rows would leave. While every row is kept
+        and none fills the buffer, the rows are written as one block."""
+        n = stage.count
+        capacity = stage.time.shape[0]
+        start = self.buffer_index
+
+        def _block(rd):
+            keep = jnp.arange(capacity) < n
+
+            def _write(buf, rows):
+                old = lax.dynamic_slice_in_dim(buf, start, capacity)
+                mask = keep.reshape((capacity,) + (1,) * (rows.ndim - 1))
+                return lax.dynamic_update_slice_in_dim(
+                    buf, jnp.where(mask, rows, old), start, 0
+                )
+
+            return dataclasses.replace(
+                rd,
+                time=_write(rd.time, stage.time),
+                outputs={k: _write(v, stage.values[k]) for k, v in rd.outputs.items()},
+                n_steps=rd.n_steps + n,
+                buffer_index=start + n,
+                step_count=rd.step_count + n,
+            )
+
+        def _rows(rd):
+            def _one(i, rd):
+                y = {k: v[i] for k, v in stage.values.items()}
+                outputs, time, buffer_index, record_stride = rd._record_row(
+                    stage.time[i], y
+                )
+                return dataclasses.replace(
+                    rd,
+                    outputs=outputs,
+                    time=time,
+                    n_steps=rd.n_steps + 1,
+                    buffer_index=buffer_index,
+                    record_stride=record_stride,
+                    step_count=rd.step_count + 1,
+                )
+
+            return lax.fori_loop(0, n, _one, rd)
+
+        fits = (
+            (self.record_stride == 1)
+            & (start + capacity <= self.buffer_length)
+            & (start + n < self.buffer_length)
+        )
+        return lax.cond(fits, _block, _rows, self)
+
+    def update(
+        self,
+        context: ContextBase,
+        ode_solver_state: Optional[object] = None,
+    ) -> JaxResultsData:
+        """Update the simulation solution with the results of a simulation step.
+
+        This stores the current state of the system in the buffer arrays corresponding
+        to the recorded signals.
+
+        Args:
+            context (ContextBase):
+                The simulation context at the end of the simulation step.
+
+        Returns:
+            JaxResultsData: The updated simulation solution data.
+        """
+
+        # Index of the current major step in the solution data buffer.
+        index = self.buffer_index
+
+        # The time buffer is created all-inf (``_make_empty_solution``) and its
+        # index never returns to 0 (an overflow decimates to ``half``), so it
+        # needs no reset here: a select over it was a full pass over the buffer
+        # on every recorded step.
+
+        # In this case we only need to get the signal at the current step,
+        # since there are no intermediate steps from the ODE solver.
+        y = self.eval_sources(context)
+        outputs, time, buffer_index, record_stride = self._record_row(
+            context.time, y
         )
 
         # T-013a-followup-mode-a-buffers: when per-signal buffers are
@@ -776,3 +849,37 @@ jax.tree_util.register_pytree_node(
     _solution_flatten,
     _solution_unflatten,
 )
+
+
+@jax.tree_util.register_pytree_node_class
+class StagedRows:
+    """Rows recorded at the simulator's save points, held in a few small
+    arrays until :meth:`JaxResultsData.append_staged` writes them to the
+    results buffers. ``update`` takes a save point as
+    :meth:`JaxResultsData.update` does, so the step loop records into it the
+    same way; the step loop's body then touches no results buffer, and
+    XLA:CPU runs it on one thread (it splits a loop body whose buffers are
+    large over its thread pool, which costs more than the step)."""
+
+    def __init__(self, time, values, count, source_dict):
+        self.time = time
+        self.values = values
+        self.count = count
+        self.source_dict = source_dict
+
+    def update(self, context, ode_solver_state=None):
+        y = {key: source.eval(context) for key, source in self.source_dict.items()}
+        i = self.count
+        return StagedRows(
+            time=self.time.at[i].set(context.time),
+            values={k: v.at[i].set(y[k]) for k, v in self.values.items()},
+            count=i + 1,
+            source_dict=self.source_dict,
+        )
+
+    def tree_flatten(self):
+        return (self.time, self.values, self.count), self.source_dict
+
+    @classmethod
+    def tree_unflatten(cls, source_dict, children):
+        return cls(*children, source_dict)

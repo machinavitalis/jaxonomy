@@ -171,6 +171,14 @@ class ResultsData:
         solution = self._solution_data.update(*args, **kwargs)
         return ResultsData(solution)
 
+    def stage(self, capacity: int):
+        """An empty stage of ``capacity`` rows (JAX backend): see ``flush``."""
+        return self._solution_data.stage(capacity)
+
+    def flush(self, stage) -> ResultsData:
+        """The results after the rows ``stage`` recorded, written in order."""
+        return ResultsData(self._solution_data.append_staged(stage))
+
     def finalize(self):
         return self._solution_data.finalize()
 

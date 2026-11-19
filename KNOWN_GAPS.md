@@ -147,6 +147,27 @@ Each entry has the same shape:
 - **Workaround**: none needed for correctness; a model run many times can be
   batched with `simulate_batch`
 
+### Performance — the step loop on one thread, where its arrays are small
+
+- **Area**: `simulate` on the CPU backend
+- **Status**: known limitation
+- **What works**: on the JAX backend the step loop records into a stage of
+  a few rows, so on a small model the loop that runs every step touches
+  only small arrays and XLA's CPU runtime runs it on the calling thread
+- **What doesn't**: XLA's CPU runtime may split a loop body that touches a
+  large array over its intra-op thread pool; once the body's work is not
+  done when the runtime checks, the loop continues asynchronously and every
+  iteration moves between threads, which does several times the work of
+  the step, and whether it happens varies from process to process. The
+  step loop still touches large arrays when a recorded signal is wide (more
+  than about 20 values a row), with fixed-interval results, per-signal buffers or
+  the solver's states on the record, in a batch, with autodiff, and when
+  the model's own state or Jacobian is large
+- **Workaround**: where one run per process matters more than parallel work
+  inside a kernel, start the process with `PJRT_NPROC=1`, which sizes the
+  CPU client's thread pool to one thread (read when JAX creates its CPU
+  client); it does not change the answer
+
 ### Performance — a diagram copy per sweep value costs a copy and a context
 
 - **Area**: `Diagram.with_parameters({...})` in a Python loop
