@@ -81,7 +81,7 @@ from .sampling import (
     sample_parameters,
     scenario_coverage,
 )
-from .sobol import saltelli_sample, sobol_indices
+from .sobol import SobolIndices, saltelli_sample, sobol_indices
 
 __all__ = [
     "BoundaryPoint",
@@ -127,6 +127,7 @@ __all__ = [
     "saltelli_sample",
     "sample_parameters",
     "scenario_coverage",
+    "SobolIndices",
     "sobol_indices",
     "sobol_sequence",
     "split_distributions_by_kind",

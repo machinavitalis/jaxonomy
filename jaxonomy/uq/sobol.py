@@ -49,9 +49,61 @@ import jax.numpy as jnp
 from .distributions import Distribution
 
 __all__ = [
+    "SobolIndices",
     "sobol_indices",
     "saltelli_sample",
 ]
+
+
+class SobolIndices(dict):
+    """The indices by parameter, ``{param_path: {"first_order": ...,
+    "total_order": ...}}`` as a plain ``dict``, and the Saltelli members
+    that gave them.
+
+    Members are numbered ``0 .. N (d + 2) - 1``: the ``N`` rows of ``A``,
+    then of ``B``, then of each ``AB_i`` in the order of the distributions.
+    In simulation mode each is a run that opens alone (:meth:`member`).
+
+    Attributes:
+        batches: The :class:`BatchSimulationResults` that hold the members,
+            in member order (one when ``fused``, ``d + 2`` otherwise); empty
+            in analytic mode.
+        matrices: The matrix each block of ``N`` members comes from
+            (``"A"``, ``"B"``, ``"AB[<param_path>]"``).
+        qoi: The quantity of interest of every member, in member order.
+    """
+
+    def __init__(self, indices, *, batches, matrices, qoi, n_samples):
+        super().__init__(indices)
+        self.batches = tuple(batches)
+        self.matrices = tuple(matrices)
+        self.qoi = qoi
+        self.n_samples = n_samples
+
+    @property
+    def n_members(self) -> int:
+        """``N (d + 2)`` in simulation mode, 0 in analytic mode."""
+        return self.n_samples * len(self.matrices) if self.batches else 0
+
+    def member(self, j: int):
+        """Member ``j`` as a :class:`BatchMember`: its swept values, and as
+        ``values`` its matrix, its row in that matrix and its quantity of
+        interest; ``member(j).replay()`` runs it alone."""
+        if not self.batches:
+            raise ValueError(
+                "this study ran no diagram (analytic mode), so it has no "
+                "member runs to open"
+            )
+        j = int(j)
+        if not 0 <= j < self.n_members:
+            raise IndexError(f"member {j} of {self.n_members}")
+        block, row = divmod(j, self.n_samples)
+        if len(self.batches) == 1:
+            batch, index = self.batches[0], j
+        else:
+            batch, index = self.batches[block], row
+        values = {"matrix": self.matrices[block], "row": row, "qoi": float(self.qoi[j])}
+        return batch.member(index, values=values)
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +224,7 @@ def sobol_indices(
     fused: bool = True,
     n_bootstrap: int | None = None,
     ci_level: float = 0.95,
-) -> dict[str, dict[str, float]]:
+) -> SobolIndices:
     """Variance-based global sensitivity (first-order + total-order Sobol).
 
     Two modes:
@@ -224,10 +276,13 @@ def sobol_indices(
             97.5% percentile bands).
 
     Returns:
-        ``{param_path: {"first_order": float, "total_order": float}}`` by
-        default. When ``n_bootstrap`` is set, two extra keys per parameter
-        are added: ``first_order_ci`` and ``total_order_ci``, each a
-        ``(low, high)`` tuple at the requested confidence level.
+        A :class:`SobolIndices`, a ``dict`` ``{param_path: {"first_order":
+        float, "total_order": float}}``. When ``n_bootstrap`` is set, two
+        extra keys per parameter are added: ``first_order_ci`` and
+        ``total_order_ci``, each a ``(low, high)`` tuple at the requested
+        confidence level. In simulation mode it also holds the
+        ``N (d + 2)`` member runs (``batches``, ``member(j)``), each of
+        which replays alone.
 
     Memory characterisation:
         Fused mode allocates one parameter dict of shape ``((d+2)*N,)`` per
@@ -250,6 +305,7 @@ def sobol_indices(
     names = list(distributions.keys())
     d = len(names)
     N = n_samples
+    ran = []  # the batches simulated, in member order
 
     if diagram is None:
         if fused:
@@ -278,6 +334,7 @@ def sobol_indices(
                 options=options,
                 recorded_signals=recorded_signals,
             )
+            ran.append(res)
             return jnp.asarray(qoi_fn(res))
 
         if fused:
@@ -319,4 +376,10 @@ def sobol_indices(
             entry["first_order_ci"] = s1_ci
             entry["total_order_ci"] = st_ci
         out[name] = entry
-    return out
+    return SobolIndices(
+        out,
+        batches=ran,
+        matrices=["A", "B"] + [f"AB[{name}]" for name in names],
+        qoi=jnp.concatenate([yA, yB, *yABs]),
+        n_samples=N,
+    )
