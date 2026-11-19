@@ -484,6 +484,9 @@ Each entry has the same shape:
     exponents, but compiling one from an untrusted document is not
     time-bounded (SymPy's expansion and solve), so a service should set its
     own time limit
+  - a group that exports a port straight from a block ahead of one
+    exported through an `IOPort` block reloads with those two ports in
+    swapped order (the exporter writes the `IOPort`'s node first)
   - an acausal component class with no JSON kind cannot be exported:
     `convert` raises `AcausalExportError` for a network holding one
     (`fluid.*`, `planar.PlanarPendulum`, the battery-module cells,

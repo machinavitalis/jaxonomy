@@ -912,6 +912,7 @@ def GroupBlock(
     recorded_signals=None,
     start_time: float = 0.0,
     strict: bool = False,
+    port_names: tuple[list[str], list[str]] = None,
 ) -> Diagram:
     return make_subdiagram(
         block_spec.name,
@@ -929,7 +930,22 @@ def GroupBlock(
         recorded_signals=recorded_signals,
         start_time=start_time,
         strict=strict,
+        port_names=port_names,
     )
+
+
+def _exported_port_names(node_names: list[str], block_names: list[str]) -> list[str]:
+    """A group's port names: those of its node when they name each exported
+    port once, else the names of its Inport (Outport) blocks. The exporter
+    writes the exported names on the node; an Inport it adds for a port
+    exported straight from a block is named after that block."""
+    if (
+        len(node_names) == len(block_names)
+        and all(node_names)
+        and len(set(node_names)) == len(node_names)
+    ):
+        return list(node_names)
+    return block_names
 
 
 def register_reference_submodel(ref_id: str, model: model_json.Model):
@@ -1022,6 +1038,7 @@ def make_subdiagram(
     start_time: float = 0.0,
     model_parameters: dict[str, Parameter] = None,
     strict: bool = False,
+    port_names: tuple[list[str], list[str]] = None,
 ) -> Diagram:
     if namespace_params is None:
         namespace_params = {}
@@ -1183,6 +1200,10 @@ def make_subdiagram(
                     recorded_signals=recorded_signals,
                     start_time=start_time,
                     strict=strict,
+                    port_names=(
+                        [port.name for port in block_spec.inputs],
+                        [port.name for port in block_spec.outputs],
+                    ),
                 )
             # branch for normal 'blocks'. not subdiagrams.
             else:
@@ -1426,13 +1447,16 @@ def make_subdiagram(
             ) from exc
 
     # Export the input port of any Inport
-    for input_port_id_key in exported_inputs:
-        inport_name = blocks[input_port_id_key].name
+    inport_names = [blocks[key].name for key in exported_inputs]
+    outport_names = [blocks[key].name for key in exported_outputs]
+    if port_names is not None:
+        inport_names = _exported_port_names(port_names[0], inport_names)
+        outport_names = _exported_port_names(port_names[1], outport_names)
+    for input_port_id_key, inport_name in zip(exported_inputs, inport_names):
         builder.export_input(blocks[input_port_id_key].input_ports[0], name=inport_name)
 
     # Export the output port of any Outport
-    for output_port_id_key in exported_outputs:
-        outport_name = blocks[output_port_id_key].name
+    for output_port_id_key, outport_name in zip(exported_outputs, outport_names):
         builder.export_output(
             blocks[output_port_id_key].output_ports[0], name=outport_name
         )
