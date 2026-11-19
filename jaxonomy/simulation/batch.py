@@ -101,7 +101,8 @@ class BatchMember:
     _batch: Any = dataclasses.field(default=None, repr=False, compare=False)
 
     def replay(self) -> SimulationResults:
-        """Run this member alone; see :meth:`BatchSimulationResults.replay`."""
+        """Run this member again, its row bit for bit; see
+        :meth:`BatchSimulationResults.replay`."""
         if self._batch is None:
             raise ValueError("this member was not taken from a batch result")
         return self._batch.replay(self.index)
@@ -172,9 +173,17 @@ class BatchSimulationResults:
         )
 
     def replay(self, idx: int) -> SimulationResults:
-        """Run member ``idx`` alone with ``simulate``: the diagram with the
-        row's values, its job seed, and the batch's options, recorded signals
-        and results options. Its outputs equal row ``idx`` bit for bit.
+        """Run member ``idx`` again from the row's values and job seed, with
+        the batch's options, recorded signals and results options. Its
+        outputs equal row ``idx`` bit for bit.
+
+        On the kernel and loop paths the member runs alone with ``simulate``.
+        A vmap batch's vectorised kernel can round differently from a single
+        run, so its member runs through that kernel again, at the batch's
+        size and on its devices, every row a copy of the member: this
+        compiles nothing while the batch's kernel is cached, but costs one
+        batch run, and the result has no final ``context`` (the kernel
+        returns none) and the row's manifest as its ``provenance``.
 
         Available on a result returned by :func:`simulate_batch`.
         """
@@ -187,6 +196,19 @@ class BatchSimulationResults:
         if not 0 <= idx < self.size:
             raise IndexError(f"member {idx} is outside a batch of {self.size}")
         run = self._run
+        if self.used_vmap:
+            members = _Copies(run["diagram"], self.parameters, self.size, run["seed"], idx)
+            again = _simulate_batch_kernel(
+                run["diagram"], run["t_span"], run["kernel_options"],
+                run["recorded_signals"], run["results_options"], True, members,
+                devices=run["devices"],
+            )
+            return SimulationResults(
+                None,
+                time=again.time,
+                outputs={k: v[0] for k, v in again.outputs.items()},
+                provenance=None if self.manifests is None else self.manifests[idx],
+            )
         diagram = run["diagram"]
         member = diagram.with_parameters(
             {path: jnp.asarray(v) for path, v in self.member_parameters(idx).items()}
@@ -955,6 +977,19 @@ class _Members:
         return rows
 
 
+class _Copies(_Members):
+    """``n`` copies of member ``index`` of a batch: that member at the
+    batch's size, for a replay through its vectorised kernel."""
+
+    def __init__(self, diagram, param_batches, n, seed, index):
+        rows = {p: np.broadcast_to(v[index], np.shape(v)) for p, v in param_batches.items()}
+        super().__init__(diagram, rows, n, seed)
+        self.index = index
+
+    def start(self, context, i):
+        return super().start(context, self.index)
+
+
 # ---------------------------------------------------------------------------
 # Kernel path (single JIT compilation, optional vmap)
 # ---------------------------------------------------------------------------
@@ -1032,10 +1067,10 @@ def simulate_batch(
         jax.config.update("jax_num_cpu_devices", 8)   # first, before any JAX call
         results = simulate_batch(..., use_vmap=True, devices=8)
 
-    (or ``XLA_FLAGS=--xla_force_host_platform_device_count=8``). A member's
-    row is the same on any number of devices, and still replays alone from
-    its seed; :func:`estimate_batch_cost` with the same ``devices`` prices
-    the run before it starts.
+    (or the environment variable ``JAX_NUM_CPU_DEVICES=8``, read when JAX
+    starts). A member's row is the same on any number of devices, and still
+    replays from its seed; :func:`estimate_batch_cost` with the same
+    ``devices`` prices the run before it starts.
 
     **Reproducing a member.** With ``seed=N`` (a job seed, as for
     :func:`simulate`), member ``i`` runs with the job seed
@@ -1046,7 +1081,10 @@ def simulate_batch(
         simulate(diagram.with_parameters(row), ..., seed=results.seeds[i])
 
     gives row ``i`` bit for bit (same options, recorded signals and results
-    options). The solver ``"auto"`` resolves to is picked once, from member
+    options), except on the vmap path, whose vectorised kernel can round
+    differently from a single run (in the last digits);
+    ``results.replay(i)`` gives row ``i`` bit for bit on every path. The
+    solver ``"auto"`` resolves to is picked once, from member
     0, as ``simulate`` picks it. A random block built with
     ``fold_in_batch_index=True`` draws a stream of its own in each member:
     from the job seed when there is one, otherwise from
@@ -1208,6 +1246,10 @@ def simulate_batch(
         options=options,
         recorded_signals=recorded_signals,
         results_options=results_options,
+        # what the kernel paths ran with, for a vmap member's replay
+        kernel_options=opts,
+        seed=seed,
+        devices=devices,
     )
     if provenance_manifest is not None:
         result.provenance = provenance_manifest
@@ -1523,8 +1565,8 @@ def _resolve_devices(devices):
                 f"simulate_batch: devices={k} but JAX has {len(available)} "
                 f"device(s). On a CPU, ask for more before JAX starts: "
                 f"jax.config.update('jax_num_cpu_devices', {k}) as the first "
-                f"JAX call of the process, or XLA_FLAGS="
-                f"--xla_force_host_platform_device_count={k}."
+                f"JAX call of the process, or the environment variable "
+                f"JAX_NUM_CPU_DEVICES={k}."
             )
         devices = available[:k]
     devices = list(devices)

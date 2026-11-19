@@ -79,6 +79,7 @@ print("RESULT " + json.dumps({
     "equal": bool(np.array_equal(np.asarray(one.outputs["x"]), np.asarray(four.outputs["x"]))),
     "seeds": four.seeds == one.seeds,
     "alone": bool(np.array_equal(np.asarray(alone.outputs["x"]), np.asarray(four.outputs["x"])[i])),
+    "replay": bool(np.array_equal(np.asarray(four.replay(i).outputs["x"]), np.asarray(four.outputs["x"])[i])),
     "price": price.wall_time, "method": price.method, "too_many": too_many,
 }))
 """
@@ -102,9 +103,37 @@ def test_a_batch_sharded_over_devices_has_the_rows_of_one_device():
     out = _run(_ROWS)
     assert out["devices"] == 4
     assert out["shape"][0] == 10
-    assert out["equal"] and out["seeds"] and out["alone"]
+    assert out["equal"] and out["seeds"] and out["alone"] and out["replay"]
     assert out["price"] > 0 and "over 4 devices" in out["method"]
     assert "jax_num_cpu_devices" in out["too_many"]
+    assert "JAX_NUM_CPU_DEVICES=64" in out["too_many"]
+
+
+def test_asking_for_more_devices_than_jax_has_names_how_to_get_them():
+    """Refused before anything runs, naming the two settings JAX reads when it
+    starts: the ``jax_num_cpu_devices`` option and the environment variable
+    ``JAX_NUM_CPU_DEVICES``."""
+    import jax
+    import jax.numpy as jnp
+
+    import jaxonomy
+    from jaxonomy import library as lib
+    from jaxonomy.simulation import SimulatorOptions, simulate_batch
+
+    b = jaxonomy.DiagramBuilder()
+    g = b.add(lib.Constant(1.0, name="g"))
+    x = b.add(lib.Integrator(0.0, name="x"))
+    b.connect(g.output_ports[0], x.input_ports[0])
+    d = b.build()
+    k = len(jax.devices()) + 1
+    with pytest.raises(ValueError) as info:
+        simulate_batch(d, (0.0, 1.0), {"g.value": jnp.ones(2)},
+                       options=SimulatorOptions(max_major_steps=10),
+                       recorded_signals={"x": x.output_ports[0]}, use_vmap=True, devices=k)
+    message = str(info.value)
+    assert f"devices={k}" in message
+    assert f"jax.config.update('jax_num_cpu_devices', {k})" in message
+    assert f"JAX_NUM_CPU_DEVICES={k}" in message
 
 
 _SPEED = _PRELUDE + r"""

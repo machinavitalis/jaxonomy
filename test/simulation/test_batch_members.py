@@ -144,6 +144,78 @@ def test_each_member_replays_alone_from_its_seed(path):
     assert len({m.config_hash for m in res.manifests}) == 3
 
 
+def _motor_loop():
+    """A PI speed loop around a DC motor: a model on which the vectorised
+    kernel and a single run round differently."""
+    b = jaxonomy.DiagramBuilder()
+    ref = b.add(lib.Constant(40.0, name="ref"))
+    err = b.add(lib.Adder(2, operators="+-", name="err"))
+    kp, ki = b.add(lib.Gain(0.2, name="kp")), b.add(lib.Gain(2.0, name="ki"))
+    integ = b.add(lib.Integrator(0.0, name="err_int"))
+    v = b.add(lib.Adder(2, name="v"))
+    volt = b.add(lib.Adder(3, operators="+--", name="volt"))
+    i, w = b.add(lib.Integrator(0.0, name="i")), b.add(lib.Integrator(0.0, name="w"))
+    gains = {n: b.add(lib.Gain(g, name=n)) for n, g in
+             (("inv_L", 100.0), ("R", 2.0), ("Ke", 0.1), ("Kt", 0.1), ("b", 0.001), ("inv_J", 500.0))}
+    torque = b.add(lib.Adder(2, operators="+-", name="torque"))
+    g = gains
+    for src, (dst, k) in (
+        (ref, (err, 0)), (w, (err, 1)), (err, (kp, 0)), (err, (integ, 0)), (integ, (ki, 0)),
+        (kp, (v, 0)), (ki, (v, 1)), (v, (volt, 0)), (g["R"], (volt, 1)), (g["Ke"], (volt, 2)),
+        (volt, (g["inv_L"], 0)), (g["inv_L"], (i, 0)), (i, (g["R"], 0)), (i, (g["Kt"], 0)),
+        (w, (g["Ke"], 0)), (w, (g["b"], 0)), (g["Kt"], (torque, 0)), (g["b"], (torque, 1)),
+        (torque, (g["inv_J"], 0)), (g["inv_J"], (w, 0)),
+    ):
+        b.connect(src.output_ports[0], dst.input_ports[k])
+    return b.build(name="loop"), {"w": w.output_ports[0]}
+
+
+def _folded_integrator():
+    """A random block with a stream per member and a pinned one, summed into
+    an integrator: no draw from entropy, so it replays without a job seed."""
+    b = jaxonomy.DiagramBuilder()
+    folded = b.add(lib.UniformRandomNumber(
+        0.1, low=-1.0, high=1.0, seed=7, fold_in_batch_index=True, name="folded"))
+    pinned = b.add(lib.RandomNumber(dt=0.1, seed=3, name="pinned"))
+    total = b.add(lib.Adder(2, name="sum"))
+    g = b.add(lib.Gain(1.0, name="gain"))
+    y = b.add(lib.Integrator(0.0, name="y"))
+    b.connect(folded.output_ports[0], total.input_ports[0])
+    b.connect(pinned.output_ports[0], total.input_ports[1])
+    b.connect(total.output_ports[0], g.input_ports[0])
+    b.connect(g.output_ports[0], y.input_ports[0])
+    return b.build(name="root")
+
+
+@pytest.mark.parametrize("seed", [3, None], ids=["job_seed", "no_job_seed"])
+def test_a_vmapped_member_replays_bit_for_bit(seed):
+    """A vmap batch's member replays through the batch's own vectorised
+    kernel, so its replay equals its row bit for bit even where a single run
+    rounds differently (the motor), with its random blocks seeded as in the
+    batch (the noisy integrator)."""
+    opts = SimulatorOptions(max_major_steps=2000, buffer_length=1000, record_provenance=True)
+    grid = ResultsOptions(mode=ResultsMode.fixed_interval, fixed_results_interval=0.01)
+    motor, motor_rec = _motor_loop()
+    noisy = _noisy_integrator() if seed is not None else _folded_integrator()
+    cases = (
+        (motor, motor_rec, {"kp.gain": jnp.linspace(0.1, 0.5, 5)}),
+        (noisy, {"y": noisy["y"].output_ports[0]}, {"gain.gain": jnp.asarray([1.0, 2.0, 0.5])}),
+    )
+    for d, rec, sweep in cases:
+        res = simulate_batch(d, (0.0, 1.0), sweep, opts, rec, results_options=grid,
+                             seed=seed, use_vmap=True)
+        (name,) = rec
+        misses = simulate_cache_info()["misses"]
+        for i in range(res.size):
+            row = np.asarray(res.outputs[name][i])
+            for alone in (res.replay(i), res.member(i).replay()):
+                assert np.array_equal(np.asarray(alone.outputs[name]), row), (d.name, i)
+                np.testing.assert_array_equal(alone.time, res.time)
+                assert alone.provenance.config_hash == res.manifests[i].config_hash
+        # the batch's compiled kernel runs the replays
+        assert simulate_cache_info()["misses"] == misses
+
+
 def test_members_differ_by_their_seed_alone():
     d = _noisy_integrator()
     opts = SimulatorOptions(math_backend="jax", max_major_steps=100, buffer_length=500)

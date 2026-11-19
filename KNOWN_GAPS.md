@@ -595,6 +595,12 @@ Each entry has the same shape:
   - block seeds need `blake3`, which `requirements.in` does not install
     on Pyodide/WASM; a seeded run there fails on the missing module
     rather than derive another seed
+  - on the vmap path, `simulate` on a member's values and seed can
+    differ from its row in the last digits (the vectorised kernel rounds
+    differently); `BatchSimulationResults.replay(i)` gives the row bit for
+    bit, at the cost of one batch run and without a final context
+  - with `devices=k`, a shard of one or two members can round differently
+    from the same members on one device
   - randomness inside a `CustomPythonBlock` or a user `LeafSystem` that
     does not come from a block's key is outside the contract
 - **Workaround**: pass `seed=` to the blocks the list above leaves out,
