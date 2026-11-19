@@ -796,6 +796,15 @@ class StateMachine(LeafSystem):
                 period=dt,
                 offset=dt,
             )
+            # The active state's index, after the named outputs, where the
+            # guard-driven chart declares its mode output.
+            self.declare_output_port(
+                lambda _time, state, *_inputs, **_params: (
+                    state.discrete_state.active_state_index
+                ),
+                prerequisites_of_calc=[DependencyTicket.xd],
+                requires_inputs=False,
+            )
         else:
             # T-033: in agnostic (zero-crossing) mode, transitions are
             # documented to fire in *priority order* — the lowest-index

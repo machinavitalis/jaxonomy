@@ -248,7 +248,8 @@ def test_builtin_in_guard_is_not_an_input():
     )
     chart = smb.build(name="chart", time_mode="discrete", dt=0.1)
     assert [p.name for p in chart.input_ports] == ["u", "x"]
-    assert [p.name for p in chart.output_ports] == ["mode"]
+    # the named output, then the active state's index
+    assert [p.name for p in chart.output_ports] == ["mode", "out_1"]
 
 
 def test_a_signal_named_like_a_builtin_stays_an_input():
@@ -258,7 +259,8 @@ def test_a_signal_named_like_a_builtin_stays_an_input():
     smb.add_transition(a, b, guard="level > max", actions=["round = 1.0"])
     chart = smb.build(name="chart", time_mode="discrete", dt=0.1)
     assert [p.name for p in chart.input_ports] == ["level", "max"]
-    assert [p.name for p in chart.output_ports] == ["round"]
+    # the named output, then the active state's index
+    assert [p.name for p in chart.output_ports] == ["round", "out_1"]
     transition = chart._sm.states[0].transitions[0]
     guard = chart._sm.registry.guards[transition.guard_id]
     assert guard(level=2.0, max=1.0, round=0.0)

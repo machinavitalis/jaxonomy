@@ -182,6 +182,7 @@ Pure internal refactors live in commits, not here.
 - **A `ZeroOrderHold` into a continuous block clears its rate crossing** (`detect_rate_mismatches`, `check_rate_transitions`): the hold is the block's sampler. Affects code that expected that crossing reported.
 - **`findop` trims through a `TransportDelay`**, its output taken equal to its input at the equilibrium (its buffer at the steady value), as `linearize` takes it; a loop with a delay in it converges where it stopped short.
 - **An unknown parameter of a known block lists what that block takes** (`simulate_batch`, `with_parameters` paths, `resolve_parameter_path`): the message names every parameter of the block, case-sensitive, before the closest matches. Affects code matching that message.
+- **A chart sampled every `dt` gives its active state** (`StateMachine(time_mode="discrete")`, `StateMachineBuilder.build(time_mode="discrete")`): the active state's index is an output after the named ones, where the guard-driven chart gives its mode, so either chart's state can be recorded or wired. A sampled chart's coverage outputs (`record_coverage=True`) move one index later; by name they are unchanged.
 
 ### Fixed
 
