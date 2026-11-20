@@ -170,6 +170,12 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
   s = jx.library.step_metrics(t, y, final_value=1.0)  # overshoot 20.8 %
   assert s.settled and s.settling_time < 4.0
   ```
+- A convergence check is one call, not a loop:
+  `jx.simulation.tolerance_convergence(system, ctx, t_span, recorded_signals,
+  options=opts)` runs the model at the options' tolerances and a decade either
+  side (or `tolerances=[(rtol, atol), ...]`, loose to tight) on one fixed grid;
+  `.changes[name]` is each signal's largest change per tightening as a
+  fraction of its range, `.converged(0.01)` and `.worst` read it.
 - `influence_graph(system, context)` → an `InfluenceGraph`: the model's
   dependency structure with autodiff Jacobians on every edge. Use it to answer
   "what actually drives this signal" quantitatively rather than structurally —
