@@ -448,6 +448,10 @@ class Sensor(LeafSystem):
             derived from ``N`` and the block's id (DEC-034).
     """
 
+    # It samples its input at ``dt`` by design, as a ``ZeroOrderHold`` does:
+    # the rate check takes it as the sampler of a continuous input.
+    _jaxonomy_resamples_input = True
+
     class SensorState(NamedTuple):
         key: Array
         # the noise of the sample due at the next tick
