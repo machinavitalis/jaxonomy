@@ -858,6 +858,27 @@ def estimate_max_major_steps(
     return max_major_steps
 
 
+def check_run_delays(
+    system: SystemBase, context: ContextBase, concrete_only: bool = False
+) -> None:
+    """Check each delay a run reads from its context against its buffer.
+
+    A ``TransportDelay``'s buffer is sized when the block is initialized; a
+    delay set in a context, or traced, is checked here, where a run reads it
+    (``TransportDelay.check_delay_in_run``). ``concrete_only`` leaves a traced
+    delay to the run's own check.
+    """
+    leaves = getattr(system, "leaf_systems", None)
+    for leaf in leaves if leaves is not None else [system]:
+        check = getattr(leaf, "check_delay_in_run", None)
+        if check is None:
+            continue
+        delay = context[leaf.system_id].parameters["delay_seconds"]
+        if concrete_only and isinstance(delay, jax.core.Tracer):
+            continue
+        check(delay)
+
+
 def _check_options(
     system: SystemBase,
     options: SimulatorOptions,
@@ -1215,6 +1236,10 @@ def simulate(
             for w in result.warnings:
                 warnings.warn(w, UserWarning, stacklevel=2)
         result.raise_if_invalid()
+
+    # A delay set in the context is refused here, before the run compiles;
+    # a traced one is checked by the run itself (``Simulator.initialize``).
+    check_run_delays(system, context, concrete_only=True)
 
     # T-105 Phase 1: opt-in multirate consistency check.  Default
     # ``None`` keeps the existing single-rate path byte-equivalent;
@@ -2552,6 +2577,7 @@ class Simulator:
     def initialize(self, context: ContextBase) -> SimulatorState:
         """Perform initial setup for the simulation."""
         logger.debug("Initializing simulator")
+        check_run_delays(self.system, context)
         # context.state.pprint(logger.debug)
 
         # Initial simulation time as integer (picoseconds)

@@ -56,3 +56,90 @@ def test_an_auto_sized_buffer_grows_with_an_edited_delay():
     diagram, _ = _delayed_ramp(0.05)
     edited = diagram.with_parameters({"delay.delay_seconds": 0.5})
     assert abs(_end_value(edited) - 0.5) < 1e-9
+
+
+# A delay that reaches the run without passing through the block's own
+# initialize: set in a context after it is made, traced by a transformation
+# over it, or swept by a batch. The buffer's shape is fixed by then, so a
+# delay past it is refused where the run reads it.
+
+
+def _with_context_delay(diagram, delay):
+    d = diagram["delay"]
+    ctx = diagram.create_context()
+    return ctx.with_subcontext(
+        d.system_id, ctx[d.system_id].with_parameter("delay_seconds", delay)
+    )
+
+
+def _run(diagram, ctx):
+    d = diagram["delay"]
+    res = jaxonomy.simulate(
+        diagram, ctx, (0.0, 1.0), recorded_signals={"y": d.output_ports[0]}
+    )
+    return res.outputs["y"][-1]
+
+
+def test_a_delay_set_in_a_context_past_the_buffer_is_refused_naming_what_holds_it():
+    diagram, _ = _delayed_ramp(0.05)  # sized for 0.05 s: 9 samples
+    with pytest.raises(BlockParameterError) as info:
+        _run(diagram, _with_context_delay(diagram, 0.5))
+    msg = str(info.value)
+    assert "'delay'" in msg
+    assert "delay_seconds=0.5" in msg
+    assert "history_length=51" in msg
+
+
+def test_a_delay_set_in_a_context_within_the_buffer_runs():
+    diagram, _ = _delayed_ramp(0.5)
+    assert abs(float(_run(diagram, _with_context_delay(diagram, 0.2))) - 0.8) < 1e-9
+
+
+def _integrated_delay(delay):
+    # x(1) = (1 - delay)^2 / 2: the delayed ramp integrated, read from the
+    # final state, so that a transformation over the delay can return it.
+    b = jaxonomy.DiagramBuilder()
+    ramp = b.add(lib.Ramp(start_time=0.0, name="ramp"))
+    d = b.add(lib.TransportDelay(dt=0.01, delay_seconds=delay, name="delay"))
+    x = b.add(lib.Integrator(0.0, name="x"))
+    b.connect(ramp.output_ports[0], d.input_ports[0])
+    b.connect(d.output_ports[0], x.input_ports[0])
+    diagram = b.build()
+
+    def end(value):
+        ctx = _with_context_delay(diagram, value)
+        res = jaxonomy.simulate(diagram, ctx, (0.0, 1.0))
+        return res.context[x.system_id].continuous_state
+
+    return diagram, end
+
+
+def test_a_traced_delay_past_the_buffer_is_refused_naming_what_holds_it():
+    import jax
+
+    _, end = _integrated_delay(0.05)  # sized for 0.05 s
+    run = jax.jit(end)
+    assert abs(float(run(0.03)) - 0.97**2 / 2) < 1e-3
+    with pytest.raises(Exception, match=r"delay_seconds=0\.5.*history_length=51"):
+        jax.block_until_ready(run(0.5))
+
+
+@pytest.mark.parametrize("use_vmap", [False, True])
+def test_a_batch_over_the_delay_past_the_buffer_is_refused(use_vmap):
+    diagram, _ = _delayed_ramp(0.05)
+    d = diagram["delay"]
+    with pytest.raises(Exception, match=r"delay_seconds=0\.5.*history_length=51"):
+        jaxonomy.simulate_batch(
+            diagram, (0.0, 1.0), {"delay.delay_seconds": np.array([0.03, 0.5])},
+            options=jaxonomy.SimulatorOptions(max_major_steps=400),
+            recorded_signals={"y": d.output_ports[0]},
+            use_vmap=use_vmap,
+        )
+
+
+def test_a_gradient_in_a_delay_within_the_buffer_is_unchanged():
+    import jax
+
+    _, end = _integrated_delay(0.5)
+    # dx(1)/d(delay) = -(1 - delay) = -0.8.
+    assert abs(float(jax.jacfwd(end)(0.2)) + 0.8) < 1e-3

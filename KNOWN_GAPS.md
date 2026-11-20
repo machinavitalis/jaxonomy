@@ -410,20 +410,6 @@ Each entry has the same shape:
 - **Workaround**: tighten the state bounds by the margin the plant needs
   between samples.
 
-### Transport delay — a delay set after the context is made
-
-- **Area**: `TransportDelay`
-- **Status**: partial
-- **What works**: a delay longer than the buffer is caught each time the
-  block is initialized (built, copied by `with_parameters`, loaded, or a
-  context made): the buffer is sized from the delay, or refused with
-  `history_length` set (`test/library/test_transport_delay_past_its_buffer.py`)
-- **What doesn't**: a delay that is traced (a sweep or a gradient over it),
-  or set in a context after the context is made, is not checked; past the
-  buffer it reads the oldest sample
-- **Workaround**: change the delay with `with_parameters`, or set
-  `history_length` to cover the longest delay a sweep takes
-
 ### State machines
 
 - **Area**: state-machine modelling

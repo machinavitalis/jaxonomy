@@ -1769,7 +1769,8 @@ class TransportDelay(LeafSystem):
           the block is initialized (a delay changed by ``with_parameters``
           included); a longer delay with ``history_length`` set raises
           ``BlockParameterError``. A delay that is traced, or set in a
-          context after it is made, is not checked.
+          context after it is made, is checked when a run reads it, and
+          refused in the same words if it passes the buffer.
         - ``VariableTransportDelay`` (signal-driven τ) is the natural
           phase-2 extension; it reuses the same ring-buffer machinery
           with the delay sourced from an input port.
@@ -1887,28 +1888,63 @@ class TransportDelay(LeafSystem):
 
     def _fit_buffer_to_delay(self, delay_seconds, sized):
         # The buffer reaches back (history_length - 1) * dt; a longer delay
-        # would read its oldest sample. A traced delay is not checked.
+        # would read its oldest sample. A traced delay is checked where a run
+        # reads it (``check_delay_in_run``).
         try:
             delay = float(delay_seconds)
         except (TypeError, ValueError):  # a tracer raises a TypeError
             return
-        steps = int(np.ceil(max(delay, 0.0) / self.dt - 1e-9))
         if sized:
+            steps = int(np.ceil(max(delay, 0.0) / self.dt - 1e-9))
             self.history_length = max(8, steps + 4)
             return
+        self._refuse_past_buffer(
+            delay, "or leave history_length unset to size it from the delay."
+        )
+
+    def _refuse_past_buffer(self, delay, way_out):
         reach = (self.history_length - 1) * self.dt
-        if delay > reach + 1e-12 * max(1.0, delay):
-            raise BlockParameterError(
-                message=(
-                    f"TransportDelay block {self.name!r}: delay_seconds={delay:g} "
-                    f"passes its buffer, which holds (history_length - 1) * dt = "
-                    f"{reach:g} s (history_length={self.history_length}, "
-                    f"dt={self.dt:g}). Set history_length={steps + 1} or more, or "
-                    "leave history_length unset to size it from the delay."
-                ),
-                system=self,
-                parameter_name="delay_seconds",
-            )
+        if not delay > reach + 1e-12 * max(1.0, delay):
+            return
+        steps = int(np.ceil(max(delay, 0.0) / self.dt - 1e-9))
+        raise BlockParameterError(
+            message=(
+                f"TransportDelay block {self.name!r}: delay_seconds={delay:g} "
+                f"passes its buffer, which holds (history_length - 1) * dt = "
+                f"{reach:g} s (history_length={self.history_length}, "
+                f"dt={self.dt:g}). Set history_length={steps + 1} or more, "
+                + way_out
+            ),
+            system=self,
+            parameter_name="delay_seconds",
+        )
+
+    def check_delay_in_run(self, delay_seconds):
+        """Refuse a run whose delay passes the buffer, as the run reads it.
+
+        The buffer is sized when the block is initialized. A delay that
+        reaches a run another way (set in a context after it is made, traced
+        by ``jax.jit`` or a gradient over it, swept by ``simulate_batch``)
+        runs on that buffer, so the simulator checks it here once per run: a
+        concrete value raises ``BlockParameterError`` before the run, and a
+        traced one raises it from the run when any of its values passes.
+        """
+        way_out = (
+            "or change the delay with with_parameters, which sizes an unset "
+            "history_length: a delay set in a context, or traced, runs on the "
+            "buffer the block was initialized with."
+        )
+        try:
+            delay = float(delay_seconds)
+        except (TypeError, ValueError):  # traced
+            import jax
+
+            def _check(values):
+                self._refuse_past_buffer(float(np.max(np.asarray(values))), way_out)
+
+            jax.debug.callback(_check, delay_seconds)
+            return
+        self._refuse_past_buffer(delay, way_out)
 
     def reset_default_values(
         self, dt=None, delay_seconds=None, initial_output=None, history_length=None
