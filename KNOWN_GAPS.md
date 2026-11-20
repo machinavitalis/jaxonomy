@@ -702,7 +702,11 @@ Each entry has the same shape:
   check even when every discrete crossing is bridged; auto-insertion
   bridges discrete crossings only, so a continuous signal sampled by a
   discrete block is reported, not bridged; auto-inserted bridges are
-  zero-order holds, never `hold="foh"`
+  zero-order holds, never `hold="foh"`; a source's output read by a
+  discrete block (`Sine`, `Step`, `Ramp`) is not reported, by design: a
+  controller sampling its reference is the intended pattern, and the check
+  is for a state or a signal computed from one
+  (`test/simulation/test_rate_crossing_of_a_source.py`)
 - **Workaround**: place a `RateTransition` by hand at a sub-diagram
   boundary or where a first-order hold is wanted, and a `ZeroOrderHold`
   where a discrete block reads a continuous signal

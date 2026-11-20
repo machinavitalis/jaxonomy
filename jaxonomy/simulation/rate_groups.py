@@ -893,6 +893,11 @@ def detect_rate_mismatches(
       sampled there as if wired straight to it. It is reported at the
       connection where it enters the memoryless blocks, with the
       discrete block that samples it in ``RateMismatch.sampled_by``.
+    * A source's output read by a discrete block (a ``Sine``, ``Step`` or
+      ``Ramp``: no state, no period, so ``constant``) is not reported: a
+      controller sampling its reference is the intended pattern. The
+      check is for dynamics, a state or a signal computed from one, read
+      at another rate without a declared sampler.
 
     Blocks that set their period in ``initialize()`` (``PIDDiscrete``,
     ``UnitDelay``, ``FilterDiscrete``, ...) are initialized first when no
