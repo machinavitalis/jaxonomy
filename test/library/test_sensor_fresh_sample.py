@@ -113,3 +113,21 @@ def test_a_flag_passed_on_through_a_memoryless_block_is_still_read_at_any_rate()
     d = b.build()
     jaxonomy.simulate(d, d.create_context(), (0.0, 0.5),
                       options=SimulatorOptions(check_rate_transitions="error"))
+
+
+@pytest.mark.parametrize("shape, seed", [((), None), ((2,), 4)])
+def test_a_sensor_exports_to_itself_through_both_loaders(shape, seed):
+    import json
+
+    from jaxonomy.dashboard.serialization.from_model_json import load_model, load_model_strict
+    from jaxonomy.dashboard.serialization.to_model_json import convert
+
+    b = jaxonomy.DiagramBuilder()
+    u = b.add(lib.Constant(np.ones(shape), name="u"))
+    s = b.add(lib.Sensor(dt=0.2, noise_density=0.1, shape=shape, seed=seed, fresh_output=True, name="s"))
+    b.connect(u.output_ports[0], s.input_ports[0])
+    model, _ = convert(b.build(name="root"))
+    first = json.dumps(model.to_dict())
+    for loader in (load_model, load_model_strict):
+        again, _ = convert(loader(json.loads(first)).diagram)
+        assert json.dumps(again.to_dict()) == first

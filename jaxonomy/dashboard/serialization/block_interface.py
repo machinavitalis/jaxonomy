@@ -290,6 +290,27 @@ def TransferFunctionDiscreteBlock(
     )
 
 
+@_loads(library.Sensor)
+def SensorBlock(discrete_interval, **kwargs):
+    # A document holds the shape as a list and the seed as a number; the
+    # block takes them as a tuple of ints and an int, and writes them so.
+    dt = kwargs.pop("dt", None)
+    seed = kwargs.pop("seed", None)
+    shape = kwargs.pop("shape", ())
+
+    if seed is not None:
+        seed = int(seed)
+    if shape is not None:
+        shape = tuple(int(n) for n in np.ravel(shape))
+
+    return _wrap(library.Sensor)(
+        dt=dt if dt is not None else discrete_interval,
+        seed=seed,
+        shape=shape,
+        **kwargs,
+    )
+
+
 @_loads(library.RandomNumber)
 def RandomNumberBlock(discrete_interval, distribution, **kwargs):
     # Custom wrapper for some deserialization and type conversions
@@ -1592,7 +1613,7 @@ _fcn_map = MappingProxyType(
         "core.Saturate": _wrap(library.Saturate),
         "core.Sawtooth": _wrap(library.Sawtooth),
         "core.ScalarBroadcast": _wrap(library.ScalarBroadcast),
-        "core.Sensor": _wrap_discrete(library.Sensor),
+        "core.Sensor": SensorBlock,
         "core.SignalDatatypeConversion": _wrap(library.SignalDatatypeConversion),
         "core.SineWave": _wrap(library.Sine),
         "core.SINDy": SindyBlock,
