@@ -476,9 +476,10 @@ def _findop(
         elif free_ports:
             input_port = free_ports[0]
         elif system.input_ports:
+            names = ", ".join(port.name for port in system.input_ports)
             raise ValueError(
-                "findop(): system has multiple input ports — pass "
-                "input_port=... explicitly."
+                f"findop(): {system.name} has {len(system.input_ports)} input "
+                f"ports ({names}); pass input_port=... to say which one to hold."
             )
         # else: no input at all (a closed loop): nothing is held.
     input_is_free = any(port is input_port for port in free_ports)

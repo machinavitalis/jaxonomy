@@ -807,6 +807,11 @@ def linearize(
     held at its value at the trim, so a cascade's inner loop is read with
     the loops outside it open, as it is designed.
 
+    ``input_port`` defaults to the system's one input port; a system with
+    several must name one. A system with none (a closed loop whose reference
+    is a source) is linearized with no input: ``B`` and ``D`` have no
+    columns.
+
     ``input_value`` is the input at the operating point; by default, what
     ``input_port`` evaluates to in ``base_context``.  Passing it (e.g. the
     ``u`` of a :func:`findop` result) linearizes at that input without
@@ -872,11 +877,23 @@ def linearize(
         return dataclasses.replace(T, C=-T.C, D=-T.D)
 
     if input_port is None:
-        assert len(system.input_ports) == 1, (
-            "Linearization requires specifying input_port for systems with multiple inputs. "
-            f"System {system.name} has {len(system.input_ports)} input ports."
-        )
-        input_port = system.input_ports[0]
+        if not system.input_ports:
+            # A closed model: its linear model has no input columns.
+            if input_value is not None:
+                raise ValueError(
+                    f"linearize(): {system.name} has no input port, so "
+                    "input_value does not apply."
+                )
+            input_port = _NoInput()
+        elif len(system.input_ports) > 1:
+            names = ", ".join(port.name for port in system.input_ports)
+            raise ValueError(
+                f"linearize(): {system.name} has {len(system.input_ports)} input "
+                f"ports ({names}); pass input_port=... to say which one to "
+                "linearize from."
+            )
+        else:
+            input_port = system.input_ports[0]
 
     if output_port is None:
         if len(system.output_ports) > 1:
@@ -900,6 +917,22 @@ def linearize(
             system, base_context, input_port, output_port, pade_order,
             input_value, discrete_blocks,
         )
+
+
+class _NoInput:
+    """The input of a system with no input port: empty, so the linear model
+    has no ``B`` or ``D`` columns. Stands in for the input port
+    :func:`_linearize` perturbs."""
+
+    system = None
+    name = "no input"
+
+    def eval(self, context):
+        return jnp.zeros((0,))
+
+    @contextlib.contextmanager
+    def fixed(self, u):
+        yield
 
 
 class _OpenedLoop:
@@ -1040,9 +1073,14 @@ def _linearize(
             f"({xc0_flat}). Ensure the base_context has a valid continuous state."
         )
 
+    if opened is not None:
+        entry = {p.system.system_id for p in opened.consumers}
+    elif isinstance(input_port, _NoInput):
+        entry = set()
+    else:
+        entry = None
     passed, held = _blocks_without_continuous_linearization(
-        system, input_port, output_port,
-        entry=None if opened is None else {p.system.system_id for p in opened.consumers},
+        system, input_port, output_port, entry=entry,
     )
     converted = []
     if discrete_blocks == "tustin" and held:
@@ -1156,7 +1194,7 @@ def _linearize(
     operating_point = {"x": xc0[0] if extra else xc0, "u": u0}
 
     delay = 0.0
-    if passed and not pade:
+    if passed and not pade and not isinstance(input_port, _NoInput):
         from ..framework.diagram import Diagram
         from ..framework.flatten import leaf_connections, _resolve_input_locator
 
