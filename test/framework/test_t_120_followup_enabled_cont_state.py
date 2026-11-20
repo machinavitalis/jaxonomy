@@ -221,9 +221,10 @@ def test_state_mode_hold_resumes_after_re_enable():
 # ---------------------------------------------------------------------------
 
 
-def test_state_mode_reset_snaps_to_initial_on_disable():
+def test_state_mode_reset_holds_the_state_through_a_disable():
     """xdot = 1, enable goes 1→0 at t=0.3 with state_mode='reset' and
-    initial_state=0. The state should snap back to 0 on the falling edge."""
+    initial_state=0. A falling edge is no reset: the state holds the 0.3
+    it reached for the rest of the disabled window."""
     diagram, c = _build_with_dynamics(
         _EnableStep(t_off=0.3, name="en"),
         state_mode=EnabledStateMode.RESET,
@@ -234,30 +235,45 @@ def test_state_mode_reset_snaps_to_initial_on_disable():
     res = jaxonomy.simulate(diagram, ctx, (0.0, 0.5), options=opts)
 
     xc = float(np.asarray(res.context[c.system_id].continuous_state))
-    # After the falling edge at t=0.3 the state must be at initial (0.0),
-    # and stays there for the remaining frozen window.
-    assert xc == pytest.approx(0.0, abs=1e-6), (
-        f"reset mode after disable: expected 0.0, got {xc}"
+    # As in hold mode, this source's edge is not an event, so the edge is
+    # where the step that crosses it ends.
+    assert xc == pytest.approx(0.3, abs=5e-2), (
+        f"reset mode after disable: expected the held 0.3, got {xc}"
     )
 
 
-def test_state_mode_reset_nonzero_initial():
-    """initial_state != 0 is honored on the reset snap."""
-    diagram, c = _build_with_dynamics(
-        _EnableStep(t_off=0.3, name="en"),
-        state_mode=EnabledStateMode.RESET,
-        initial_state=-7.5,
-    )
-    ctx = diagram.create_context()
-    opts = jaxonomy.SimulatorOptions(math_backend="jax", max_major_steps=200)
-    res = jaxonomy.simulate(diagram, ctx, (0.0, 0.5), options=opts)
+def _reset_state_at(t_end, initial_state=0.0):
+    """The pulse enables on [0, 0.2), disables on [0.2, 0.4) and enables
+    again from 0.4; xdot = 1 under state_mode='reset'."""
+    from jaxonomy import library
 
-    xc = float(np.asarray(res.context[c.system_id].continuous_state))
-    # State was integrating from -7.5 (xdot=1) up to ~ -7.5 + 0.3 = -7.2,
-    # then snapped back to -7.5 on the disable edge.
-    assert xc == pytest.approx(-7.5, abs=1e-6), (
-        f"reset mode with initial=-7.5: expected -7.5, got {xc}"
+    gated = EnabledSubsystem(
+        lambda u: u, n_inputs=1, state_mode=EnabledStateMode.RESET,
+        state_dynamics=lambda t, x, u: u,
+        initial_state=jnp.asarray(initial_state), name="gated",
     )
+    b = jaxonomy.DiagramBuilder()
+    en = b.add(library.Pulse(amplitude=1.0, period=0.4, pulse_width=0.5, name="en"))
+    u = b.add(Constant(1.0, name="u"))
+    g = b.add(gated)
+    b.connect(en.output_ports[0], g.input_ports[0])
+    b.connect(u.output_ports[0], g.input_ports[1])
+    d = b.build()
+    opts = jaxonomy.SimulatorOptions(rtol=1e-9, atol=1e-11)
+    r = jaxonomy.simulate(d, d.create_context(), (0.0, t_end), options=opts)
+    return float(np.asarray(r.context[g.system_id].continuous_state))
+
+
+def test_state_mode_reset_holds_at_the_falling_edge():
+    # Disabled at 0.2: the state holds the 0.2 it reached.
+    assert _reset_state_at(0.3) == pytest.approx(0.2, abs=1e-6)
+
+
+def test_state_mode_reset_snaps_to_initial_at_the_rising_edge():
+    # Enabled again at 0.4: the state starts from its seed, so 0.1 later
+    # it is 0.1 above it.
+    assert _reset_state_at(0.5) == pytest.approx(0.1, abs=1e-6)
+    assert _reset_state_at(0.5, initial_state=-7.5) == pytest.approx(-7.4, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------

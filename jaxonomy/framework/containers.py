@@ -596,16 +596,13 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             )
         if holds_continuous or self._holds_submodel_discrete:
             if self._state_mode == EnabledStateMode.RESET:
-                # Snap the continuous state back to its initial value on
-                # every enable transition (rising or falling), so each
-                # disable window leaves the state at the seed and each
-                # re-enable starts from the same point. Pair this with
-                # the "hold" ode-zeroing during the disabled window so
-                # the state actually stays at the seed instead of drifting.
+                # Snap the state back to its initial value on each rising
+                # enable edge, so every enable window starts from the seed;
+                # while disabled the "hold" ode-zeroing keeps the value the
+                # state reached before the fall.
                 #
                 # Treat the enable signal as a centred continuous guard
-                # (``enable - 0.5``): zero-crossings of this expression
-                # match enable transitions in either direction. The
+                # (``enable - 0.5``), rising through zero on an enable. The
                 # framework's continuous detector preserves the float
                 # carry-type for the guard signal — using
                 # ``direction="edge_detection"`` with a boolean guard
@@ -614,7 +611,7 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
                 self.declare_zero_crossing(
                     guard=self._enable_guard,
                     reset_map=self._reset_state,
-                    direction="crosses_zero",
+                    direction="negative_then_non_negative",
                     name="enable_reset",
                 )
 
@@ -718,9 +715,9 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
     def _enable_guard(self, time, state, *inputs, **params):
         """Continuous guard for enable transitions.
 
-        Returns ``enable - 0.5`` so any 0↔1 transition crosses zero. Used
-        with ``direction="crosses_zero"`` to fire the continuous-state
-        reset on either a rising or falling enable edge.
+        Returns ``enable - 0.5``, which rises through zero on a 0→1
+        transition. Used with ``direction="negative_then_non_negative"`` to
+        fire the state reset on a rising enable edge only.
         """
         return jnp.asarray(inputs[0]) - 0.5
 
