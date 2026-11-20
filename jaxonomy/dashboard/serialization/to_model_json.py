@@ -852,13 +852,15 @@ def _jaxonomy_to_model_diagram(
             state_machines[sm_id] = _export_state_machine(node, path, sm_id)
 
     ioports_links = []
+    # Inports and Outports for exported ports, in exported-port order: the
+    # loader numbers a group's ports by the order of these nodes.
     ioports = []
-    # create Inports and Outports for exported ports
     for node, idx in diagram.exported_input_ports:
         if isinstance(node, IOPort):
             nodes[node] = _make_inport(
                 node.name, node.ui_id or _derive_uuid(*path, node.name)
             )
+            ioports.append(nodes[node])
         else:
             name = f"{node.name}_inport_{idx}"
             inport, link = _make_inport_and_link(
@@ -872,6 +874,7 @@ def _jaxonomy_to_model_diagram(
             nodes[node] = _make_outport(
                 node.name, node.ui_id or _derive_uuid(*path, node.name)
             )
+            ioports.append(nodes[node])
         else:
             name = f"{node.name}_outport_{idx}"
             outport, link = _make_outport_and_link(
@@ -880,12 +883,13 @@ def _jaxonomy_to_model_diagram(
             ioports.append(outport)
             ioports_links.append(link)
 
+    port_nodes = {id(port) for port in ioports}
     all_nodes, acausal_links = [], []
     for entry in nodes.values():
         if isinstance(entry, _AcausalNodes):
             all_nodes.extend(entry.nodes)
             acausal_links.extend(entry.links)
-        else:
+        elif id(entry) not in port_nodes:
             all_nodes.append(entry)
     all_nodes += ioports
     _check_node_names_unique(all_nodes, path)

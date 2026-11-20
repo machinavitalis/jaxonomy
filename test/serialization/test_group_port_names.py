@@ -125,3 +125,48 @@ def test_save_load_save_is_byte_identical(make_cell, loader):
     first = _dumps(_model(make_cell()))
     second = _dumps(loader(json.loads(first)).diagram)
     assert second == first
+
+
+def _mixed_cell():
+    """``2 u0 - u1``: ``u0`` exported straight from the gain, ``u1`` through an
+    IOPort, and one output each way round."""
+    b = DiagramBuilder()
+    u1 = b.add(library.IOPort(name="u1"))
+    diff_out = b.add(library.IOPort(name="diff"))
+    gain = b.add(library.Gain(gain=2.0, name="gain"))
+    diff = b.add(library.Adder(2, operators="+-", name="sub"))
+    b.connect(gain.output_ports[0], diff.input_ports[0])
+    b.connect(u1.output_ports[0], diff.input_ports[1])
+    b.connect(diff.output_ports[0], diff_out.input_ports[0])
+    b.export_input(gain.input_ports[0], "u0")
+    b.export_input(u1.input_ports[0], "u1")
+    b.export_output(gain.output_ports[0], "twice")
+    b.export_output(diff_out.output_ports[0], "diff")
+    return b.build(name="cell")
+
+
+def _fed_mixed_cell():
+    b = DiagramBuilder()
+    one = b.add(library.Constant(1.0, name="one"))
+    ten = b.add(library.Constant(10.0, name="ten"))
+    cell = b.add(_mixed_cell())
+    b.connect(one.output_ports[0], cell.input_ports[0])
+    b.connect(ten.output_ports[0], cell.input_ports[1])
+    return b.build(name="root")
+
+
+def _outputs(diagram):
+    cell = diagram["cell"]
+    ctx = diagram.create_context()
+    return [float(port.eval(ctx)) for port in cell.output_ports]
+
+
+@LOADERS
+def test_ports_exported_both_ways_keep_their_indices_through_a_round_trip(loader):
+    diagram = _fed_mixed_cell()
+    assert _outputs(diagram) == [2.0, -8.0]
+    first = _dumps(diagram)
+    loaded = loader(json.loads(first)).diagram
+    assert _port_names(loaded["cell"]) == (["u0", "u1"], ["twice", "diff"])
+    assert _outputs(loaded) == [2.0, -8.0]
+    assert _dumps(loaded) == first
