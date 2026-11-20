@@ -694,8 +694,11 @@ def _find_rate_crossings(
     """
     sample_time = _effective_sample_times(connection_map)
     downstream: dict[object, list] = defaultdict(list)
-    for (dst_sys, _), (src_sys, _) in connection_map.items():
-        downstream[src_sys.system_id].append(dst_sys)
+    for (dst_sys, _), (src_sys, src_idx) in connection_map.items():
+        # A port made to be read at any rate (a sensor's fresh flag) carries
+        # no held value: its readers are no readers of what the block holds.
+        if not _read_at_any_rate(src_sys, src_idx):
+            downstream[src_sys.system_id].append(dst_sys)
 
     def _hold_bridges(hold) -> bool:
         # A ``ZeroOrderHold`` samples its input at its own period.  When

@@ -131,3 +131,34 @@ def test_a_sensor_exports_to_itself_through_both_loaders(shape, seed):
     for loader in (load_model, load_model_strict):
         again, _ = convert(loader(json.loads(first)).diagram)
         assert json.dumps(again.to_dict()) == first
+
+
+def test_a_sensor_whose_fresh_flag_a_faster_filter_reads_stays_its_sampler():
+    from jaxonomy.simulation.rate_groups import _find_rate_crossings, detect_rate_mismatches
+
+    def _continuous(b):
+        one = b.add(lib.Constant(1.0, name="one"))
+        x = b.add(lib.Integrator(0.0, name="position"))
+        b.connect(one.output_ports[0], x.input_ports[0])
+        return x.output_ports[0]
+
+    b = jaxonomy.DiagramBuilder()
+    signal = _continuous(b)
+    gps = b.add(lib.Sensor(1.0, seed=0, fresh_output=True, name="gps"))
+    rt = b.add(lib.RateTransition(input_dt=1.0, output_dt=1e-2, name="gps_to_100hz"))
+    value = b.add(lib.UnitDelay(1e-2, 0.0, name="value"))
+    flag = b.add(lib.UnitDelay(1e-2, False, name="flag"))
+    b.connect(signal, gps.input_ports[0])
+    b.connect(gps.output_ports[0], rt.input_ports[0])
+    b.connect(rt.output_ports[0], value.input_ports[0])
+    b.connect(gps.output_ports[2], flag.input_ports[0])
+    d = b.build()
+    d.create_context()
+    assert detect_rate_mismatches(d, on_mismatch="collect") == []
+    bridged = []
+    _find_rate_crossings(d.connection_map, bridged=bridged)
+    assert ("gps", "position") in {(dst[0].name, src[0].name) for dst, src in bridged}
+    from jaxonomy.simulation import SimulatorOptions
+
+    jaxonomy.simulate(d, d.create_context(), (0.0, 2.0),
+                      options=SimulatorOptions(check_rate_transitions="error"))
