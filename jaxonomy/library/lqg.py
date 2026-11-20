@@ -57,6 +57,15 @@ class LinearQuadraticGaussian(LeafSystem):
     Input / output shapes follow the plant: ``y`` is ``(ny,)``, ``u`` is
     ``(nu,)``, and the observer's internal state is ``(nx,)``.
 
+    ``G`` is how the process noise enters, ``dx = A x + B u + G w`` with
+    ``E[w w'] = Qn``. Left unset it is the identity (MATLAB's ``lqg``
+    convention): noise on every state, positions as well as velocities, which
+    for a mechanical plant can leave a pair of observer poles slower than the
+    regulator's. Give ``G`` the columns the noise enters by (often ``B``) to
+    say otherwise. ``observer_poles`` (of ``A - L C``) and
+    ``regulator_poles`` (of ``A - B K``) are on the block, to check that the
+    observer is the faster.
+
     The matrices are static parameters (the gains are designed once, at
     construction), which is what a model document holds for the block.
     """
@@ -101,6 +110,8 @@ class LinearQuadraticGaussian(LeafSystem):
         self.D = D
         self.L = np.asarray(L)
         self.K = np.asarray(K)
+        self.observer_poles = np.linalg.eigvals(A - self.L @ C)
+        self.regulator_poles = np.linalg.eigvals(A - B @ self.K)
 
         # Pre-compute observer closed-loop matrices for cheaper ODE eval:
         #     dx̂/dt = (A − B·K − L·C) x̂ + L·y     (u = −K·x̂)
