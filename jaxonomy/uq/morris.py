@@ -18,7 +18,13 @@ the more expensive :func:`sobol_indices`:
 4. Per parameter, summarise the ``n_trajectories`` elementary effects with:
 
    * ``mu_star = mean(|EE|)`` — overall importance ranking.
+   * ``mu      = mean(EE)``   — the signed mean: an effect that lowers the
+     output reads negative (a ``mu`` well below ``mu_star`` in size is an
+     effect whose sign changes across the space).
    * ``sigma   = std(EE)``    — non-linearity / interaction strength.
+
+   With ``n_bootstrap``, the trajectories are resampled with replacement and
+   ``mu_star`` and ``mu`` get percentile intervals at ``ci_level``.
 
 Total model evaluations: ``n_trajectories * (d + 1)``.  Default
 ``n_trajectories=10`` is the SALib convention; reduce to 5 for quick checks
@@ -164,6 +170,8 @@ def morris_screening(
     recorded_signals=None,
     key=None,
     fused: bool = True,
+    n_bootstrap: int | None = None,
+    ci_level: float = 0.95,
 ) -> dict[str, dict[str, float]]:
     """Morris OAT elementary-effect screening.
 
@@ -194,9 +202,17 @@ def morris_screening(
             Python loop is used; bit-identical results either way.  The
             single-call ``simulate_batch`` invocation is the same in both
             paths — the choice only affects the index aggregation.
+        n_bootstrap: When set (e.g. 1000), resample the trajectories with
+            replacement ``n_bootstrap`` times and report percentile
+            intervals for ``mu_star`` and ``mu``. Costs no model
+            evaluations. Default ``None``: no intervals.
+        ci_level: The intervals' confidence level, in ``(0, 1)``; ignored
+            without ``n_bootstrap``. Default ``0.95``.
 
     Returns:
-        ``{param_path: {"mu_star": float, "sigma": float}}``.
+        ``{param_path: {"mu_star": float, "mu": float, "sigma": float}}``,
+        with ``"mu_star_ci"`` and ``"mu_ci"``, each a ``(low, high)`` tuple,
+        when ``n_bootstrap`` is set.
 
     Tip:
         Morris is *qualitative* — its main use is ranking parameters by
@@ -205,6 +221,11 @@ def morris_screening(
     """
     if key is None:
         key = jax.random.PRNGKey(0)
+    bootstrap = n_bootstrap is not None and n_bootstrap > 0
+    if bootstrap and not (0.0 < ci_level < 1.0):
+        raise ValueError(
+            f"morris_screening: ci_level must satisfy 0 < ci_level < 1; got {ci_level}."
+        )
 
     names = list(distributions.keys())
     d = len(names)
@@ -253,8 +274,23 @@ def morris_screening(
                 ee[r, j] = (y_np[r, k + 1] - y_np[r, k]) / deltas[r, k]
 
     mu_star = np.mean(np.abs(ee), axis=0)
+    mu = np.mean(ee, axis=0)
     sigma = np.std(ee, axis=0)
-    return {
-        name: {"mu_star": float(mu_star[j]), "sigma": float(sigma[j])}
+    out = {
+        name: {"mu_star": float(mu_star[j]), "mu": float(mu[j]), "sigma": float(sigma[j])}
         for j, name in enumerate(names)
     }
+    if bootstrap:
+        # A key of its own, so the resampling leaves the trajectories' draws
+        # alone (as ``sobol_indices`` does).
+        bkey = jax.random.fold_in(key, 0xB007)
+        rows = np.asarray(jax.random.randint(bkey, (int(n_bootstrap), n), 0, n))
+        resampled = ee[rows]  # (n_bootstrap, n, d)
+        alpha = (1.0 - ci_level) / 2.0
+        q = [alpha, 1.0 - alpha]
+        star_q = np.quantile(np.mean(np.abs(resampled), axis=1), q, axis=0)
+        mu_q = np.quantile(np.mean(resampled, axis=1), q, axis=0)
+        for j, name in enumerate(names):
+            out[name]["mu_star_ci"] = (float(star_q[0, j]), float(star_q[1, j]))
+            out[name]["mu_ci"] = (float(mu_q[0, j]), float(mu_q[1, j]))
+    return out
