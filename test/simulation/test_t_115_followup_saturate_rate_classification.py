@@ -181,9 +181,12 @@ def _build_pid_saturate_plant():
         upper_limit=1.0, lower_limit=-1.0, name="sat",
     ))
     plant = builder.add(library.Integrator(initial_state=0.0, name="plant"))
+    # The PID reads the plant at its own period: the sampler declares it.
+    sampler = builder.add(library.ZeroOrderHold(dt, name="sampler"))
 
     builder.connect(ref.output_ports[0], err.input_ports[0])
-    builder.connect(plant.output_ports[0], err.input_ports[1])
+    builder.connect(plant.output_ports[0], sampler.input_ports[0])
+    builder.connect(sampler.output_ports[0], err.input_ports[1])
     builder.connect(err.output_ports[0], pid.input_ports[0])
     builder.connect(pid.output_ports[0], sat.input_ports[0])
     builder.connect(sat.output_ports[0], plant.input_ports[0])

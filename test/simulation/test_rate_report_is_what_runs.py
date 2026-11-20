@@ -29,8 +29,10 @@ def speed_loop(hold_into_plant):
     hold = b.add(lib.RateTransition(DT_SLOW, DT_FAST, name="hold_speed_cmd"))
     fir = b.add(lib.FilterDiscrete(dt=DT_FAST, b_coefficients=[0.25] * 4, name="actuator_filter"))
     motor = b.add(lib.TransferFunction([8.0], [0.05, 1.0], name="motor"))
+    speed = b.add(lib.ZeroOrderHold(DT_SLOW, name="speed_sampler"))
     b.connect(ref.output_ports[0], err.input_ports[0])
-    b.connect(motor.output_ports[0], err.input_ports[1])
+    b.connect(motor.output_ports[0], speed.input_ports[0])
+    b.connect(speed.output_ports[0], err.input_ports[1])
     b.connect(err.output_ports[0], pi.input_ports[0])
     b.connect(pi.output_ports[0], hold.input_ports[0])
     b.connect(hold.output_ports[0], fir.input_ports[0])
@@ -71,6 +73,8 @@ def test_the_reported_update_order_is_the_order_the_simulator_runs(monkeypatch):
         if name is not None and name not in ran:
             ran.append(name)
     assert reported == ran
-    assert set(reported) == {"speed_pi", "hold_speed_cmd", "actuator_filter", "hold_voltage"}
+    assert set(reported) == {
+        "speed_sampler", "speed_pi", "hold_speed_cmd", "actuator_filter", "hold_voltage"
+    }
     text = rate_groups.rate_summary(diagram)
     assert "discrete updates, in the order the simulator runs them:\n    " + " -> ".join(reported) in text

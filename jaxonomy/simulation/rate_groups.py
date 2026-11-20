@@ -641,14 +641,20 @@ class RateMismatch:
     dst_system_name: str
     dst_port_index: int
     dst_sample_time: SampleTime
+    #: The discrete block that samples the signal, when it reads it through
+    #: memoryless blocks from ``dst`` on.
+    sampled_by: Optional[str] = None
 
     def describe(self) -> str:
-        return (
+        text = (
             f"'{self.src_system_name}.out[{self.src_port_index}]' "
             f"({_describe(self.src_sample_time)}) -> "
             f"'{self.dst_system_name}.in[{self.dst_port_index}]' "
             f"({_describe(self.dst_sample_time)})"
         )
+        if self.sampled_by is not None:
+            text += f", sampled by '{self.sampled_by}'"
+        return text
 
 
 def _describe(st: SampleTime) -> str:
@@ -702,6 +708,27 @@ def _find_rate_crossings(
                 stack.extend(downstream[consumer.system_id])
         return False
 
+    def _implicit_readers(system) -> list:
+        # The discrete blocks that read ``system``'s output, directly or
+        # through memoryless blocks, at their own period without declaring
+        # a sampler (a ``ZeroOrderHold`` or a rate transition declares one).
+        found, stack, seen = [], list(downstream[system.system_id]), set()
+        while stack:
+            consumer = stack.pop()
+            if consumer.system_id in seen:
+                continue
+            seen.add(consumer.system_id)
+            if getattr(consumer, "_jaxonomy_rate_transition", False) or getattr(
+                consumer, "_jaxonomy_resamples_input", False
+            ):
+                continue
+            own = infer_block_sample_time(consumer)
+            if own.is_discrete():
+                found.append((consumer, own))
+            elif _inherits_rate(consumer, own):
+                stack.extend(downstream[consumer.system_id])
+        return found
+
     crossings = []
     for input_locator, output_locator in connection_map.items():
         dst_sys, dst_idx = input_locator
@@ -718,6 +745,37 @@ def _find_rate_crossings(
             continue
         src_st = sample_time(src_sys)
         dst_st = sample_time(dst_sys)
+        unsampled = src_st.kind in ("continuous", "event_driven")
+        if unsampled and getattr(dst_sys, "_jaxonomy_resamples_input", False):
+            # A ZeroOrderHold that reads a continuous or event-driven signal
+            # is its declared sampler.
+            if bridged is not None:
+                bridged.append((input_locator, output_locator))
+            continue
+        if unsampled and _inherits_rate(dst_sys, infer_block_sample_time(dst_sys)):
+            # The signal enters a memoryless block, which leaves it unsampled;
+            # a discrete block reading it from there samples it implicitly.
+            readers = _implicit_readers(dst_sys)
+            if readers:
+                reader, reader_st = min(readers, key=lambda r: r[1].period)
+                crossings.append(
+                    (
+                        input_locator,
+                        output_locator,
+                        RateMismatch(
+                            src_system_name=src_sys.name,
+                            src_port_index=src_idx,
+                            src_sample_time=src_st,
+                            dst_system_name=dst_sys.name,
+                            dst_port_index=dst_idx,
+                            dst_sample_time=SampleTime(
+                                kind="inherited", period=reader_st.period, offset=0.0
+                            ),
+                            sampled_by=reader.name,
+                        ),
+                    )
+                )
+            continue
         if not _sample_times_cross(src_st, dst_st, period_tolerance=period_tolerance):
             continue
         if getattr(dst_sys, "_jaxonomy_resamples_input", False) and _hold_bridges(
@@ -781,6 +839,13 @@ def detect_rate_mismatches(
       samples its input at its own period.
     * The connection out of a ``ZeroOrderHold`` into a continuous block
       is not a mismatch either: the hold is that block's sampler.
+    * A continuous or event-driven signal into a ``ZeroOrderHold`` is
+      that hold's declared sampling, not a mismatch.
+    * A continuous or event-driven signal that a discrete block reads
+      through memoryless blocks (``plant -> Adder -> PIDDiscrete``) is
+      sampled there as if wired straight to it. It is reported at the
+      connection where it enters the memoryless blocks, with the
+      discrete block that samples it in ``RateMismatch.sampled_by``.
 
     Blocks that set their period in ``initialize()`` (``PIDDiscrete``,
     ``UnitDelay``, ``FilterDiscrete``, ...) are initialized first when no
@@ -1244,6 +1309,7 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
             "dst": mm.dst_system_name,
             "dst_port": mm.dst_port_index,
             "dst_sample_time": _describe(mm.dst_sample_time),
+            **({"sampled_by": mm.sampled_by} if mm.sampled_by is not None else {}),
         }
         for mm in mismatches
     ]
@@ -1336,6 +1402,7 @@ def _render_rate_summary_text(payload: dict) -> str:
                 f"({mm['src_sample_time']}) -> "
                 f"{mm['dst']}.in[{mm['dst_port']}] "
                 f"({mm['dst_sample_time']})"
+                + (f", sampled by {mm['sampled_by']}" if "sampled_by" in mm else "")
             )
 
     lines.append("  execution order:")
@@ -1408,6 +1475,7 @@ def _render_rate_summary_markdown(payload: dict) -> str:
                 f"({mm['src_sample_time']}) → "
                 f"`{mm['dst']}.in[{mm['dst_port']}]` "
                 f"({mm['dst_sample_time']})"
+                + (f", sampled by `{mm['sampled_by']}`" if "sampled_by" in mm else "")
             )
         lines.append("")
 

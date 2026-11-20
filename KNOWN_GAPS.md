@@ -698,13 +698,20 @@ Each entry has the same shape:
 - **What works**: every discrete-rate crossing between a diagram's direct
   children, periods set in `initialize()` and crossings through memoryless
   blocks included, is reported and bridged, for every library block with a
-  period (`test/framework/test_diagram_builder_rate_transitions.py`)
+  period (`test/framework/test_diagram_builder_rate_transitions.py`); a
+  continuous signal a discrete block reads through memoryless blocks is
+  reported with the block that samples it, and a `ZeroOrderHold` that
+  reads a continuous signal is its sampler
+  (`test/simulation/test_rate_crossing_behind_a_feedthrough_block.py`)
 - **What doesn't**: a crossing at a sub-diagram boundary is not seen; a
   discrete block wired straight into a continuous one fails the strict
-  check even when every discrete crossing is bridged; auto-inserted
-  bridges are zero-order holds, never `hold="foh"`
+  check even when every discrete crossing is bridged; auto-insertion
+  bridges discrete crossings only, so a continuous signal sampled by a
+  discrete block is reported, not bridged; auto-inserted bridges are
+  zero-order holds, never `hold="foh"`
 - **Workaround**: place a `RateTransition` by hand at a sub-diagram
-  boundary or where a first-order hold is wanted
+  boundary or where a first-order hold is wanted, and a `ZeroOrderHold`
+  where a discrete block reads a continuous signal
 
 ### Validation scoring — scope
 
