@@ -416,6 +416,11 @@ class Sensor(LeafSystem):
             on a lost sample and before the first measurement arrives
             (``t < latency``), when ``y`` holds the last one delivered (0
             before the first). Of shape ``shape``.
+        (2) fresh, with ``fresh_output=True``: ``valid`` at the sensor's own
+            ticks and False between them, so a block that samples faster
+            (a Kalman filter at a higher rate) reads each measurement as new
+            once, on the tick it arrives. A reader whose ticks never fall on
+            the sensor's never sees it. Of shape ``shape``.
 
     Parameters:
         dt: The sample period, in seconds.
@@ -446,6 +451,7 @@ class Sensor(LeafSystem):
         seed: An integer seed of the noise. If None, one is drawn from
             numpy.random, and ``simulate(..., seed=N)`` replaces it with one
             derived from ``N`` and the block's id (DEC-034).
+        fresh_output: Declare the output ``fresh``. Default False.
     """
 
     # It samples its input at ``dt`` by design, as a ``ZeroOrderHold`` does:
@@ -475,6 +481,7 @@ class Sensor(LeafSystem):
             "dropout_probability",
             "shape",
             "seed",
+            "fresh_output",
         ]
     )
     def __init__(
@@ -488,6 +495,7 @@ class Sensor(LeafSystem):
         dropout_probability=0.0,
         shape=(),
         seed=None,
+        fresh_output=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -516,6 +524,15 @@ class Sensor(LeafSystem):
             default_value=jnp.zeros(self.shape, dtype=bool),
             **held,
         )
+        if fresh_output:
+            # Not held: read at the instant, True only on the sensor's ticks.
+            self.declare_output_port(
+                self._output_fresh,
+                name="fresh",
+                default_value=jnp.zeros(self.shape, dtype=bool),
+                requires_inputs=feedthrough,
+                prerequisites_of_calc=[*prerequisites, DependencyTicket.time],
+            )
         self.declare_periodic_update(self._update, period=dt, offset=0.0)
 
     def _whole_periods(self, dt, latency):
@@ -542,6 +559,7 @@ class Sensor(LeafSystem):
         dropout_probability,
         shape,
         seed,
+        fresh_output=False,
     ):
         figures = dict(
             noise_density=noise_density,
@@ -629,6 +647,13 @@ class Sensor(LeafSystem):
     def _output_valid(self, _time, state, *inputs, **_params):
         u = inputs[0] if inputs else None
         return jnp.broadcast_to(self._deliver(state.discrete_state, u)[1], self.shape)
+
+    def _output_fresh(self, time, state, *inputs, **_params):
+        u = inputs[0] if inputs else None
+        k = jnp.round(time / self.dt)
+        on_tick = jnp.abs(time - k * self.dt) <= 1e-9 * jnp.maximum(self.dt, jnp.abs(time))
+        valid = self._deliver(state.discrete_state, u)[1]
+        return jnp.broadcast_to(jnp.logical_and(valid, on_tick), self.shape)
 
     def _update(self, _time, state, u, **_params):
         s = state.discrete_state
