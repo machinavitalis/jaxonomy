@@ -12,7 +12,7 @@ from uuid import uuid4
 
 # FIXME DataClassJsonMixin outputs null which is not compatible with the frontend
 # in some cases (checks against undefined).
-from dataclasses_json import DataClassJsonMixin, dataclass_json
+from dataclasses_json import DataClassJsonMixin, config, dataclass_json
 
 from jaxonomy.simulation import ResultsOptions, SimulatorOptions
 from .ui_types import ToApiMixin
@@ -45,6 +45,11 @@ class Link:
 class Parameter:
     value: str
     is_string: Optional[bool] = False
+    # The value's physical unit, as ``parse_unit`` reads it; written only
+    # when there is one, so a document without units is unchanged.
+    units: Optional[str] = dataclasses.field(
+        default=None, metadata=config(exclude=lambda v: v is None)
+    )
 
 
 @dataclass_json
@@ -67,6 +72,10 @@ class IOPort:
     # UI props
     kind: Optional[str] = "static"  # static or dynamic
     variant: Optional[IOPortVariant] = dataclasses.field(default_factory=dict)
+    # The signal's physical unit, written only when the port declares one.
+    units: Optional[str] = dataclasses.field(
+        default=None, metadata=config(exclude=lambda v: v is None)
+    )
 
 
 @dataclass_json

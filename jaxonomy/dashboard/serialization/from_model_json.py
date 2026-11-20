@@ -201,6 +201,30 @@ def _supplied_block_fcn(build):
     return _block
 
 
+def _apply_units(block, block_spec) -> None:
+    """Give ``block``'s ports and parameters the units its node records."""
+    from jaxonomy.framework.units import parse_unit
+    from .to_model_json import _PARAM_NAME_MAP
+
+    for specs, ports in (
+        (block_spec.inputs, block.input_ports),
+        (block_spec.outputs, block.output_ports),
+    ):
+        for spec, port in zip(specs or [], ports):
+            if getattr(spec, "units", None):
+                port.units = parse_unit(spec.units)
+    names = {v: k for k, v in _PARAM_NAME_MAP.get(type(block).__name__, {}).items()}
+    declared = {
+        **getattr(block, "static_parameters", {}),
+        **getattr(block, "dynamic_parameters", {}),
+    }
+    for name, param in (block_spec.parameters or {}).items():
+        units = getattr(param, "units", None)
+        target = declared.get(names.get(name, name))
+        if units and target is not None:
+            target.units = parse_unit(units)
+
+
 def load_model_strict(
     model_json_obj: dict, *, kinds: Mapping[str, Callable[..., SystemBase]] | None = None
 ) -> SimulationContext:
@@ -1378,6 +1402,9 @@ def make_subdiagram(
                     output_port_names = [port.name for port in block_spec.outputs]
                     for port_name, port in zip(output_port_names, block.output_ports):
                         port.name = port_name
+
+                if not is_phealf_block:
+                    _apply_units(block, block_spec)
 
             # NOTE: Here we assume that the port order is the same in the frontend and jaxonomy
             # Log anything with record=True

@@ -70,6 +70,7 @@ from .seeding import (
     seed_context,
     unseeded_random_blocks,
     UnseededRandomBlockError,
+    UnseededRandomWarning,
 )
 from .types import (
     ResultsOptions,
@@ -150,6 +151,7 @@ __all__ = [
     "SimulatorOptions",
     "unseeded_random_blocks",
     "UnseededRandomBlockError",
+    "UnseededRandomWarning",
     "verify_manifest",
     "vmap_event_time_gradient",
     "vmap_event_times_gradient",

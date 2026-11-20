@@ -53,6 +53,8 @@ Batches (:func:`~jaxonomy.simulation.simulate_batch`):
 
 from __future__ import annotations
 
+import warnings
+
 import operator
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -73,6 +75,7 @@ __all__ = [
     "describe_seeds",
     "initial_random_states",
     "UnseededRandomBlockError",
+    "UnseededRandomWarning",
     "derive_block_seed",
     "member_seed",
     "seed_context",
@@ -222,6 +225,26 @@ def find_random_blocks(system: "SystemBase") -> list[RandomBlock]:
 def unseeded_random_blocks(system: "SystemBase") -> list[str]:
     """Name paths of the random blocks that draw their seed from entropy."""
     return [block.name_path for block in find_random_blocks(system) if block.unseeded]
+
+
+class UnseededRandomWarning(UserWarning):
+    """A run's random blocks draw their seed from ``numpy.random``, so the run
+    cannot be reproduced from its record (``warn_unseeded``)."""
+
+
+def warn_unseeded(blocks: list[RandomBlock]) -> None:
+    """Warn once if any of ``blocks`` is unseeded, naming them and the ways
+    to seed them; ``require_seed=True`` makes it an error instead."""
+    names = [block.name_path for block in blocks if block.unseeded]
+    if names:
+        warnings.warn(
+            "simulate: this run has no seed and these random blocks draw theirs from "
+            f"numpy.random, so it cannot be reproduced from its record: "
+            f"{', '.join(names)}. Pass seed= to simulate, give each block a "
+            "seed, or pass require_seed=True to refuse such a run.",
+            UnseededRandomWarning,
+            stacklevel=4,
+        )
 
 
 def require_seeded(blocks: list[RandomBlock]) -> None:

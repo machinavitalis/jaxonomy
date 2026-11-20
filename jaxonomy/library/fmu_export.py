@@ -345,6 +345,23 @@ def _flatten_port_name_shape(port):
     return flat
 
 
+def _port_unit(diagram, port, direction):
+    """The unit a diagram port carries, its own or the block port's it
+    exports, as text (``parse_unit``'s name), or None."""
+    unit = getattr(port, "units", None)
+    if unit is None:
+        mapping = diagram._input_port_map if direction == "in" else diagram._output_port_map
+        for (system, index), exported in mapping.items():
+            if exported == port.index:
+                inner = (system.input_ports if direction == "in" else system.output_ports)[index]
+                unit = getattr(inner, "units", None)
+                if unit is not None:
+                    break
+    if unit is None:
+        return None
+    return unit if isinstance(unit, str) else (unit.name or repr(unit)[len("Unit("):-1])
+
+
 def model_description_xml(
     diagram: "Diagram",
     *,
@@ -394,6 +411,16 @@ def model_description_xml(
         "maxOutputDerivativeOrder": "0",
     })
 
+    # Each port's unit, defined in UnitDefinitions (after CoSimulation, before
+    # ModelVariables in FMI 2.0) and named on its variables' Real elements.
+    in_units = [_port_unit(diagram, port, "in") for port in diagram.input_ports]
+    out_units = [_port_unit(diagram, port, "out") for port in diagram.output_ports]
+    used = sorted({u for u in in_units + out_units if u is not None})
+    if used:
+        definitions = ET.SubElement(root, "UnitDefinitions")
+        for name in used:
+            ET.SubElement(definitions, "Unit", attrib={"name": name})
+
     variables = ET.SubElement(root, "ModelVariables")
 
     # Number variables sequentially starting at 1 (FMI convention).
@@ -401,7 +428,7 @@ def model_description_xml(
     output_indices: list[int] = []
 
     # Inputs first.
-    for port in diagram.input_ports:
+    for port, unit in zip(diagram.input_ports, in_units):
         for varname, _shape in _flatten_port_name_shape(port):
             sv = ET.SubElement(variables, "ScalarVariable", attrib={
                 "name": varname,
@@ -410,11 +437,14 @@ def model_description_xml(
                 "variability": "continuous",
                 "initial": "exact",
             })
-            ET.SubElement(sv, "Real", attrib={"start": "0.0"})
+            real = {"start": "0.0"}
+            if unit is not None:
+                real["unit"] = unit
+            ET.SubElement(sv, "Real", attrib=real)
             next_value_ref += 1
 
     # Outputs.
-    for port in diagram.output_ports:
+    for port, unit in zip(diagram.output_ports, out_units):
         for varname, _shape in _flatten_port_name_shape(port):
             output_indices.append(next_value_ref)
             sv = ET.SubElement(variables, "ScalarVariable", attrib={
@@ -424,7 +454,7 @@ def model_description_xml(
                 "variability": "continuous",
                 "initial": "calculated",
             })
-            ET.SubElement(sv, "Real", attrib={})
+            ET.SubElement(sv, "Real", attrib={} if unit is None else {"unit": unit})
             next_value_ref += 1
 
     # ModelStructure / Outputs.

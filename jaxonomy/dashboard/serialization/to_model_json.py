@@ -198,12 +198,24 @@ def _jaxonomy_to_model_model_parameters(block: JaxonomyDiagram) -> dict[str, Par
     return params
 
 
+def _unit_text(unit) -> str | None:
+    """A unit as ``parse_unit`` reads it back, or None."""
+    if unit is None:
+        return None
+    if isinstance(unit, str):
+        return unit
+    return unit.name or repr(unit)[len("Unit("):-1]
+
+
 def _api_parameter(value) -> Parameter:
     """A block parameter value in the document's form (see `Parameter.__str__`)."""
     if not isinstance(value, SystemParameter):
         value = SystemParameter(value=value)
     is_string = isinstance(value.value, str) and not value.is_python_expr
-    return Parameter(value=str(value), is_string=is_string)
+    return Parameter(
+        value=str(value), is_string=is_string,
+        units=_unit_text(getattr(value, "units", None)),
+    )
 
 
 def _ros2_msg_type(block) -> str:
@@ -371,14 +383,18 @@ def _jaxonomy_to_model_ports(
     """Parse input ports of a Jaxonomy block to a Jaxonomy-compatible format"""
     if params is None:
         params = {}
-    return [
-        {
+    entries = []
+    for port in ports:
+        entry = {
             "name": port.name,
             "kind": kind,
             "parameters": params[port.name] if port.name in params else {},
         }
-        for port in ports
-    ]
+        units = _unit_text(getattr(port, "units", None))
+        if units is not None:
+            entry["units"] = units
+        entries.append(entry)
+    return entries
 
 
 def _jaxonomy_to_model_iports(node: SystemBase) -> list[dict]:

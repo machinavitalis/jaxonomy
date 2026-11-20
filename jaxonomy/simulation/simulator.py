@@ -53,7 +53,9 @@ from ..framework.diagram import Diagram
 from ..framework.unit_propagation import recorded_signal_units
 from .. import backend
 from .errors import remap_simulation_errors
-from .seeding import apply_seed, check_job_seed, find_random_blocks, require_seeded
+from .seeding import (
+    apply_seed, check_job_seed, find_random_blocks, require_seeded, warn_unseeded,
+)
 from .timing import CallClock
 from .zero_crossing_handler import (
     _is_zc_event,
@@ -1232,6 +1234,8 @@ def simulate(
         random_blocks = find_random_blocks(system)
         if seed is None:
             require_seeded(random_blocks)
+    else:
+        warn_unseeded(find_random_blocks(system))
 
     # Optionally flatten nested Diagrams to a single depth for reduced overhead.
     if flatten and isinstance(system, Diagram):

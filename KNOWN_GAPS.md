@@ -583,8 +583,9 @@ Each entry has the same shape:
 - **What works**: one job seed reaches every random block built without a
   seed of its own (`RandomNumber`, `WhiteNoise`, `UniformRandomNumber`,
   `PRBS`, `BandLimitedNoise`, `RandomSource`); the same seed gives
-  bit-identical outputs and `require_seed=True` refuses a run that would
-  draw from `numpy.random`; each manifest names every random block's seed
+  bit-identical outputs, a run without one warns
+  (`UnseededRandomWarning`) and `require_seed=True` refuses a run that
+  would draw from `numpy.random`; each manifest names every random block's seed
   and where it came from (`ProvenanceManifest.random_seeds`)
   (`test/simulation/test_job_seed.py`, `test/determinism/`,
   `test/simulation/test_batch_members.py`)
@@ -671,7 +672,13 @@ Each entry has the same shape:
   (`test/units/test_units_on_results_and_parameters.py`)
 - **What doesn't**: other blocks (LTI systems, PIDs, transfer functions,
   lookup tables, MuJoCo, custom blocks) pass no unit unless their ports
-  declare one; acausal sensor outputs carry none; an undeclared `Gain`
+  declare one; a model document carries declared port and parameter units
+  (`test/serialization/test_units_in_a_model_document.py`) except the
+  parameters of blocks whose document parameters are not their own (PIDs,
+  transfer functions, plants, rate transitions); an exported FMU's
+  `modelDescription.xml` carries its ports' units
+  (`test/library/test_fmu_export_units.py`), an imported FMU's ports carry
+  none; acausal sensor outputs carry none; an undeclared `Gain`
   off a feedback loop is taken as a pure number; `BatchSimulationResults`
   has no units; units set by hand after a diagram's first `simulate` need
   an explicit `propagate_diagram_units` call
