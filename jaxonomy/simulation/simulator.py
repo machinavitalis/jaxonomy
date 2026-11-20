@@ -4084,9 +4084,11 @@ class Simulator:
                 # A solver that starts a step from the derivative it stored at
                 # the end of the last one (Dopri5's first stage is the last
                 # one's) takes it afresh after a discrete update, which can
-                # change the right-hand side (a held input, a source's level).
+                # change the right-hand side (a held input, a source's level):
+                # the update this step starts from (``sim_state.timed_events``),
+                # not the next one.
                 ode_solver_state = backend.cond(
-                    timed_events.has_active,
+                    sim_state.timed_events.has_active,
                     partial(_refresh_derivative, self.ode_solver, context),
                     lambda s: s,
                     ode_solver_state,
