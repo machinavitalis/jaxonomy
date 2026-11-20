@@ -41,8 +41,8 @@ G_N = 9.81
 def _compile_borderline_rc(*, scale):
     """Borderline-conditioned RC circuit (condition number ~1.4e4 > 1e4).
 
-    Same network as test_v003_condition_number_threshold.py; at the default
-    threshold it always trips the determined-ICs conditioning warning.
+    Same network as test_v003_condition_number_threshold.py; at a threshold
+    of 1e4 it always trips the determined-ICs conditioning warning.
     """
     IndexReduction.clear_cache()  # warnings are skipped on a SED cache hit
     ev = EqnEnv()
@@ -59,7 +59,7 @@ def _compile_borderline_rc(*, scale):
     ad.connect(v, "n", gnd, "p")
     with warnings.catch_warnings(record=True) as w:
         warnings.simplefilter("always")
-        AcausalCompiler(ev, ad, scale=scale)()
+        AcausalCompiler(ev, ad, scale=scale, condition_number_threshold=1e4)()
     return [x for x in w if "condition number" in str(x.message)]
 
 

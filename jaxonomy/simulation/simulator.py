@@ -409,6 +409,28 @@ def _restart_after_update(solver, before, after, boundary_time, solver_state):
     return backend.cond(moved, _restart, lambda state: state, solver_state)
 
 
+def _warn_rk4_step(system, context, t_span, options):
+    """Warn where RK4's fixed step amplifies a decaying mode of the model."""
+    from .stiffness import rk4_step_warning
+
+    # RK4 steps by max_minor_step_size (0.01 s unset), clipped to the major
+    # steps' ends: the sample instants and max_major_step_length.
+    step = options.max_minor_step_size or 0.01
+    if options.max_major_step_length is not None:
+        step = min(step, options.max_major_step_length)
+    periodic = system.periodic_events
+    if periodic.has_events:
+        periods = jax.tree_util.tree_leaves(
+            jax.tree_util.tree_map(lambda e: e.period, periodic, is_leaf=is_event_data)
+        )
+        finite = [float(p) for p in periods if np.isfinite(float(p)) and float(p) > 0]
+        if finite:
+            step = min(step, min(finite))
+    text = rk4_step_warning(system, context, t_span, float(step))
+    if text is not None:
+        warnings.warn(text, UserWarning, stacklevel=4)
+
+
 def _refuse_reverse_mode(context, fixed_interval):
     """Raise where ``simulate`` is traced for reverse-mode differentiation
     (``jax.grad``, ``jax.vjp``, ``jax.jacrev``) with the loop that cannot be
@@ -1234,6 +1256,9 @@ def simulate(
         )
         solver_choice = {"method": method, **reason}
         options = dataclasses.replace(options, ode_solver_method=method)
+
+    if options.ode_solver_method == "rk4" and options.math_backend == "jax":
+        _warn_rk4_step(system, context, t_span, options)
 
     # Opt-in initial-consistency projection: a caller-supplied context
     # whose algebraic entries are stale (e.g. after

@@ -449,13 +449,17 @@ class AcausalCompiler:
         diagram: AcausalDiagram,
         scale: bool = False,
         verbose: bool = False,
-        condition_number_threshold: float = 1e4,
+        condition_number_threshold: float | None = None,
     ):
-        """T-038: ``condition_number_threshold`` (default 1e4) tunes the
-        ill-conditioned-Jacobian warning emitted by the index-reduction pass.
-        Increase it for models where the natural Jacobian has large but
-        well-understood scale separation (e.g. multi-domain electrical/thermal),
-        or pass a smaller value to fail loudly on borderline-singular setups.
+        """T-038: ``condition_number_threshold`` tunes the ill-conditioned-
+        Jacobian warning emitted by the index-reduction pass, and the
+        condition below which a set of initial conditions counts as well
+        conditioned. Unset, that is 1e4, and the warning is given only where
+        the condition number can cost more than a 1e-6 relative error in the
+        working precision (above about 4.5e9 in float64), as a model's units
+        alone (ohms beside microfarads) give it large values. Given, both use
+        it: a smaller value fails loudly on borderline-singular setups, a
+        larger one quiets a model whose scale separation is understood.
         """
         self.dp = DiagramProcessing(
             eqn_env,

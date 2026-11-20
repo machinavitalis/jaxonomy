@@ -515,12 +515,13 @@ def test_ill_conditioned_warning_mentions_scale():
 
     ev = EqnEnv()
     ad = AcausalDiagram()
-    # Mix vastly different magnitudes: voltage source at 1e6 V, tiny capacitor 1e-9 F.
-    # This creates an ill-conditioned Jacobian at t=0.
+    # Mix vastly different magnitudes: voltage source at 1e6 V, tiny capacitor
+    # 1e-12 F. This gives a Jacobian at t=0 (condition number 4e12) beyond
+    # what float64 carries to a 1e-6 relative error.
     v1 = elec.VoltageSource(ev, name="v1", v=1e6)
     r1 = elec.Resistor(ev, name="r1", R=1.0)
     c1 = elec.Capacitor(
-        ev, name="c1", C=1e-9, initial_voltage=0.0, initial_voltage_fixed=True
+        ev, name="c1", C=1e-12, initial_voltage=0.0, initial_voltage_fixed=True
     )
     gnd = elec.Ground(ev, name="gnd")
     ad.connect(v1, "p", r1, "n")

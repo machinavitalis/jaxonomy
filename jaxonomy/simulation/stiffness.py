@@ -96,7 +96,9 @@ def _spread(J: np.ndarray):
     )
 
 
-def _estimate(system, context, t_span):
+def _jacobians(system, context, t_span):
+    """The right-hand side's Jacobian at the start and at points a short way
+    along the initial direction of motion (fractions of the horizon)."""
     import jax
     import jax.numpy as jnp
     from jax.flatten_util import ravel_pytree
@@ -112,9 +114,91 @@ def _estimate(system, context, t_span):
     points = jnp.concatenate(
         [y0[None], y0[None] + (horizon * _LADDER)[:, None] * f0[None]]
     )
-    jacobians = np.asarray(jax.jit(jax.vmap(jax.jacfwd(f)))(points))
+    return np.asarray(jax.jit(jax.vmap(jax.jacfwd(f)))(points))
+
+
+def _estimate(system, context, t_span):
+    jacobians = _jacobians(system, context, t_span)
     best = max((_spread(J) for J in jacobians), key=lambda r: r[0])
     return best
+
+
+def _rk4_gain(z):
+    """|R(z)| of the classic RK4 method: how much one step multiplies a mode
+    ``y' = lambda y`` by, at ``z = h lambda``."""
+    return np.abs(1 + z + z**2 / 2 + z**3 / 6 + z**4 / 24)
+
+
+def rk4_step_warning(system, context, t_span, step) -> str | None:
+    """The warning for a fixed RK4 step that amplifies a decaying mode of
+    ``system`` (its Jacobian at the start, and a short way along), naming
+    the mode, the state it lives in and the step that holds it; else None.
+    Not checked on a model too large for the stiffness estimate, or one that
+    cannot be evaluated outside a run."""
+    import jax
+
+    # One check per model, horizon and step, as the ``auto`` decision is.
+    lineage = getattr(system, "_kernel_lineage_token", None)
+    anchor = lineage() if callable(lineage) else system
+    key = ("rk4", id(anchor), float(t_span[0]), float(t_span[1]), float(step))
+    hit = _DECISIONS.get(key)
+    if hit is not None and hit[0]() is anchor:
+        return hit[1]
+    text = _rk4_step_warning(system, context, t_span, step)
+    _DECISIONS[key] = (_ref(anchor), text)
+    return text
+
+
+def _rk4_step_warning(system, context, t_span, step):
+    import jax
+
+    if (
+        not system.has_continuous_state
+        or system.has_ode_side_effects
+        or system.has_feedthrough_side_effects
+        or any(
+            isinstance(x, jax.core.Tracer)
+            for x in jax.tree_util.tree_leaves((context, tuple(t_span)))
+        )
+    ):
+        return None
+    names = _state_names(system, context)
+    if len(names) > MAX_STATES:
+        return None
+    try:
+        jacobians = _jacobians(system, context, t_span)
+    except Exception:  # the model cannot be evaluated outside a run
+        return None
+    worst = None
+    for J in jacobians:
+        if not np.isfinite(J).all():
+            continue
+        lam, vec = np.linalg.eig(J)
+        for k in np.flatnonzero(lam.real < 0):
+            g = float(_rk4_gain(step * lam[k]))
+            if g > 1 + 1e-9 and (worst is None or g > worst[0]):
+                worst = (g, lam[k], vec, k)
+    if worst is None:
+        return None
+    gain, lam_k, vec, k = worst
+    lo, hi = 0.0, float(step)  # the largest step with |R| <= 1 for this mode
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        lo, hi = (mid, hi) if _rk4_gain(mid * lam_k) <= 1 else (lo, mid)
+    try:
+        part = np.abs(vec * np.linalg.inv(vec).T)[:, k]
+    except np.linalg.LinAlgError:
+        part = np.abs(vec[:, k])
+    state = names[int(np.argmax(part))]
+    value = f"{lam_k.real:.4g}" if abs(lam_k.imag) < 1e-12 * abs(lam_k) else f"{lam_k:.4g}"
+    return (
+        f"simulate: ode_solver_method='rk4' with a fixed step of {step:g} s "
+        f"amplifies a decaying mode of this model (eigenvalue {value} /s, in "
+        f"{state!r}): each step multiplies it by {gain:.3g}, so the answer "
+        f"grows without bound. A step of at most {lo:.3g} s holds it: set "
+        f"SimulatorOptions(max_minor_step_size=...) below that, or use "
+        f"ode_solver_method='dopri5' or 'bdf'."
+    )
 
 
 def resolve_auto_method(

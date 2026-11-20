@@ -89,6 +89,9 @@ class SemiExplicitDAE:
     scaled_vars_to_vars: dict
 
 
+# Below it, an initial-condition set counts as well conditioned.
+_SELECTION_THRESHOLD = 1e4
+
 class IndexReduction:
     """
     Class to perform index reduction of a DAE system using the Pantelides algorithm
@@ -165,7 +168,7 @@ class IndexReduction:
             tuple(sorted((str(k), str(v)) for k, v in ics.items())),
             tuple(sorted((str(k), str(v)) for k, v in ics_weak.items())),
             bool(scale),
-            float(threshold),
+            None if threshold is None else float(threshold),
         )
 
     def __init__(
@@ -178,7 +181,7 @@ class IndexReduction:
         ir_inputs_from_dp: Optional[IndexReductionInputs] = None,
         dpd: Optional[DiagramProcessingData] = None,
         verbose: bool = False,
-        condition_number_threshold: float = 1e4,
+        condition_number_threshold: Optional[float] = None,
     ):
         self.verbose = verbose
         self.index_reduction_done = False
@@ -227,7 +230,15 @@ class IndexReduction:
                 self.eqs_idx,
             ) = process_equations(self.eqs, self.known_vars)
 
-        self.condition_number_threshold = self._condition_number_threshold_override
+        # The threshold that picks among initial-condition sets; the warning
+        # takes it as given, and unset only where the conditioning can cost
+        # more than a 1e-6 relative error in the working precision.
+        given = self._condition_number_threshold_override
+        self.condition_number_threshold = _SELECTION_THRESHOLD if given is None else given
+        self._warning_threshold = (
+            max(_SELECTION_THRESHOLD, 1e-6 / float(jax.numpy.finfo(jax.numpy.asarray(0.0).dtype).eps))
+            if given is None else given
+        )
 
         # validate IC types, raise error if necessary.
         ics_with_invalid_types = {}
@@ -1349,11 +1360,11 @@ class IndexReduction:
             self.t, self.eqs, self.X, self.ics, self.ics_weak, self.knowns
         )
 
-        if condition_number > self.condition_number_threshold:
+        if condition_number > self._warning_threshold:
             warnings.warn(
                 "The initial conditions result in an ill-conditioned Jacobian at t=0 "
                 f"(condition number={condition_number:.3e}, "
-                f"threshold={self.condition_number_threshold:.3e}). "
+                f"threshold={self._warning_threshold:.3e}). "
                 "Simulation may be numerically unstable. "
                 + self._ic_conditioning_hint(),
                 UserWarning,
@@ -1424,11 +1435,11 @@ class IndexReduction:
                 dpd=self.dpd,
             )
 
-        if sorted(condition_numbers)[0] > self.condition_number_threshold:
+        if sorted(condition_numbers)[0] > self._warning_threshold:
             warnings.warn(
                 "No combination of initial conditions yielded a well-conditioned Jacobian "
                 f"at t=0 (best condition number={sorted(condition_numbers)[0]:.3e}, "
-                f"threshold={self.condition_number_threshold:.3e}). "
+                f"threshold={self._warning_threshold:.3e}). "
                 "Consider supplying more specific initial conditions. "
                 + self._ic_conditioning_hint(),
                 UserWarning,
