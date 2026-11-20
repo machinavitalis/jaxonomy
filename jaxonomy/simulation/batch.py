@@ -389,7 +389,9 @@ def attach_provenance_to_batch(
         The same ``results`` instance, with ``results.provenance``
         populated.
     """
-    results.provenance = compute_provenance(system, options)
+    results.provenance = compute_provenance(
+        system, options, include_git=getattr(options, "provenance_git", True)
+    )
     return results
 
 
@@ -934,7 +936,10 @@ class _Members:
         from ..framework.parameter import ParameterCache
         from .provenance import _compute_config_hash, _system_fingerprint
 
-        shared = compute_provenance(self.diagram, options, solver_choice=solver_choice)
+        shared = compute_provenance(
+            self.diagram, options, solver_choice=solver_choice,
+            include_git=getattr(options, "provenance_git", True),
+        )
         seeds = self.seeds() or [None] * self.n
         states = None if self.seeded_ids else initial_random_states(
             self.diagram, self.base_ctx
@@ -1216,7 +1221,10 @@ def simulate_batch(
     # ``record_provenance=False``.
     provenance_manifest: ProvenanceManifest | None = None
     if getattr(options, "record_provenance", False):
-        provenance_manifest = compute_provenance(diagram, options, seed=seed)
+        provenance_manifest = compute_provenance(
+            diagram, options, seed=seed,
+            include_git=getattr(options, "provenance_git", True),
+        )
 
     members = _Members(diagram, param_batches, n, seed)
 

@@ -5,6 +5,8 @@ This module contains types that map directly to Jaxonomy's JSON model format.
 """
 
 import dataclasses
+import typing
+import warnings
 from typing import Optional
 from uuid import uuid4
 
@@ -268,7 +270,9 @@ class Model(DataClassJsonMixin, ToApiMixin):  # explicit inheritance makes pylin
         if legacy_subdiagrams_name:
             if "submodels" in kvs and "subdiagrams" not in kvs:
                 kvs["subdiagrams"] = kvs.pop("submodels")
-        return super().from_dict(kvs, infer_missing=infer_missing)
+        if infer_missing:
+            return super().from_dict(kvs, infer_missing=infer_missing)
+        return _decode_instance(cls, kvs)
 
     def to_dict(self, encode_json=False, legacy_subdiagrams_name=True):
         d = super().to_dict(encode_json=encode_json)
@@ -276,3 +280,104 @@ class Model(DataClassJsonMixin, ToApiMixin):  # explicit inheritance makes pylin
             if "subdiagrams" in d and "submodels" not in d:
                 d["submodels"] = d.pop("subdiagrams")
         return d
+
+
+# A decoder per dataclass, built once from its type hints, with the rules
+# ``dataclasses_json`` applies (``DataClassJsonMixin.from_dict``): a missing
+# field takes its default, which is decoded like a given value; a scalar is
+# coerced to its annotated type; unknown keys are dropped; ``None`` in a field
+# that is not optional is kept, with its warning. ``from_dict`` resolves the
+# type hints of every field of every node instead, a large share of a load.
+_DECODERS: dict = {}
+_PLANS: dict = {}
+
+
+def _identity(value):
+    return value
+
+
+def _is_optional_type(tp) -> bool:
+    return tp is typing.Any or (
+        typing.get_origin(tp) is typing.Union and type(None) in typing.get_args(tp)
+    )
+
+
+def _decoder(tp):
+    """``value -> decoded value`` for the annotation ``tp``."""
+    if tp in _DECODERS:
+        return _DECODERS[tp]
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if dataclasses.is_dataclass(tp):
+        def fn(value, _cls=tp):
+            return _decode_instance(_cls, value)
+    elif origin is typing.Union:
+        options = [a for a in args if a is not type(None)]
+        if len(options) != 1:
+            raise TypeError(f"no decoder for {tp!r}")
+        inner = _decoder(options[0])
+
+        def fn(value, _inner=inner):
+            return None if value is None else _inner(value)
+    elif tp is list or origin is list:
+        inner = _decoder(args[0]) if args else _identity
+
+        def fn(value, _inner=inner):
+            return [_inner(x) for x in value]
+    elif tp is dict or origin is dict:
+        key, val = (_decoder(args[0]), _decoder(args[1])) if args else (_identity, _identity)
+
+        def fn(value, _key=key, _val=val):
+            return {_key(k): _val(v) for k, v in value.items()}
+    elif tp in (int, float, str, bool):
+        def fn(value, _tp=tp):
+            return value if isinstance(value, _tp) else _tp(value)
+    elif tp is typing.Any:
+        fn = _identity
+    else:
+        raise TypeError(f"no decoder for {tp!r}")
+    _DECODERS[tp] = fn
+    return fn
+
+
+def _plan(cls):
+    if cls not in _PLANS:
+        hints = typing.get_type_hints(cls)
+        plan = []
+        for f in dataclasses.fields(cls):
+            if not f.init:
+                continue
+            tp = hints[f.name]
+            if dataclasses.is_dataclass(tp):
+                def decode(value, _cls=tp):
+                    return value if dataclasses.is_dataclass(value) else _decode_instance(_cls, value)
+            else:
+                decode = _decoder(tp)
+            plan.append((f.name, f.default, f.default_factory, decode, _is_optional_type(tp)))
+        _PLANS[cls] = plan
+    return _PLANS[cls]
+
+
+def _decode_instance(cls, kvs):
+    if isinstance(kvs, cls):
+        return kvs
+    init_kwargs = {}
+    for name, default, factory, decode, optional in _plan(cls):
+        if name in kvs:
+            value = kvs[name]
+        elif default is not dataclasses.MISSING:
+            value = default
+        elif factory is not dataclasses.MISSING:
+            value = factory()
+        else:
+            raise KeyError(name)
+        if value is None:
+            if not optional:
+                warnings.warn(
+                    f"'NoneType' object value of non-optional type {name} "
+                    f"detected when decoding {cls.__name__}.",
+                    RuntimeWarning,
+                )
+            init_kwargs[name] = None
+        else:
+            init_kwargs[name] = decode(value)
+    return cls(**init_kwargs)

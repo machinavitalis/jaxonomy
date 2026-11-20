@@ -647,6 +647,11 @@ class SimulatorOptions:
     # simulate path stays byte-equivalent to the pre-followup behaviour.
     record_provenance: bool = False
 
+    # With ``record_provenance``, whether the manifest asks git (a subprocess
+    # per run) for the working directory's commit. ``False`` leaves its git
+    # fields ``None``; it is not part of the run's ``config_hash``.
+    provenance_git: bool = True
+
     # T-012a: opt-in higher-order interpolant for ``SimulationResults.query``.
     # When ``False`` (default) ``query`` uses ``jnp.interp`` linear
     # interpolation — preserves legacy behaviour exactly.  When ``True`` the

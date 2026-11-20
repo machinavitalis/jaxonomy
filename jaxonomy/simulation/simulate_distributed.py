@@ -144,7 +144,9 @@ def simulate_distributed(
     # delegation and the multi-device pmap path uniformly.
     provenance_manifest: ProvenanceManifest | None = None
     if getattr(options, "record_provenance", False):
-        provenance_manifest = compute_provenance(diagram, options)
+        provenance_manifest = compute_provenance(
+            diagram, options, include_git=getattr(options, "provenance_git", True)
+        )
 
     # 1-device degenerate case: defer to simulate_batch's kernel path so the
     # numerics match exactly (no pmap wrapper introduced).

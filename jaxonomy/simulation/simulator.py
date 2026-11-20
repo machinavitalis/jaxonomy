@@ -1784,6 +1784,7 @@ def simulate(
         from .seeding import describe_seeds, initial_random_states
         provenance_manifest = compute_provenance(
             system, options, solver_choice=solver_choice, seed=seed,
+            include_git=getattr(options, "provenance_git", True),
             random_states=initial_random_states(system, context),
             random_seeds=describe_seeds(
                 random_blocks or find_random_blocks(system), seed
@@ -1942,7 +1943,10 @@ def simulate_jacfwd(
         options_for_manifest = dataclasses.replace(
             options, record_provenance=True,
         )
-        manifest = compute_provenance(system, options_for_manifest)
+        manifest = compute_provenance(
+            system, options_for_manifest,
+            include_git=getattr(options_for_manifest, "provenance_git", True),
+        )
         return jacobian, manifest
 
     return jacobian
