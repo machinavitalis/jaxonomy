@@ -324,6 +324,7 @@ def tune_parameters(
     requirement_guard: float = 1e-6,
     confidence_level: float = 0.95,
     params_cost: Optional[Callable[[Dict[str, jax.Array]], jax.Array]] = None,
+    callback: Optional[Callable[[int, float], Any]] = None,
 ) -> TuningResult:
     """Tune scalar parameters of a jaxonomy diagram to minimize an objective.
 
@@ -387,6 +388,10 @@ def tune_parameters(
             objective: a cost of the parameter values themselves, such as the
             mass or price of a hardware variable, which the simulation does
             not see. Differentiated with the rest.
+        callback: Optional ``callback(iteration, objective)``, called after
+            each optimizer iteration with its number (from 1) and its
+            objective (its entry of ``history``), to report progress while
+            the optimizer runs.
 
     Returns:
         A `TuningResult` with optimal parameter values, the final objective,
@@ -490,6 +495,7 @@ def tune_parameters(
             optimizable=optimizable,
             opt_method=opt_method,
             opt_method_config={"maxiter": int(n_iter), "disp": bool(verbose)},
+            callback=callback,
         )
         raw_result = opt.optimize()
     elif opt_kind == "optax":

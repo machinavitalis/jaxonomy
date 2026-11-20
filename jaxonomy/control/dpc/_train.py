@@ -34,6 +34,7 @@ def train_policy(
     learning_rate: float = 1e-3,
     optimizer_name: str = "adam",
     verbose: bool = False,
+    callback: Callable[[int, float], Any] | None = None,
 ) -> TrainResults:
     """Train a DPC policy by gradient descent on ``loss_fn`` with optax.
 
@@ -51,6 +52,9 @@ def train_policy(
         optimizer_name: ``"adam"`` (default) or ``"sgd"`` — anything
             else is delegated to ``optax.<name>(learning_rate)``.
         verbose: Print loss every ``n_iters // 10`` steps when ``True``.
+        callback: Optional ``callback(iteration, loss)``, called after each
+            step with its number (from 1) and its loss (its entry of
+            ``loss_history``), to report progress while the training runs.
 
     Returns:
         :class:`TrainResults` with the optimised parameters and the
@@ -93,6 +97,8 @@ def train_policy(
     for i in range(int(n_iters)):
         params, opt_state, loss = _step(params, opt_state, x0_batch, ref_batch)
         loss_history.append(float(loss))
+        if callback is not None:
+            callback(i + 1, loss_history[-1])
         if verbose and (i == 0 or (i + 1) % max(1, n_iters // 10) == 0):
             print(f"[dpc.train_policy] iter {i + 1}/{n_iters}: loss = {float(loss):.4e}")
 

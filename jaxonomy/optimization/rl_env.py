@@ -284,21 +284,29 @@ class PolicyTraining:
     losses: object
 
 
-def train_policy(loss, params, *, iterations: int, learning_rate: float = 1e-3) -> PolicyTraining:
+def train_policy(
+    loss, params, *, iterations: int, learning_rate: float = 1e-3, callback=None
+) -> PolicyTraining:
     """Train policy parameters by gradient descent on ``loss(params)``: Adam,
     ``iterations`` updates of ``learning_rate``, the gradient by reverse-mode
     autodiff through whatever ``loss`` runs (with :meth:`RLEnv.rollout`, the
     analytic policy gradient through the simulation). Deterministic given
     ``params``: seed the policy (:func:`mlp_policy`) and the episodes.
+
+    ``callback(iteration, loss)``, when given, is called after each update
+    with its number (from 1) and the loss before it (its entry of
+    ``losses``), to report progress while the training runs.
     """
     import optax
 
     optimiser = optax.adam(learning_rate)
     value_and_grad = jax.jit(jax.value_and_grad(loss))
     opt_state, losses = optimiser.init(params), []
-    for _ in range(int(iterations)):
+    for i in range(int(iterations)):
         value, grads = value_and_grad(params)
         updates, opt_state = optimiser.update(grads, opt_state)
         params = optax.apply_updates(params, updates)
         losses.append(float(value))
+        if callback is not None:
+            callback(i + 1, losses[-1])
     return PolicyTraining(params=params, losses=np.asarray(losses))

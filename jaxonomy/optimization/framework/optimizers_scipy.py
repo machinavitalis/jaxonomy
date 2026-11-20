@@ -93,6 +93,10 @@ class Scipy(Optimizer):
             Whether to use autodiff for gradient computation.
         use_jax_scipy (bool):
             Whether to use JAX's version of `optimize.minimize`.
+        callback (callable):
+            Optional ``callback(iteration, objective)``, called after each
+            iteration with its number (from 1) and its objective, as the
+            trace records them.
     """
 
     def __init__(
@@ -104,6 +108,7 @@ class Scipy(Optimizer):
         use_autodiff_grad=True,
         use_jax_scipy=False,
         metrics_writer: MetricsWriter = None,
+        callback=None,
     ):
         self.optimizable = optimizable
         self.opt_method = opt_method
@@ -113,6 +118,7 @@ class Scipy(Optimizer):
         self.use_jax_scipy = use_jax_scipy
         self.optimal_params = None
         self.metrics_writer = metrics_writer
+        self.callback = callback
         self._loss_history: list[float] = []
         self._trace: list[dict] = []
 
@@ -281,6 +287,8 @@ class Scipy(Optimizer):
         self._trace.append(row)
         if self.metrics_writer is not None and len(metrics) > 0:
             self.metrics_writer.write_metrics(**metrics)
+        if self.callback is not None:
+            self.callback(row["iteration"], row.get("objective"))
 
     def _scipy_callback_new(self, intermediate_result: "sciopt.OptimizeResult"):
         self._write_metrics(
