@@ -1044,6 +1044,12 @@ class ProvenanceManifest:
     # (``DiagramBuilder.build(implicit_loops=...)``). Empty when none is;
     # in ``config_hash`` when not.
     implicit_loops: dict[str, Any] = dataclasses.field(default_factory=dict)
+    # Each block's fingerprint hash (``system["hash"]``'s form, a diagram's
+    # over its children), by name path, the root left out: a part held apart
+    # (a controller) is found in the run by its own hash. Read from what
+    # ``system`` hashes, so not in ``config_hash``. ``None`` in a manifest
+    # saved before they were recorded.
+    blocks: Optional[dict[str, str]] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-friendly dict representation of the manifest."""
@@ -1068,6 +1074,7 @@ class ProvenanceManifest:
             "solver_choice": None if self.solver_choice is None else dict(self.solver_choice),
             "parts": None if self.parts is None else {k: dict(v) for k, v in self.parts.items()},
             "implicit_loops": {k: dict(v) for k, v in self.implicit_loops.items()},
+            "blocks": None if self.blocks is None else dict(self.blocks),
         }
 
     def to_json(self, *, indent: Optional[int] = None) -> str:
@@ -1106,6 +1113,8 @@ class ProvenanceManifest:
             # Absent in files written before parts were recorded.
             parts=None if data.get("parts") is None else {k: dict(v) for k, v in data["parts"].items()},
             implicit_loops={k: dict(v) for k, v in (data.get("implicit_loops") or {}).items()},
+            # Absent in files written before block hashes were recorded.
+            blocks=None if data.get("blocks") is None else dict(data["blocks"]),
         )
 
 
@@ -1199,7 +1208,26 @@ def compute_provenance(
         random_seeds=dict(random_seeds or {}),
         parts=_parts_used(system),
         implicit_loops=implicit_loops,
+        blocks=_block_hashes(system, fingerprint_algorithm),
     )
+
+
+def _block_hashes(system: Optional["SystemBase"], algorithm: str) -> dict[str, str]:
+    """Each block's fingerprint hash, by name path, the root left out."""
+    from ..framework.diagram import Diagram
+
+    hashes: dict[str, str] = {}
+
+    def visit(node):
+        if not isinstance(node, Diagram):
+            return
+        for child in node.nodes:
+            path = child.name_path_str or child.name
+            hashes[path] = _system_fingerprint(child, algorithm=algorithm)["hash"]
+            visit(child)
+
+    visit(system)
+    return hashes
 
 
 def _implicit_loops_used(system: Optional["SystemBase"]) -> dict[str, Any]:

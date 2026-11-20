@@ -934,7 +934,7 @@ class _Members:
     def manifests(self, options, solver_choice):
         """The manifest ``simulate`` records for each member replayed alone."""
         from ..framework.parameter import ParameterCache
-        from .provenance import _compute_config_hash, _system_fingerprint
+        from .provenance import _block_hashes, _compute_config_hash, _system_fingerprint
 
         shared = compute_provenance(
             self.diagram, options, solver_choice=solver_choice,
@@ -955,6 +955,7 @@ class _Members:
             }
             with ParameterCache.overrides(overrides):
                 system = _system_fingerprint(self.diagram)
+                blocks = _block_hashes(self.diagram, shared.fingerprint_algorithm)
             random_states = (
                 states if states is not None
                 else initial_random_states(self.diagram, self.context(i))
@@ -971,6 +972,7 @@ class _Members:
                 dataclasses.replace(
                     shared,
                     system=system,
+                    blocks=blocks,
                     config_hash=config_hash,
                     seed=seeds[i],
                     random_states=dict(random_states),
