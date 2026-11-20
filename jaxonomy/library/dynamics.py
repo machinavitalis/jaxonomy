@@ -3148,6 +3148,29 @@ class PIDController2DOF(LeafSystem):
     # T-127-followup-deadband-error — supported deadband gate modes.
     _ERROR_DEADBAND_MODES = ("hard", "smooth")
 
+    def _check_tracking_gain(self, tracking_gain, dt):
+        # Each tick multiplies the tracking error by 1 - dt / Tt, which is at
+        # or past -1 for Tt <= dt / 2: the iteration does not settle. A traced
+        # gain is not checked.
+        try:
+            tt, step = float(tracking_gain), float(dt)
+        except (TypeError, ValueError):
+            return
+        if tt <= step / 2:
+            raise BlockParameterError(
+                message=(
+                    f"PIDController2DOF {self.name!r}: tracking_gain={tt:g} s is "
+                    f"at most dt / 2 = {step / 2:g} s, where the tracking "
+                    "iteration (each tick multiplies its error by "
+                    f"1 - dt / tracking_gain = {1 - step / tt if tt else float('-inf'):g}) "
+                    "does not settle. Give tracking_gain above dt / 2 (at "
+                    "dt it settles in one tick, above it gradually), or "
+                    "integrate_tracking_error=False."
+                ),
+                system=self,
+                parameter_name="tracking_gain",
+            )
+
     @parameters(
         static=[
             "dt",
@@ -3325,6 +3348,8 @@ class PIDController2DOF(LeafSystem):
 
         super().__init__(**kwargs)
         self.dt = dt
+        if tracking_enabled and integrate_tracking_error:
+            self._check_tracking_gain(tracking_gain, dt)
         self.setpoint_index = self.declare_input_port("r")
         self.measurement_index = self.declare_input_port("y")
 
