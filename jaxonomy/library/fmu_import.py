@@ -9,8 +9,10 @@ import ctypes
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
+import warnings
 from collections import namedtuple
 from math import prod
 from typing import TYPE_CHECKING
@@ -354,6 +356,68 @@ def _build_host_binary(
     return out
 
 
+# FMI names a unit in Modelica's grammar: factors joined by ``.``, each a
+# symbol with its integer exponent appended (``kg.m2``, ``m/s2``, ``s-1``).
+_MODELICA_SYMBOLS = {"Ohm": "ohm"}
+
+
+def _modelica_unit_spec(text: str) -> str:
+    out = []
+    for part in re.split(r"([./()*])", text):
+        if part == ".":
+            out.append("*")
+            continue
+        m = re.fullmatch(r"([A-Za-z_]+)(-?\d+)?", part)
+        if m is None:
+            out.append(part)
+            continue
+        symbol, exponent = m.groups()
+        symbol = _MODELICA_SYMBOLS.get(symbol, symbol)
+        out.append(symbol if exponent is None else f"{symbol}**{exponent}")
+    return "".join(out)
+
+
+def fmi_unit(text):
+    """The :class:`~jaxonomy.framework.units.Unit` an FMI variable's ``unit``
+    names, read as the engine's units are or in Modelica's grammar (``N.m``,
+    ``kg.m2``, ``m/s2``, ``s-1``); ``None`` for no unit or the dimensionless
+    ``"1"``. Raises ``ValueError`` for a unit neither reads."""
+    from ..framework.units import parse_unit
+
+    if text is None:
+        return None
+    text = str(text).strip()
+    if text in ("", "1"):
+        return None
+    try:
+        return parse_unit(text)
+    except ValueError:
+        return parse_unit(_modelica_unit_spec(text))
+
+
+def _fmi_port_units(block_name, variables):
+    """Each variable's unit (its own, or its declared type's), by name; a
+    unit the engine cannot read is left out, named in one warning."""
+    units, unread = {}, []
+    for variable in variables:
+        text = getattr(variable, "unit", None) or getattr(
+            getattr(variable, "declaredType", None), "unit", None
+        )
+        try:
+            units[variable.name] = fmi_unit(text)
+        except ValueError:
+            units[variable.name] = None
+            unread.append(f"{variable.name!r} ({text!r})")
+    if unread:
+        warnings.warn(
+            f"FMU block {block_name!r}: the unit of " + ", ".join(unread)
+            + " is not one the engine reads, so its port carries no unit.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return units
+
+
 class ModelicaFMU(LeafSystem):
     # Should we pass parameter overrides via kwargs? Sounds like it could conflict
     # in some rare cases (eg. dt, name...). The corresponding definition in
@@ -584,14 +648,12 @@ class ModelicaFMU(LeafSystem):
                 variable = inputs_by_name[in_name]
                 self.fmu_inputs.append(variable.valueReference)
                 self.fmu_input_vars.append(variable)
-                self.declare_input_port(name=variable.name)
         else:
             for in_name, variable in inputs_by_name.items():
                 if not _accept_default(variable, "input"):
                     continue
                 self.fmu_inputs.append(variable.valueReference)
                 self.fmu_input_vars.append(variable)
-                self.declare_input_port(name=in_name)
 
         if output_names is not None:
             for out_name in output_names:
@@ -610,6 +672,10 @@ class ModelicaFMU(LeafSystem):
                     continue
                 self.fmu_outputs.append(variable.valueReference)
                 self.fmu_output_vars.append(variable)
+
+        units = _fmi_port_units(name, self.fmu_input_vars + self.fmu_output_vars)
+        for variable in self.fmu_input_vars:
+            self.declare_input_port(name=variable.name, units=units[variable.name])
 
         # T-026a: pre-compute per-type read/write groupings so the
         # io_callback at every step can dispatch with one batched call
@@ -652,6 +718,7 @@ class ModelicaFMU(LeafSystem):
                 name=o_port_name,
                 prerequisites_of_calc=[DependencyTicket.xd],
                 requires_inputs=False,
+                units=units.get(o_port_name),
             )
 
         # The step function acts as a periodic update that will update all components
@@ -1079,7 +1146,6 @@ class ModelicaFMUME(LeafSystem):
         for in_name, variable in _selected(inputs_by_name, input_names, "Input"):
             self.fmu_inputs.append(variable.valueReference)
             self.fmu_input_vars.append(variable)
-            self.declare_input_port(name=in_name)
 
         for out_name, variable in _selected(outputs_by_name, output_names, "Output"):
             # FMI 3 alias variables share a valueReference (Reference-FMUs'
@@ -1101,6 +1167,10 @@ class ModelicaFMUME(LeafSystem):
                 continue
             self.fmu_outputs.append(variable.valueReference)
             self.fmu_output_vars.append(variable)
+
+        units = _fmi_port_units(name, self.fmu_input_vars + self.fmu_output_vars)
+        for variable in self.fmu_input_vars:
+            self.declare_input_port(name=variable.name, units=units[variable.name])
 
         fmu.exitInitializationMode()
         # The initial event iteration has to run before the first derivative
@@ -1144,6 +1214,7 @@ class ModelicaFMUME(LeafSystem):
                 name=variable.name,
                 prerequisites_of_calc=[DependencyTicket.xc],
                 requires_inputs=len(self.fmu_inputs) > 0,
+                units=units[variable.name],
             )
 
         for index in range(self._nz):
