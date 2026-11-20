@@ -20,7 +20,9 @@ from ..framework import DependencyTicket, LeafSystem, parameters
 
 __all__ = ["RuntimeAssurance", "Takeover"]
 
-_PRIMARY, _FALLBACK = 0, 1
+# A run starts unsettled: the rule picks the controller until the events at
+# its first instant settle the mode.
+_PRIMARY, _FALLBACK, _UNSETTLED = 0, 1, 2
 
 
 class Takeover(NamedTuple):
@@ -41,10 +43,12 @@ class RuntimeAssurance(LeafSystem):
     inside the set, and the primary resumes at the first instant
     ``h(x) >= margin + hysteresis``. Both switches are events, located in
     time; a run that starts with ``h(x) <= margin`` starts on the fallback.
-    The outputs follow the rule itself, not only the mode the last event
-    left: at the instant of a switch they already give the new controller's
-    command, so a block that samples them then (a hold at ``t = 0``, or at
-    a sample time a switch falls on) samples that one.
+    The outputs follow the mode the last switch left, so inside a solver
+    step the command is one controller's and a step that crosses the edge is
+    cut at the switch. A run starts with the mode unsettled, and the rule
+    picks the controller until the events at its first instant settle it:
+    a block that samples the outputs then (a hold at ``t = 0``) samples the
+    controller in charge.
 
     Whether the set is then never left depends on the fallback and the
     margin: ``h`` and ``margin`` should leave the fallback room to act (for
@@ -103,7 +107,23 @@ class RuntimeAssurance(LeafSystem):
         self.declare_input_port(name="primary")
         self.declare_input_port(name="fallback")
         self.declare_input_port(name="x")
-        self.declare_default_mode(_PRIMARY)
+        self.declare_default_mode(_UNSETTLED)
+        # Level triggers, so the one that holds at a run's first instant fires
+        # there.
+        self.declare_zero_crossing(
+            self._take_over_guard,
+            start_mode=_UNSETTLED,
+            end_mode=_FALLBACK,
+            direction="non_negative",
+            name="start_on_fallback",
+        )
+        self.declare_zero_crossing(
+            self._start_on_primary_guard,
+            start_mode=_UNSETTLED,
+            end_mode=_PRIMARY,
+            direction="non_negative",
+            name="start_on_primary",
+        )
         self.declare_zero_crossing(
             self._take_over_guard,
             start_mode=_PRIMARY,
@@ -152,16 +172,20 @@ class RuntimeAssurance(LeafSystem):
         h = self.safe_set_margin(inputs[2], **params)
         return h - (params["margin"] + params["hysteresis"])
 
+    def _start_on_primary_guard(self, time, state, *inputs, **params):
+        # Non-negative exactly where the take-over guard is negative.
+        g = self._take_over_guard(time, state, *inputs, **params)
+        return npa.where(g < 0, 1.0, -1.0)
+
     def _on_fallback(self, mode, x, **params):
         """Whether the fallback is in charge: in the mode the last switch
-        left, unless the rule switches away from it at this instant (the
-        event that sets the mode comes after the periodic updates at the
-        same time, such as a hold's first sample)."""
+        left. Inside a solver step the command follows that mode, as any
+        switching event's does, so a step that crosses the edge is cut there.
+        Before the run's first events settle the mode (a hold samples its
+        first value before them), the rule decides."""
         h = self.safe_set_margin(x, **params)
         return npa.where(
-            mode == _FALLBACK,
-            h < params["margin"] + params["hysteresis"],
-            h <= params["margin"],
+            mode == _UNSETTLED, h <= params["margin"], mode == _FALLBACK
         )
 
     def _command(self, time, state, primary, fallback, x, **params):
