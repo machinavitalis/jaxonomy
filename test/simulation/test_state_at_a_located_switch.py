@@ -102,3 +102,28 @@ def test_an_impact_keeps_its_located_state(method):
     x, v = np.asarray(res.context.continuous_state)
     assert abs(x - (1.0 - 0.5 * g * s**2)) < 1e-5
     assert abs(abs(v) - g * s) < 1e-5
+
+
+@pytest.mark.parametrize("method", ["dopri5", "bdf"])
+def test_a_located_switch_keeps_its_state_and_gradient_under_autodiff(method):
+    # Under autodiff the forward run steps to the state at the switch as the
+    # plain run does, and the gradient of the end state in the value switched
+    # in is the time spent on it: 5 - 2.5.
+    import jax
+
+    d, y, _ = _switched_integrator()
+    up = d["up"]
+    ctx = d.create_context()
+    opts = SimulatorOptions(
+        ode_solver_method=method, enable_autodiff=True, max_major_steps=200
+    )
+
+    def end_state(value):
+        c = ctx.with_subcontext(
+            up.system_id, ctx[up.system_id].with_parameter("value", value)
+        )
+        res = jaxonomy.simulate(d, c, (0.0, 5.0), options=opts)
+        return res.context[y.system_id].continuous_state
+
+    assert abs(float(end_state(5.0)) - 10.0) <= 1e-6 * 10.0 + 1e-8
+    assert abs(float(jax.grad(end_state)(5.0)) - 2.5) < 1e-5

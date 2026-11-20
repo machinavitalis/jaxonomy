@@ -2688,8 +2688,14 @@ class Simulator:
             )
             redo = npa.any(jumped) & (t_before > context_t0.time)
 
+            # Under autodiff ``initialize`` is a custom VJP whose step size is
+            # a static argument. This pass is primal only (the differentiable
+            # pass integrates to the crossing time itself), so it takes the
+            # plain initializer.
+            init = solver._initialize if self.enable_autodiff else solver.initialize
+
             def _restep(_):
-                start = solver.initialize(context_t0, dt=t_before - context_t0.time)
+                start = init(context_t0, dt=t_before - context_t0.time)
 
                 def _cond(s):
                     failed = npa.asarray(getattr(s, "failed", False), dtype=bool)
