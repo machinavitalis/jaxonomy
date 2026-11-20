@@ -429,6 +429,15 @@ class BDFSolver(ODESolverImpl):
     _reuse_jacobian = False  # set per problem in _initialize_state
     _dense_inverse = False  # set per problem in _initialize_state
 
+    # The backward differences carry the derivative from before the current
+    # step, so after a discrete update that moves the right-hand side the
+    # simulator starts them again (``restart``), as at an event.
+    restarts_after_update = True
+
+    def restart(self, func, state, boundary_time):
+        """``state`` restarted at first order from its own point."""
+        return self._restart_state(func, state, boundary_time)
+
     def _finalize(self):
         self.supports_mass_matrix = True
         super()._finalize()

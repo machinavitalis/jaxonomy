@@ -392,6 +392,23 @@ def _refresh_derivative(solver, context, solver_state):
     )
 
 
+def _restart_after_update(solver, before, after, boundary_time, solver_state):
+    """``solver_state`` restarted (``solver.restart``) where the discrete
+    update from ``before`` to ``after`` moved the right-hand side at its own
+    state and time, and unchanged where it did not."""
+    y, t = solver_state.y, solver_state.t
+    moved = npa.any(
+        solver.flat_ode_rhs(y, t, before) != solver.flat_ode_rhs(y, t, after)
+    )
+
+    def _restart(state):
+        return solver.restart(
+            lambda y, t: solver.flat_ode_rhs(y, t, after), state, boundary_time
+        )
+
+    return backend.cond(moved, _restart, lambda state: state, solver_state)
+
+
 def _emit_dae_drift_warning(t_val, residual_val, threshold_val):
     """T-003b: ``UserWarning`` emitter for DAE constraint drift.
 
@@ -3960,6 +3977,28 @@ class Simulator:
                 ode_solver_state = backend.cond(
                     timed_events.has_active,
                     partial(_refresh_derivative, self.ode_solver, context),
+                    lambda s: s,
+                    ode_solver_state,
+                )
+            if (
+                ode_solver_state is not None
+                and getattr(self.ode_solver, "restarts_after_update", False)
+                and not self.enable_autodiff
+                and not getattr(self.system, "has_mass_matrix", False)
+            ):
+                # A multistep solver's history is from before the update the
+                # step starts after (``sim_state.timed_events``, the events
+                # just handled): where that moved the right-hand side, it is
+                # started again, as at an event.
+                ode_solver_state = backend.cond(
+                    sim_state.timed_events.has_active,
+                    partial(
+                        _restart_after_update,
+                        self.ode_solver,
+                        sim_state.context,
+                        context,
+                        IntegerTime.as_decimal(int_tf).astype(dtype),
+                    ),
                     lambda s: s,
                     ode_solver_state,
                 )
