@@ -65,12 +65,16 @@ def test_an_mlp_exports_to_itself_before_or_after_its_context(loader, built):
         assert _output(loaded) == expected
 
 
-def test_the_weights_written_are_the_networks():
+@pytest.mark.parametrize("loader", [load_model, load_model_strict], ids=["permissive", "strict"])
+def test_the_weights_written_are_the_networks(loader):
     diagram = _model()
     diagram.create_context()
-    node = next(
-        n for n in convert(diagram)[0].to_dict()["diagram"]["nodes"] if n["name"] == "mlp"
-    )
+    doc = json.loads(_dumps(diagram))
+    node = next(n for n in doc["diagram"]["nodes"] if n["name"] == "mlp")
     assert "mlp_params" not in node["parameters"]
-    weights = eval(node["parameters"]["weights"]["value"], {"np": np})  # noqa: S307
-    np.testing.assert_array_equal(weights, library.nn.mlp_weights(diagram["mlp"].mlp))
+    # Read back as a user does: the loaded block's network has the same parameters.
+    loaded = loader(doc).diagram
+    loaded.create_context()
+    np.testing.assert_array_equal(
+        library.nn.mlp_weights(loaded["mlp"].mlp), library.nn.mlp_weights(diagram["mlp"].mlp)
+    )
