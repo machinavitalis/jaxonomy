@@ -833,9 +833,10 @@ def linearize(
     named in one warning.
 
     ``discrete_blocks="tustin"`` instead carries each single-rate discrete
-    block on the path (one input, one output, a float discrete state updated
-    at one period, no mode: a ``Notch``, a discrete filter or transfer
-    function, a UnitDelay) through its continuous equivalent at its sample
+    block on the path (float inputs, one output, a float discrete state
+    updated at one period, no mode: a ``Notch``, a discrete filter or
+    transfer function, a UnitDelay, a ``PIDController2DOF`` with its
+    setpoint and measurement taken together) through its continuous equivalent at its sample
     period: the Tustin (bilinear) transform of its linearization, prewarped
     at the frequency of its pole nearest the unit circle when that pole is
     complex (so a notch or resonant filter keeps its centre frequency), plain
@@ -1413,7 +1414,7 @@ def _tustin_equivalent(block, context):
 
     if not isinstance(block, LeafSystem):
         return None
-    if len(block.input_ports) != 1 or len(block.output_ports) != 1:
+    if not block.input_ports or len(block.output_ports) != 1:
         return None
     if getattr(block, "_default_mode", None) is not None or block.has_zero_crossing_events:
         return None
@@ -1434,12 +1435,14 @@ def _tustin_equivalent(block, context):
     leaves = jax.tree_util.tree_leaves(xd0)
     if not all(jnp.issubdtype(jnp.asarray(x).dtype, jnp.inexact) for x in leaves):
         return None
-    port_in = block.input_ports[0]
-    u0 = jnp.asarray(port_in.eval(context))
-    if not jnp.issubdtype(u0.dtype, jnp.inexact):
+    # Every input, flattened in port order: a block of several (a 2-DOF
+    # PID's setpoint and measurement) is carried with all of them.
+    u0s = [jnp.asarray(port.eval(context)) for port in block.input_ports]
+    if not all(jnp.issubdtype(u.dtype, jnp.inexact) for u in u0s):
         return None
     xd_flat, unravel_xd = ravel_pytree(xd0)
-    u_shape = u0.shape
+    sizes = [int(np.prod(u.shape)) for u in u0s]
+    splits = np.cumsum(sizes)[:-1].tolist()
 
     def _step(xd, u):
         ctx = context
@@ -1447,7 +1450,9 @@ def _tustin_equivalent(block, context):
             ctx = context.with_subcontext(
                 block.system_id, sub.with_discrete_state(unravel_xd(xd))
             )
-        with port_in.fixed(u.reshape(u_shape)):
+        with contextlib.ExitStack() as stack:
+            for port, part, u_in in zip(block.input_ports, jnp.split(u, splits), u0s):
+                stack.enter_context(port.fixed(part.reshape(u_in.shape)))
             xd_next = updates[0].callback(ctx).discrete_state if updates else ()
             if out.event is not None:
                 y = out.event.callback(ctx).cache[out.cache_index]
@@ -1459,7 +1464,7 @@ def _tustin_equivalent(block, context):
         xd_next, y = _step(xd, u)
         return xd_next, jnp.ravel(y)
 
-    u_flat = jnp.ravel(u0)
+    u_flat = jnp.concatenate([jnp.ravel(u) for u in u0s])
     _, y0 = _step(xd_flat, u_flat)
     (Ad, Bd), (Cd, Dd) = jax.jacfwd(F, argnums=(0, 1))(xd_flat, u_flat)
     n = Ad.shape[0]
@@ -1498,10 +1503,11 @@ class _discrete_equivalents:
         self.saved = [b.output_ports[0]._callback for b, _ in self.converted]
         qdots = []
         for (block, eq), q in zip(self.converted, self.q):
-            port_in = block.input_ports[0]
+            ports_in = tuple(block.input_ports)
 
-            def _du(ctx, port_in=port_in, eq=eq):
-                return jnp.ravel(jnp.asarray(port_in.eval(ctx))) - eq.u0
+            def _du(ctx, ports_in=ports_in, eq=eq):
+                u = [jnp.ravel(jnp.asarray(port.eval(ctx))) for port in ports_in]
+                return jnp.concatenate(u) - eq.u0
 
             def _out(ctx, q=q, eq=eq, _du=_du):
                 y = jnp.ravel(eq.y0) + eq.Cc @ q + eq.Dc @ _du(ctx)
