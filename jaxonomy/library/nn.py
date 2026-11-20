@@ -340,6 +340,26 @@ class MLP(FeedthroughBlock):
 
         self.replace_op(_eval)
 
+    def document_weights(self):
+        """The flat ``weights`` vector a model document holds for this network.
+
+        Once the block is built (its context made), the parameters it holds;
+        before that, the ``weights`` it was given. None where the parameters
+        come from ``file_name``, or from a ``seed`` not yet drawn, which the
+        document then holds instead.
+        """
+        static = {k: p.get() for k, p in self.static_parameters.items()}
+        if static.get("file_name"):
+            return None
+        if "mlp_params" not in self.dynamic_parameters:
+            weights = static.get("weights")
+            return None if weights is None else np.asarray(weights, dtype=np.float64)
+        params = self.dynamic_parameters["mlp_params"].get()
+        return np.concatenate(
+            [np.asarray(leaf, dtype=np.float64).reshape(-1)
+             for leaf in jax.tree_util.tree_leaves(params)]
+        )
+
     def serialize(self, file_name, mlp_params=None):
         """
         Serialize only the parameters of the MLP. Note that the hyperparameters

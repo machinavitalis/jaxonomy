@@ -77,6 +77,7 @@ from jaxonomy.library import (
     PyTorch,
     TensorFlow,
     IOPort,
+    MLP,
     PID,
     RandomNumber,
     ReduceBlock,
@@ -340,6 +341,19 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     if isinstance(block, RandomNumber):
         # its period is not a declared parameter
         params["dt"] = _api_parameter(block.dt)
+
+    if isinstance(block, MLP):
+        # The network's parameters, which the block holds once built, are
+        # written as the flat weights the loader reads. Its sizes and seed are
+        # integers, which a loaded block holds as floats.
+        params.pop("mlp_params", None)
+        for name in ("in_size", "out_size", "width_size", "depth", "seed"):
+            value = block.static_parameters[name].get()
+            if value is not None and not isinstance(value, str):
+                params[name] = _api_parameter(int(value))
+        weights = block.document_weights()
+        if weights is not None:
+            params["weights"] = _api_parameter(weights)
 
     if isinstance(block, (Ros2Publisher, Ros2Subscriber)):
         # The message class and the field map are not literals: the first is a

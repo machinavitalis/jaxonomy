@@ -204,6 +204,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
+- **An MLP's weights are written in the form the loader reads** (`MLP.document_weights`, `jaxonomy.dashboard.serialization.convert`): a block exported once its context is made writes its parameters as the flat `weights` vector, and its sizes and seed as integers, so the document loads with nothing dropped and exports to itself. It wrote them as `mlp_params`, which the loader drops with a warning.
 - **A group's ports keep their order through a save and a load** (`jaxonomy.dashboard.serialization.convert`, `load_model`, `load_model_strict`): the exporter writes a group's `Inport` and `Outport` nodes in the order its ports are exported, so a group that exports one port straight from a block and another through an `IOPort` reloads with each port at its index, where the two could swap.
 - **A `Demultiplexer`'s outputs are static slices** (`jaxonomy.library.Demultiplexer`): each output reads its component at a fixed index, so neither it nor its Jacobian carries a runtime dynamic slice. A model built on one, such as an `ExtendedKalmanFilter.for_continuous_plant` plant beside a validity flag on a fixed results grid, compiles on XLA:CPU, which could stop with `Failed to translate module to LLVM IR`. Values are unchanged.
 - **A component's unit check after compiling** (`ComponentBase.check_units`): the equations are checked as declared, so the components of a compiled acausal network, built-ins included, give the same answer as before compiling, and a wrong term is still named.
