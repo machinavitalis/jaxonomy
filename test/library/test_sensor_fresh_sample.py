@@ -76,3 +76,40 @@ def test_the_fresh_output_round_trips_through_a_model_document():
     for loader in (load_model, load_model_strict):
         again = loader(json.loads(json.dumps(doc))).diagram
         assert [p.name for p in again["s"].output_ports] == ["y", "valid", "fresh"]
+
+
+def test_a_faster_block_reads_the_flag_under_the_strict_rate_check():
+    from jaxonomy.simulation import SimulatorOptions
+    from jaxonomy.simulation.rate_groups import RateMismatchError
+
+    def run(port):
+        b = jaxonomy.DiagramBuilder()
+        u = b.add(lib.Ramp(start_time=0.0, name="u"))
+        s = b.add(lib.Sensor(dt=0.2, seed=3, fresh_output=True, name="s"))
+        fast = b.add(lib.UnitDelay(0.01, False if port == 2 else 0.0, name="fast"))
+        b.connect(u.output_ports[0], s.input_ports[0])
+        b.connect(s.output_ports[port], fast.input_ports[0])
+        d = b.build()
+        jaxonomy.simulate(d, d.create_context(), (0.0, 0.5),
+                          options=SimulatorOptions(check_rate_transitions="error"))
+
+    run(2)  # fresh: made to be read faster
+    with pytest.raises(RateMismatchError):
+        run(0)  # y: a held 5 Hz signal, still a crossing to hold
+
+
+def test_a_flag_passed_on_through_a_memoryless_block_is_still_read_at_any_rate():
+    from jaxonomy.simulation import SimulatorOptions
+
+    b = jaxonomy.DiagramBuilder()
+    u = b.add(lib.Ramp(start_time=0.0, name="u"))
+    s = b.add(lib.Sensor(dt=0.2, seed=3, fresh_output=True, name="s"))
+    mux = b.add(lib.Multiplexer(2, name="valid"))
+    fast = b.add(lib.UnitDelay(0.01, np.zeros(2, dtype=bool), name="fast"))
+    b.connect(u.output_ports[0], s.input_ports[0])
+    b.connect(s.output_ports[2], mux.input_ports[0])
+    b.connect(s.output_ports[2], mux.input_ports[1])
+    b.connect(mux.output_ports[0], fast.input_ports[0])
+    d = b.build()
+    jaxonomy.simulate(d, d.create_context(), (0.0, 0.5),
+                      options=SimulatorOptions(check_rate_transitions="error"))

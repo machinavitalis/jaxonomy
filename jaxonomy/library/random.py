@@ -525,14 +525,16 @@ class Sensor(LeafSystem):
             **held,
         )
         if fresh_output:
-            # Not held: read at the instant, True only on the sensor's ticks.
-            self.declare_output_port(
+            # Not held: read at the instant, True only on the sensor's ticks,
+            # and made to be read at another rate (no crossing to hold).
+            idx = self.declare_output_port(
                 self._output_fresh,
                 name="fresh",
                 default_value=jnp.zeros(self.shape, dtype=bool),
                 requires_inputs=feedthrough,
                 prerequisites_of_calc=[*prerequisites, DependencyTicket.time],
             )
+            self.output_ports[idx].read_at_any_rate = True
         self.declare_periodic_update(self._update, period=dt, offset=0.0)
 
     def _whole_periods(self, dt, latency):

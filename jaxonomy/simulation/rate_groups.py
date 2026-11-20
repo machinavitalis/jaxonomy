@@ -508,8 +508,10 @@ def _effective_sample_times(
     ``PID -> Saturate -> plant`` silent.
     """
     upstream: dict[object, list] = defaultdict(list)
-    for (dst_sys, _), (src_sys, _) in connection_map.items():
-        upstream[dst_sys.system_id].append(src_sys)
+    for (dst_sys, _), (src_sys, src_idx) in connection_map.items():
+        # A port made to be read at any rate gives a memoryless reader none.
+        if not _read_at_any_rate(src_sys, src_idx):
+            upstream[dst_sys.system_id].append(src_sys)
 
     own_cache: dict[object, SampleTime] = {}
     resolved: dict[object, SampleTime] = {}
@@ -665,6 +667,16 @@ def _describe(st: SampleTime) -> str:
     return st.kind
 
 
+def _read_at_any_rate(system: "SystemBase", port_index: int) -> bool:
+    """Whether the output port is made to be read at another rate than its
+    block's (``OutputPort.read_at_any_rate``: a ``Sensor``'s ``fresh``,
+    True only at the sensor's own ticks), so reading it there is no crossing."""
+    ports = getattr(system, "output_ports", None) or ()
+    return 0 <= port_index < len(ports) and bool(
+        getattr(ports[port_index], "read_at_any_rate", False)
+    )
+
+
 def _find_rate_crossings(
     connection_map: Mapping,
     *,
@@ -766,6 +778,8 @@ def _find_rate_crossings(
         if getattr(src_sys, "_jaxonomy_rate_transition", False):
             continue
         if getattr(dst_sys, "_jaxonomy_rate_transition", False):
+            continue
+        if _read_at_any_rate(src_sys, src_idx):
             continue
         src_st = sample_time(src_sys)
         dst_st = sample_time(dst_sys)
@@ -1005,6 +1019,8 @@ def check_connection_rate_compat(
     if getattr(src_system, "_jaxonomy_rate_transition", False):
         return None
     if getattr(dst_system, "_jaxonomy_rate_transition", False):
+        return None
+    if _read_at_any_rate(src_system, src_port_index):
         return None
 
     src_st = infer_block_sample_time(src_system)
