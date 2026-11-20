@@ -147,7 +147,12 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
   `linearize(closed, trim_ctx, open_at=block.output_ports[0])` is the loop
   transfer `loop_margins` reads (`openings=[...]` holds other loops open);
   a `TransportDelay` in series comes back as `L.delay`, which `loop_margins`
-  applies (or pass `delay=`).
+  applies (or pass `delay=`). A subsystem of a model (a loaded one too) is
+  analysed alone through `model.subsystem("plant")` (a dot path below the
+  model): a top-level copy whose exported ports are its inputs and outputs,
+  which `linearize`, `findop` and `simulate` take. A model with no input
+  port (a loop whose reference is a source) trims and linearizes with no
+  input: `B` and `D` have no columns.
 
   ```python
   import numpy as np
