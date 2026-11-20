@@ -874,7 +874,7 @@ def _create_action(registry, action, input_names, output_names, trace_safe_bool_
         env.update(sm_lib.TRACE_SAFE_BOOL_ENV)
     # NOTE: this is executed in the sandbox so it's safe
     exec(func_string, env)
-    return registry.register_action(eval(fname, env))
+    return registry.register_action(eval(fname, env), source=action)
 
 
 def _smooth_guard_residual_src(guard_src: str) -> str | None:

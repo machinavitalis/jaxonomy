@@ -536,7 +536,7 @@ def create_state_machine_data(
             fn = compile_action(action, input_names, output_names, entry=True)
         except StateMachineGrammarError as error:
             raise _located(f"entry action {action!r}", error) from None
-        initial_actions.append(registry.register_action(fn))
+        initial_actions.append(registry.register_action(fn, source=action))
 
     states = {}
     initial_state = None

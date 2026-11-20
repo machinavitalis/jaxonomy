@@ -156,6 +156,8 @@ class StateMachineRegistry:
 
     def __init__(self):
         self._actions = []
+        # The text each action was compiled from, where it is known.
+        self._action_sources = []
 
         # initial guard is always True, so that the first transition is always taken.
         # padded guards should be False, so that they are never taken.
@@ -188,9 +190,15 @@ class StateMachineRegistry:
         self._grad_guards.append(grad_guard)
         return len(self._guards) - 1
 
-    def register_action(self, action: Callable) -> int:
+    def register_action(self, action: Callable, source: str = None) -> int:
         self._actions.append(action)
+        self._action_sources.append(source)
         return len(self._actions) - 1
+
+    def action_source(self, action_id: int):
+        """The text an action was compiled from, or None."""
+        sources = getattr(self, "_action_sources", [])
+        return sources[action_id] if action_id < len(sources) else None
 
     def make_transition(
         self, guard: Callable, dst: int = None, actions: List[Callable] = None
@@ -991,7 +999,12 @@ class StateMachine(LeafSystem):
         inputs = {n: None for n in self._input_names}
         outputs = {n: None for n in self._output_names}
 
-        initial_outputs = self._exec_actions(self._sm.initial_actions, inputs, outputs)
+        try:
+            initial_outputs = self._exec_actions(
+                self._sm.initial_actions, inputs, outputs
+            )
+        except (TypeError, ValueError) as exc:
+            raise self._initial_action_error(inputs, outputs) from exc
 
         # check if any initial_outputs is NaN
         for k, v in initial_outputs.items():
@@ -1036,6 +1049,47 @@ class StateMachine(LeafSystem):
             unsettled_loop=jnp.full(len(self._sm.states) + 1, -1, dtype=jnp.int32),
             **coverage,
         )
+
+    def _initial_action_error(self, inputs, outputs):
+        """The error for an initial entry action that cannot run when the
+        chart is built, naming the chart, its initial state, the action and
+        the inputs it reads."""
+        import ast
+
+        state = self._sm.states[self._sm.initial_state].name
+        failing = None
+        for action_id in self._sm.initial_actions:
+            if action_id == -1:
+                continue
+            try:
+                self._exec_actions([action_id], inputs, outputs)
+            except (TypeError, ValueError):
+                failing = action_id
+                break
+        source = None if failing is None else self._sm.registry.action_source(failing)
+        read = []
+        if source is not None:
+            try:
+                names = {
+                    n.id for n in ast.walk(ast.parse(source.strip().rstrip(";")))
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
+                }
+                read = [n for n in self._input_names if n in names]
+            except SyntaxError:
+                pass
+        action = f"the entry action {source!r}" if source else "an entry action"
+        what = (
+            "input " + ", ".join(repr(n) for n in read) if read
+            else "an input (" + ", ".join(repr(n) for n in self._input_names) + ")"
+        )
+        msg = (
+            f"StateMachine {self.name!r}: {action} of its initial state "
+            f"{state!r} reads {what}, which has no value when the chart is "
+            "built: the initial state's entry actions run before any input "
+            "arrives. Give the variable a constant there, and take the input "
+            "in a transition's action or a state's 'during' action."
+        )
+        return BlockInitializationError(message=msg, system=self)
 
     def _outputs_of(self, state):
         """The chart's outputs held in ``state`` (its discrete state also
