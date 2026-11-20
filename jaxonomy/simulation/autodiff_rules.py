@@ -16,6 +16,8 @@ from __future__ import annotations
 from functools import partial
 from typing import TYPE_CHECKING
 
+import dataclasses
+
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -232,6 +234,11 @@ def _cross_block_saltation_correction(
 ):
     """Global event-time (saltation) correction for events in *stateless* blocks.
 
+    Returns ``(context_adj, state_adj)``: ``context_adj`` with the event
+    time's cotangent on the parameters added, and the flat cotangent it puts
+    on the continuous state at the crossing, which the caller adds to the
+    costate there before carrying it back over the step.
+
     The per-block saltation adjoint (``leaf_system._wrap_reset_map``) corrects
     the event-time gradient when the event's owning block has continuous state
     — it localizes the crossing against that block's own dynamics jump.  When
@@ -251,10 +258,12 @@ def _cross_block_saltation_correction(
     via the implicit-function theorem ``dt_e/dp = −∇g/D``, where ``∇g`` is the
     guard gradient taken against a *refreshed* port cache (so the guard's
     dependence on upstream parameters / signals is live) and ``D`` is the guard's
-    total time-derivative along the trajectory.  Only parameter leaves are
-    corrected: parameter cotangents are final (parameters do not evolve),
-    whereas a continuous-state correction here would be at the wrong time point
-    and the time leaf belongs to the end-time gradient.
+    total time-derivative along the trajectory.  Parameter cotangents are final
+    (parameters do not evolve); the continuous state's share, ``c·(−∂g/∂x)/D``,
+    is a cotangent on the state at the crossing, so it is returned for the
+    caller to add there (a comparison of an integrator's output moves its
+    crossing with that state's initial value).  The time leaf belongs to the
+    end-time gradient.
 
     Events whose block *has* continuous state are skipped (already handled
     per-block), so this is purely additive and never double-counts.
@@ -265,6 +274,7 @@ def _cross_block_saltation_correction(
     # nothing fired (then f⁻ == f⁺), so the whole correction self-disables.
     jump_dot = jnp.dot(f_minus - f_plus, lam_plus_flat)
     trig_f = jnp.asarray(triggered, dtype=lam_plus_flat.dtype)
+    state_adj = jnp.zeros_like(lam_plus_flat)
 
     for event in zc_events_out:
         # Prefer the smooth ``grad_guard`` residual when present (the trigger
@@ -303,6 +313,8 @@ def _cross_block_saltation_correction(
         # dt_e/dp = −∇g/D ; the redistributed event-time cotangent is c·dt_e/dp,
         # i.e. scale·∇g with scale = −c/D, gated to the firing event.
         scale = jnp.where(D != 0, -jump_dot / safe_D, 0.0) * active_f * trig_f
+        if g_x_flat.shape == state_adj.shape:
+            state_adj = state_adj + scale * g_x_flat.astype(state_adj.dtype)
 
         # Redistribute scale·∇g to the parameter leaves of every subcontext
         # (the upstream source's parameter — e.g. a Sine amplitude — lives in
@@ -323,7 +335,7 @@ def _cross_block_saltation_correction(
                 s_id, context_adj[s_id].with_parameters(new_p)
             )
 
-    return context_adj
+    return context_adj, state_adj
 
 
 def make_guarded_integrate_vjp(simulator) -> "Callable":
@@ -349,6 +361,21 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
     # in simulator.py with its own custom VJP.
     from .simulator import _odeint
 
+    # A crossing that may mark a jump of a block's output (a comparison, read
+    # by an ODE: ``ZeroCrossingEvent.marks_jump``) gets its event-time term
+    # from the right-hand side's left limit, read at the bisection's bracket.
+    # A model without one (a saturation's kink is continuous) keeps the term
+    # read at the located state, and its program as it was.
+    from ..framework import ZeroCrossingEvent
+
+    reads_left_limit = any(
+        getattr(event, "marks_jump", False)
+        for event in jax.tree_util.tree_leaves(
+            simulator.system.zero_crossing_events,
+            is_leaf=lambda x: isinstance(x, ZeroCrossingEvent),
+        )
+    )
+
     def _wrapped_solve(sim, solver_state, results_data, tf, context, zc_events):
         return sim._guarded_integrate(
             solver_state, results_data, tf, context, zc_events
@@ -366,7 +393,10 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
             context_out,
             _,
             zc_events_out,
-        ) = sim._guarded_integrate(solver_state, None, tf, context, zc_events)
+            *bracket,
+        ) = sim._guarded_integrate(
+            solver_state, None, tf, context, zc_events, bracket=reads_left_limit
+        )
         tf = solver_state_out.t
 
         # Differentiable forward pass with known zero-crossing location
@@ -393,7 +423,12 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
         # sensitivity of a *downstream* block's dynamics is otherwise lost).
         # ``ctx_pre``/``ctx_post`` are the system context immediately before /
         # after the reset is applied at the localized crossing time; ``f_minus``
-        # / ``f_plus`` are the flattened global RHS evaluated there.  These are
+        # / ``f_plus`` are the flattened global RHS evaluated there.  A switch
+        # no reset moves (a comparison read by an ODE) has already switched at
+        # the localized time itself, so where the model has one ``f_minus`` is
+        # the right-hand side's left limit, at the last instant the bisection
+        # found before the crossing, and counts only where it jumps (a
+        # continuous switch differs by the bracket's width alone).  These are
         # cheap primal evaluations (no recording / no autodiff) and are unused
         # unless an event in a stateless block actually fired.
         yf = solver_state_out.y
@@ -403,8 +438,16 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
         )
         ctx_pre = ctx_pre.refresh_port_cache()
         ctx_post = context_out.refresh_port_cache()
-        f_minus = func(yf, te, ctx_pre)
         f_plus = func(yf, te, ctx_post)
+        if reads_left_limit:
+            ((t_before, y_before),) = bracket
+            f_minus = func(y_before.astype(yf.dtype), t_before, context)
+            jumped = jnp.abs(f_minus - f_plus) > 1e-6 * (
+                jnp.abs(f_minus) + jnp.abs(f_plus)
+            )
+            f_minus = jnp.where(jumped, f_minus, f_plus)
+        else:
+            f_minus = func(yf, te, ctx_pre)
 
         primals = (triggered, solver_state_out, context_out, None, zc_events_out)
         residuals = (
@@ -431,6 +474,22 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
         # correction below.
         lam_plus_flat = solver_state_adj.y
 
+        # T-001c-followup #1d (cross-block saltation): the event-time
+        # (saltation) gradient for events whose owning block has no continuous
+        # state — the per-block saltation adjoint cannot reach the dynamics
+        # jump those events induce in a *downstream* block, so supply it here at
+        # the global level (where the full continuous costate λ⁺ is available).
+        # Where a switch may jump, its share on the state at the crossing
+        # joins the costate there, so that the step's adjoint carries it back.
+        if reads_left_limit:
+            context_adj, state_adj = _cross_block_saltation_correction(
+                sim, triggered, ctx_pre, f_minus, f_plus, lam_plus_flat,
+                zc_events_out, context_adj,
+            )
+            solver_state_adj = dataclasses.replace(
+                solver_state_adj, y=solver_state_adj.y + state_adj
+            )
+
         context_adj = context_adj.with_time(solver_state_adj.t)
         context_adj = context_adj.with_continuous_state(
             solver_state_adj.unraveled_state
@@ -451,15 +510,11 @@ def make_guarded_integrate_vjp(simulator) -> "Callable":
             jnp.zeros_like(tf_adj),
         )
 
-        # T-001c-followup #1d (cross-block saltation): add the event-time
-        # (saltation) gradient for events whose owning block has no continuous
-        # state — the per-block saltation adjoint cannot reach the dynamics
-        # jump those events induce in a *downstream* block, so supply it here at
-        # the global level (where the full continuous costate λ⁺ is available).
-        context_adj = _cross_block_saltation_correction(
-            sim, triggered, ctx_pre, f_minus, f_plus, lam_plus_flat,
-            zc_events_out, context_adj,
-        )
+        if not reads_left_limit:
+            context_adj, _ = _cross_block_saltation_correction(
+                sim, triggered, ctx_pre, f_minus, f_plus, lam_plus_flat,
+                zc_events_out, context_adj,
+            )
 
         return (solver_state_adj, None, tf_adj, context_adj, zc_events_adj)
 

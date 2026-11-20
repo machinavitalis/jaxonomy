@@ -2658,6 +2658,7 @@ class Simulator:
         recovery_just_cleared=None,
         prior_zeno_active=None,
         sliding=None,
+        bracket=False,
     ) -> tuple[bool, ODESolverState, ContextBase, ResultsData, EventCollection]:
         """Guarded ODE integration.
 
@@ -2683,6 +2684,10 @@ class Simulator:
                 leaf is at the post-reset rest condition.  See
                 ``_apply_recovery_w0_nudge`` for the rationale.  Default
                 ``None`` is the byte-equivalent legacy path (no nudge).
+            bracket: Also return ``(t, y)``, the last instant the bisection
+                found before the crossing that ended the step and the flat
+                state there: the right-hand side's left limit at a switch
+                that no reset moves (autodiff's event-time term).
 
         Returns:
             tuple[bool, ODESolverState, ContextBase, ResultsData, EventCollection]:
@@ -2800,7 +2805,7 @@ class Simulator:
             )
 
         def _localize_zc_minor(
-            solver_state, context_t0, context_tf, zc_events, results_data
+            solver_state, context_t0, context_tf, zc_events, results_data, *before
         ):
             # Use the ZeroCrossingHandler to localize via bisection
             int_t1 = IntegerTime.from_decimal(context_tf.time)
@@ -2815,6 +2820,18 @@ class Simulator:
             context_tf, zc_events, int_before = self.zc_handler.localize(
                 solver_state, context_tf, zc_events, int_t0, int_t1, bracket=True
             )
+            if before:
+                # The bracket's left end, the last instant the bisection found
+                # untriggered, and the state there (``bracket``).
+                t_b = npa.asarray(
+                    IntegerTime.as_decimal(int_before), dtype=before[0].dtype
+                )
+                before = (
+                    t_b,
+                    solver_state.ravel(solver_state.eval_interpolant(t_b)).astype(
+                        before[1].dtype
+                    ),
+                )
             if restep_at_crossings:
                 context_tf = _state_at_crossing(
                     solver_state, context_t0, context_tf, int_before
@@ -2845,12 +2862,12 @@ class Simulator:
 
             # Re-initialize the solver since state may have been reset
             solver_state = keep_steps(solver_state, solver.initialize(context_tf))
-            return solver_state, context_tf, zc_events, results_data
+            return (solver_state, context_tf, zc_events, results_data, *before)
 
         def _no_events_fun(
-            solver_state, context_t0, context_tf, zc_events, results_data
+            solver_state, context_t0, context_tf, zc_events, results_data, *before
         ):
-            return solver_state, context_tf, zc_events, results_data
+            return (solver_state, context_tf, zc_events, results_data, *before)
 
         # T-017b: when the system has no zero-crossing events, the
         # ``backend.cond(triggered, _localize_zc_minor, _no_events_fun, ...)``
@@ -2898,7 +2915,7 @@ class Simulator:
             stage_rows = _stage_rows(results_data)
 
         def _ode_step(carry):
-            _, solver_state, context_t0, results_data, zc_events = carry
+            _, solver_state, context_t0, results_data, zc_events, *before = carry
 
             # Save results at the top of the loop. This will save data at t=t0,
             # but not at t=tf.  This is okay, since we will save the results at
@@ -2949,7 +2966,7 @@ class Simulator:
                         results_data, context_t0, solver_state,
                         solver_state.t, tf, False,
                     )
-                return (False, solver_state, context, results_data, zc_events)
+                return (False, solver_state, context, results_data, zc_events, *before)
 
             # The step's own solver state: its continuous extension is what
             # fixed-interval results sample, up to any zero crossing.
@@ -2976,8 +2993,8 @@ class Simulator:
 
             triggered = zc_events.has_triggered
 
-            args = (solver_state, context_t0, context, zc_events, results_data)
-            solver_state, context, zc_events, results_data = backend.cond(
+            args = (solver_state, context_t0, context, zc_events, results_data, *before)
+            solver_state, context, zc_events, results_data, *before = backend.cond(
                 triggered, _localize_zc_minor, _no_events_fun, *args
             )
 
@@ -3002,15 +3019,17 @@ class Simulator:
                     solver_state, context, sliding,
                 )
                 triggered = triggered | leave
-            return (triggered, solver_state, context, results_data, zc_events)
+            return (triggered, solver_state, context, results_data, zc_events, *before)
 
         def _cond_fun(carry):
-            triggered, solver_state, _, _, _ = carry
+            triggered, solver_state = carry[:2]
             # ``failed``: the step size fell below the floating-point floor.
             failed = jnp.asarray(getattr(solver_state, "failed", False), dtype=bool)
             return (solver_state.t < tf) & (~triggered) & (~failed)
 
         carry = (False, solver_state, context, results_data, zc_events)
+        if bracket:
+            carry = (*carry, solver_state.t, solver_state.y)
         loop = (
             partial(_recording_while_loop, axis_name=self.batch_axis_name)
             if self.batched
@@ -3048,9 +3067,9 @@ class Simulator:
 
                     def _stage_and_flush(c):
                         staged = loop(
-                            _filling, _ode_step, (*c[:3], c[3].stage(stage_rows), c[4])
+                            _filling, _ode_step, (*c[:3], c[3].stage(stage_rows), *c[4:])
                         )
-                        return (*staged[:3], c[3].flush(staged[3]), staged[4])
+                        return (*staged[:3], c[3].flush(staged[3]), *staged[4:])
 
                     carry = backend.while_loop(_inner, _stage_and_flush, carry)
                 else:
@@ -3075,8 +3094,9 @@ class Simulator:
                 solver.progress_in_step = in_step
         else:
             carry = loop(_cond_fun, _ode_step, carry)
-        triggered, solver_state, context, results_data, zc_events = carry
-
+        triggered, solver_state, context, results_data, zc_events, *before = carry
+        if bracket:
+            return triggered, solver_state, context, results_data, zc_events, tuple(before)
         return triggered, solver_state, context, results_data, zc_events
 
 
