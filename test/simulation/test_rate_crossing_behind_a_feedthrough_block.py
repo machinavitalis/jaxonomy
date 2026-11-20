@@ -123,3 +123,42 @@ def test_a_hold_read_at_another_rate_is_still_a_crossing():
     pairs = {(m.src_system_name, m.dst_system_name)
              for m in detect_rate_mismatches(d, on_mismatch="collect")}
     assert ("plant", "hold") in pairs
+
+
+def _slow_sensor_loop(bridge):
+    # The plant sampled at 1 s by a hold (a slow sensor), its value carried
+    # to a 10 ms controller by an explicit rate transition, or read directly.
+    b = jaxonomy.DiagramBuilder()
+    plant = b.add(lib.LTISystem([[-1.0]], [[1.0]], [[1.0]], [[0.0]], name="plant"))
+    hold = b.add(lib.ZeroOrderHold(1.0, name="hold"))
+    ctrl = b.add(lib.PIDDiscrete(dt=1e-2, kp=1.0, ki=0.0, kd=0.0, name="ctrl"))
+    out = b.add(lib.ZeroOrderHold(1e-2, name="out"))
+    b.connect(plant.output_ports[0], hold.input_ports[0])
+    if bridge:
+        rt = b.add(lib.RateTransition(input_dt=1.0, output_dt=1e-2, name="rt"))
+        b.connect(hold.output_ports[0], rt.input_ports[0])
+        b.connect(rt.output_ports[0], ctrl.input_ports[0])
+    else:
+        b.connect(hold.output_ports[0], ctrl.input_ports[0])
+    b.connect(ctrl.output_ports[0], out.input_ports[0])
+    b.connect(out.output_ports[0], plant.input_ports[0])
+    d = b.build()
+    d.create_context()
+    return d
+
+
+def test_a_hold_read_through_an_explicit_rate_transition_is_its_sampler():
+    from jaxonomy.simulation.rate_groups import _find_rate_crossings
+
+    d = _slow_sensor_loop(bridge=True)
+    assert detect_rate_mismatches(d, on_mismatch="collect") == []
+    bridged = []
+    _find_rate_crossings(d.connection_map, bridged=bridged)
+    assert ("hold", "plant") in {(dst[0].name, src[0].name) for dst, src in bridged}
+    _strict(d)
+
+
+def test_the_same_hold_read_directly_by_another_rate_is_still_a_crossing():
+    pairs = {(m.src_system_name, m.dst_system_name)
+             for m in detect_rate_mismatches(_slow_sensor_loop(bridge=False), on_mismatch="collect")}
+    assert ("plant", "hold") in pairs

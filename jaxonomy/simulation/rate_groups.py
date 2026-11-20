@@ -710,7 +710,9 @@ def _find_rate_crossings(
 
     def _hold_feeds_another_rate(hold) -> bool:
         # Whether a discrete block whose period is not the hold's reads the
-        # hold's output, directly or through memoryless blocks.
+        # hold's output, directly or through memoryless blocks. An explicit
+        # rate transition is the declared bridge to its own rate, as in
+        # ``_implicit_readers``.
         period = infer_block_sample_time(hold).period
         stack, seen = list(downstream[hold.system_id]), set()
         while stack:
@@ -718,6 +720,8 @@ def _find_rate_crossings(
             if consumer.system_id in seen:
                 continue
             seen.add(consumer.system_id)
+            if getattr(consumer, "_jaxonomy_rate_transition", False):
+                continue
             own = infer_block_sample_time(consumer)
             if own.is_discrete():
                 if period is None or not _periods_equal(
