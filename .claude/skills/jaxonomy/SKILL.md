@@ -119,6 +119,9 @@ results = jx.simulate(
 - The row count is static, so with `postprocess=False` `results.time` and
   `results.outputs` are fixed-shape `(N + 1, ...)` arrays under `jax.jit`,
   `jax.vmap` and `jax.jacfwd`; `simulate_batch` members share the grid.
+  Reverse mode (`jax.grad`) needs `SimulatorOptions(enable_autodiff=True)`
+  and the final context, or `record_trajectory`: through a fixed grid, or
+  without `enable_autodiff`, `simulate` raises a `ValueError` saying so.
 
 ### Library blocks
 

@@ -409,6 +409,36 @@ def _restart_after_update(solver, before, after, boundary_time, solver_state):
     return backend.cond(moved, _restart, lambda state: state, solver_state)
 
 
+def _refuse_reverse_mode(context, fixed_interval):
+    """Raise where ``simulate`` is traced for reverse-mode differentiation
+    (``jax.grad``, ``jax.vjp``, ``jax.jacrev``) with the loop that cannot be
+    differentiated so: without ``enable_autodiff`` the simulation loop is an
+    unbounded ``while_loop``, and so is a fixed results grid's recorder."""
+    if not any(
+        type(leaf).__name__ == "LinearizeTracer"
+        for leaf in jax.tree_util.tree_leaves(context)
+    ):
+        return
+    way_out = (
+        "Differentiate it with jax.jacfwd, which goes through the run as it "
+        "is, or with SimulatorOptions(enable_autodiff=True) and read the "
+        "result from the final context (results.context), or record it with "
+        "jaxonomy.simulation.record_trajectory."
+    )
+    if fixed_interval:
+        raise ValueError(
+            "simulate: reverse-mode differentiation (jax.grad, jax.vjp, "
+            "jax.jacrev) cannot go through a ResultsMode.fixed_interval grid, "
+            "which is recorded in a loop of its own, nor through a run "
+            "without SimulatorOptions(enable_autodiff=True). " + way_out
+        )
+    raise ValueError(
+        "simulate: reverse-mode differentiation (jax.grad, jax.vjp, "
+        "jax.jacrev) needs SimulatorOptions(enable_autodiff=True), which "
+        "builds the simulation loop it can go through. " + way_out
+    )
+
+
 def _emit_dae_drift_warning(t_val, residual_val, threshold_val):
     """T-003b: ``UserWarning`` emitter for DAE constraint drift.
 
@@ -1231,6 +1261,8 @@ def simulate(
             "Supported modes are 'auto' and 'fixed_interval'."
         )
     options = _apply_results_options(options, results_options, t_span)
+    if not options.enable_autodiff:
+        _refuse_reverse_mode(context, fixed_interval)
 
     if system.has_dirty_static_parameters:
         raise ValueError(
