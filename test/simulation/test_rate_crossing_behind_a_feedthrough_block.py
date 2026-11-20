@@ -104,3 +104,22 @@ def test_a_hold_that_samples_a_continuous_plant_is_accepted(through_a_gain):
         b.connect(plant.output_ports[0], hold.input_ports[0])
     b.connect(hold.output_ports[0], plant.input_ports[0])
     _strict(b.build())
+
+
+def test_a_hold_read_at_another_rate_is_still_a_crossing():
+    # The plant sampled at 10 ms for a 50 ms controller: the hold declares a
+    # sampling, but not at the rate that reads it.
+    b = jaxonomy.DiagramBuilder()
+    plant = b.add(lib.LTISystem([[-1.0]], [[1.0]], [[1.0]], [[0.0]], name="plant"))
+    hold = b.add(lib.ZeroOrderHold(1e-2, name="hold"))
+    ctrl = b.add(lib.PIDDiscrete(dt=5e-2, kp=1.0, ki=0.0, kd=0.0, name="ctrl"))
+    out = b.add(lib.ZeroOrderHold(5e-2, name="out"))
+    b.connect(plant.output_ports[0], hold.input_ports[0])
+    b.connect(hold.output_ports[0], ctrl.input_ports[0])
+    b.connect(ctrl.output_ports[0], out.input_ports[0])
+    b.connect(out.output_ports[0], plant.input_ports[0])
+    d = b.build()
+    d.create_context()
+    pairs = {(m.src_system_name, m.dst_system_name)
+             for m in detect_rate_mismatches(d, on_mismatch="collect")}
+    assert ("plant", "hold") in pairs

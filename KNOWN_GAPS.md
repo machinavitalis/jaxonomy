@@ -709,7 +709,7 @@ Each entry has the same shape:
   period (`test/framework/test_diagram_builder_rate_transitions.py`); a
   continuous signal a discrete block reads through memoryless blocks is
   reported with the block that samples it, and a `ZeroOrderHold` that
-  reads a continuous signal is its sampler
+  reads a continuous signal is its sampler where it is read at its own rate
   (`test/simulation/test_rate_crossing_behind_a_feedthrough_block.py`)
 - **What doesn't**: a crossing at a sub-diagram boundary is not seen; a
   discrete block wired straight into a continuous one fails the strict

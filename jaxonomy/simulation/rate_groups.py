@@ -708,6 +708,26 @@ def _find_rate_crossings(
                 stack.extend(downstream[consumer.system_id])
         return False
 
+    def _hold_feeds_another_rate(hold) -> bool:
+        # Whether a discrete block whose period is not the hold's reads the
+        # hold's output, directly or through memoryless blocks.
+        period = infer_block_sample_time(hold).period
+        stack, seen = list(downstream[hold.system_id]), set()
+        while stack:
+            consumer = stack.pop()
+            if consumer.system_id in seen:
+                continue
+            seen.add(consumer.system_id)
+            own = infer_block_sample_time(consumer)
+            if own.is_discrete():
+                if period is None or not _periods_equal(
+                    own.period, period, tolerance=period_tolerance
+                ):
+                    return True
+            elif _inherits_rate(consumer, own):
+                stack.extend(downstream[consumer.system_id])
+        return False
+
     def _implicit_readers(system) -> list:
         # The discrete blocks that read ``system``'s output, directly or
         # through memoryless blocks, at their own period without declaring
@@ -746,9 +766,14 @@ def _find_rate_crossings(
         src_st = sample_time(src_sys)
         dst_st = sample_time(dst_sys)
         unsampled = src_st.kind in ("continuous", "event_driven")
-        if unsampled and getattr(dst_sys, "_jaxonomy_resamples_input", False):
+        if (
+            unsampled
+            and getattr(dst_sys, "_jaxonomy_resamples_input", False)
+            and not _hold_feeds_another_rate(dst_sys)
+        ):
             # A ZeroOrderHold that reads a continuous or event-driven signal
-            # is its declared sampler.
+            # is its declared sampler, unless a discrete block of another
+            # period reads what it holds.
             if bridged is not None:
                 bridged.append((input_locator, output_locator))
             continue
@@ -840,7 +865,8 @@ def detect_rate_mismatches(
     * The connection out of a ``ZeroOrderHold`` into a continuous block
       is not a mismatch either: the hold is that block's sampler.
     * A continuous or event-driven signal into a ``ZeroOrderHold`` is
-      that hold's declared sampling, not a mismatch.
+      that hold's declared sampling, not a mismatch, unless a discrete
+      block of another period reads what the hold holds.
     * A continuous or event-driven signal that a discrete block reads
       through memoryless blocks (``plant -> Adder -> PIDDiscrete``) is
       sampled there as if wired straight to it. It is reported at the
