@@ -1764,10 +1764,12 @@ class TransportDelay(LeafSystem):
     Notes:
         - For arbitrary array-shaped signals the interpolation is applied
           elementwise via ``jax.vmap`` over the trailing axes.
-        - Buffer overflow (delay larger than ``history_length * dt``) is
-          not raised; ``npa.interp`` clamps to the boundary, which means
-          the oldest stored sample is repeated. This is a documented
-          T-107 follow-up; for now, size ``history_length`` generously.
+        - The buffer reaches back ``(history_length - 1) * dt``. A
+          ``history_length`` left unset is sized from the delay each time
+          the block is initialized (a delay changed by ``with_parameters``
+          included); a longer delay with ``history_length`` set raises
+          ``BlockParameterError``. A delay that is traced, or set in a
+          context after it is made, is not checked.
         - ``VariableTransportDelay`` (signal-driven τ) is the natural
           phase-2 extension; it reuses the same ring-buffer machinery
           with the delay sourced from an input port.
@@ -1834,10 +1836,9 @@ class TransportDelay(LeafSystem):
         self._output_port_idx = self.declare_output_port()
 
     def initialize(self, dt, delay_seconds, initial_output, history_length=None):
-        # ``history_length`` is a static parameter resolved at __init__
-        # time; the framework still passes it here for symmetry, but we
-        # rely on ``self.history_length`` to size buffers.
-        del history_length  # noqa: F841 — silence unused-arg lint
+        # ``history_length`` arrives as declared: None when the buffer is
+        # sized from the delay, which may have changed since __init__.
+        self._fit_buffer_to_delay(delay_seconds, sized=history_length is None)
 
         initial_value = npa.asarray(initial_output)
         if self._dtype is not None:
@@ -1883,6 +1884,31 @@ class TransportDelay(LeafSystem):
             requires_inputs=False,
             default_value=initial_value,
         )
+
+    def _fit_buffer_to_delay(self, delay_seconds, sized):
+        # The buffer reaches back (history_length - 1) * dt; a longer delay
+        # would read its oldest sample. A traced delay is not checked.
+        try:
+            delay = float(delay_seconds)
+        except (TypeError, ValueError):  # a tracer raises a TypeError
+            return
+        steps = int(np.ceil(max(delay, 0.0) / self.dt - 1e-9))
+        if sized:
+            self.history_length = max(8, steps + 4)
+            return
+        reach = (self.history_length - 1) * self.dt
+        if delay > reach + 1e-12 * max(1.0, delay):
+            raise BlockParameterError(
+                message=(
+                    f"TransportDelay block {self.name!r}: delay_seconds={delay:g} "
+                    f"passes its buffer, which holds (history_length - 1) * dt = "
+                    f"{reach:g} s (history_length={self.history_length}, "
+                    f"dt={self.dt:g}). Set history_length={steps + 1} or more, or "
+                    "leave history_length unset to size it from the delay."
+                ),
+                system=self,
+                parameter_name="delay_seconds",
+            )
 
     def reset_default_values(
         self, dt=None, delay_seconds=None, initial_output=None, history_length=None
