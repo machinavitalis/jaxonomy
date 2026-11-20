@@ -469,6 +469,12 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             T-120 phase 1.
         initial_state: Initial value of the continuous state. Required
             when ``state_dynamics`` is provided.
+        state_output: Declare a second output port, ``x``, carrying the
+            continuous state the block holds (``state_dynamics``'s, or a
+            submodel diagram's, flattened), under ``state_mode`` and
+            whatever ``mode`` does to the main output, so that it can be
+            recorded. Refused on a block that holds no continuous state.
+            Default ``False``.
         name: Optional block name.
     """
 
@@ -479,7 +485,10 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         submodel: tuple  # (discrete state, held outputs) of each submodel block
 
     @parameters(
-        static=["n_inputs", "mode", "initial_value", "hold_period", "state_mode"]
+        static=[
+            "n_inputs", "mode", "initial_value", "hold_period", "state_mode",
+            "state_output",
+        ]
     )
     def __init__(
         self,
@@ -491,6 +500,7 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         state_mode: Literal["hold", "reset", "free"] = EnabledStateMode.HOLD,
         state_dynamics: Callable | None = None,
         initial_state=None,
+        state_output: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -625,6 +635,15 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             self._compute_output,
             prerequisites_of_calc=prerequisites,
         )
+        if state_output:
+            if not holds_continuous:
+                raise ValueError(
+                    f"EnabledSubsystem {self.name!r}: state_output=True puts the "
+                    "block's continuous state on a port, and this block holds no "
+                    "continuous state; give it state_dynamics= and "
+                    "initial_state=, or a submodel diagram with state."
+                )
+            self.declare_continuous_state_output(name="x")
 
     # ── callbacks ─────────────────────────────────────────────────────────
 

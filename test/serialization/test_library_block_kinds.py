@@ -343,6 +343,9 @@ CASES = {
     "core.EnabledSubsystem-state-free": lambda: _enabled_integrator(
         "free", mode="passthrough"
     )(),
+    "core.EnabledSubsystem-state-output": lambda: _enabled_integrator(
+        "hold", state_output=True
+    )(),
     "core.TriggeredSubsystem": _triggered,
     "core.ZeroCrossingTriggeredSubsystem": _zero_crossing_triggered,
 }
