@@ -176,6 +176,11 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
   side (or `tolerances=[(rtol, atol), ...]`, loose to tight) on one fixed grid;
   `.changes[name]` is each signal's largest change per tightening as a
   fraction of its range, `.converged(0.01)` and `.worst` read it.
+- Conservation checks ship in `jaxonomy.testing`: `assert_conserved(system,
+  ctx, t_span, invariant, solver=...)` for an invariant of the state, and
+  `energy_balance(t, supplied={...}, delivered={...}, stored={...})` for a
+  balance from recorded power (integrated) and stored-energy traces (their
+  change), `.assert_closes(rel_tol)` naming each term and the residual.
 - `influence_graph(system, context)` → an `InfluenceGraph`: the model's
   dependency structure with autodiff Jacobians on every edge. Use it to answer
   "what actually drives this signal" quantitatively rather than structurally —
