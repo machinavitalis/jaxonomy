@@ -232,6 +232,13 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
   lo, hi = fit.confidence_intervals["K"]  # 95 % (confidence_level=): holds the true K in 95 % of noise draws
   assert lo < float(fit.params["K"]) < hi and fit.unidentifiable_params == []
   ```
+- Identify a model from data with `jaxonomy.library.dmdc`, `edmd` or SINDy:
+  `jaxonomy.library.sindy.train` fits arrays and `sindy.train_from_csv` a CSV
+  (it reads the file as data and runs nothing from it), and the `Sindy` block
+  runs a fit in a diagram. `refine_output_error` and
+  `jaxonomy.optimization.validation_report` refine and score a discrete fit
+  on held-out data. `jaxonomy/cli/run_fit_sindy.py` is a job entry point that
+  unpickles its arguments: give it only files you wrote yourself.
 
 For exact signatures, see the docs at py.jaxonomy.com and the `examples/`
 notebooks — prefer those over guessing an API.
