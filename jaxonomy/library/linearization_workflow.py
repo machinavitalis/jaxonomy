@@ -30,8 +30,8 @@ All helpers stay strictly inside ``jaxonomy.library`` and do not touch
 ``simulator.py``, ``lazy_results.py`` or ``library/primitives.py``.
 """
 
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple, Optional
 
 import jax
 import jax.numpy as jnp
@@ -281,7 +281,9 @@ class OperatingPoint:
             time), or the solved value when the port is one of the
             ``free_inputs``.
         residual_norm: Final ``‖ẋ(x*, u)‖_∞`` after Newton iterations (with
-            ``output_targets``, the output errors count too).
+            ``output_targets``, the output errors count too, and with
+            ``discrete=True`` each sampled block's change per tick over its
+            period).
         converged: True if ``residual_norm`` met ``tol`` within
             ``max_iter`` steps.
         iterations: Number of Newton iterations actually executed.
@@ -289,6 +291,10 @@ class OperatingPoint:
             every entry of it: what ``converged=False`` could not meet.
         inputs: The solved value of each of ``free_inputs``, in their order
             (empty without them).
+        discrete: With ``discrete=True``, each trimmed block's discrete
+            state, by its ``system_id`` (empty otherwise).
+        held: With ``discrete=True``, each trimmed block's held output at
+            its fixed point, by ``(system_id, cache_index)``.
     """
 
     x: Any
@@ -298,13 +304,25 @@ class OperatingPoint:
     iterations: int
     residual: Any = None
     inputs: tuple = ()
+    discrete: dict = field(default_factory=dict)
+    held: dict = field(default_factory=dict)
+
+    def apply(self, context):
+        """``context`` at this operating point: its continuous state ``x``,
+        and each trimmed block's discrete state and held output."""
+        ctx = context.with_continuous_state(self.x)
+        for system_id, value in self.discrete.items():
+            ctx = ctx.with_subcontext(system_id, ctx[system_id].with_discrete_state(value))
+        for (system_id, index), value in self.held.items():
+            ctx = ctx.with_subcontext(system_id, ctx[system_id].with_cached_value(index, value))
+        return ctx
 
 
 jax.tree_util.register_pytree_node(
     OperatingPoint,
     lambda op: (
         (op.x, op.u, op.residual_norm, op.converged, op.iterations,
-         op.residual, tuple(op.inputs)),
+         op.residual, tuple(op.inputs), op.discrete, op.held),
         None,
     ),
     lambda _, children: OperatingPoint(*children),
@@ -326,6 +344,7 @@ def findop(
     scaling_eps: float = 1e-8,
     output_targets=None,
     free_inputs=None,
+    discrete: bool = False,
 ) -> OperatingPoint:
     """Find a continuous-state operating point ``x*`` such that ``ẋ(x*, u₀) ≈ 0``.
 
@@ -348,6 +367,19 @@ def findop(
 
     A system with no input port (a closed loop with no reference) is
     trimmed with nothing held; ``OperatingPoint.u`` is then empty.
+
+    A sampled block (a discrete PID, a filter, a ``ZeroOrderHold``) keeps the
+    state and held output its context gives it, unless ``discrete=True``:
+    each block with inputs and one rate, as ``linearize(...,
+    discrete_blocks="tustin")`` carries it, then has its discrete state solved
+    for its update's fixed point and its output taken as its tick computes it,
+    so a loop through it is trimmed at its operating point rather than at the
+    controller's initial output. ``op.apply(context)`` gives the context
+    there, the discrete states and held outputs included::
+
+        op = findop(loop, ctx, discrete=True)
+        lin = linearize(loop, op.apply(ctx), open_at=pid.output_ports[0],
+                        discrete_blocks="tustin")
 
     A ``TransportDelay`` is taken at its steady state, its output equal to
     its input (its buffer full of the steady value), as :func:`linearize`
@@ -409,6 +441,11 @@ def findop(
             ``base_context``.  As many free input elements as output-target
             elements make a square problem; otherwise it is solved in the
             least-squares sense.
+        discrete: Also trim each sampled block to its update's fixed point
+            (see above). Its residual entries, each block's change per tick
+            over its period, follow the rest, and an explicit
+            ``residual_scaling`` without them scales them by 1. A block whose
+            update has no fixed point (a counter) leaves ``converged`` False.
 
     Returns:
         :class:`OperatingPoint` carrying the equilibrium state and convergence
@@ -443,14 +480,79 @@ def findop(
         return _findop(
             system, base_context, initial_guess, input_port, tol, max_iter,
             damping, axis_mask, residual_fn, residual_scaling, scaling_eps,
-            output_targets, free_inputs,
+            output_targets, free_inputs, discrete,
         )
+
+
+class _Sampled(NamedTuple):
+    block: Any
+    update: Any  # its state-update event, or None
+    out: Any  # its output port
+    flat: Any  # its discrete state, flat
+    unravel: Any
+    dt: float
+
+
+def _sampled_blocks(system, context, passed):
+    """The blocks ``findop(..., discrete=True)`` trims: each leaf with inputs,
+    one output and one concrete rate, a float discrete state and no mode or
+    zero crossing, as ``linearize(..., discrete_blocks="tustin")`` carries;
+    ``passed`` blocks (delays at their steady state) are left out."""
+    from jax.flatten_util import ravel_pytree
+    from ..framework import LeafSystem
+    from .linear_system import _concrete_float
+
+    found = []
+    for block in getattr(system, "leaf_systems", None) or [system]:
+        if not isinstance(block, LeafSystem) or any(block is p for p in passed):
+            continue
+        if not block.input_ports or len(block.output_ports) != 1:
+            continue
+        if getattr(block, "_default_mode", None) is not None or block.has_zero_crossing_events:
+            continue
+        updates = [ev for ev in block._state_update_events if ev is not None]
+        out = block.output_ports[0]
+        if not updates and out.event is None:
+            continue
+        periods = [ev.event_data.period for ev in updates]
+        if out.event is not None:
+            periods.append(out.event.event_data.period)
+        periods = [_concrete_float(p) for p in periods]
+        if len(updates) > 1 or None in periods or len(set(periods)) != 1:
+            continue
+        xd = context[block.system_id].discrete_state if updates else ()
+        if not all(jnp.issubdtype(jnp.asarray(v).dtype, jnp.inexact)
+                   for v in jax.tree_util.tree_leaves(xd)):
+            continue
+        flat, unravel = ravel_pytree(xd)
+        found.append(_Sampled(block, updates[0] if updates else None, out, flat, unravel, periods[0]))
+    return found
+
+
+class _ticked_outputs:
+    """Within the block, each sampled block's output is the one its tick
+    computes from its state and inputs, not the value it holds."""
+
+    def __init__(self, sampled):
+        self.outs = [s.out for s in sampled if s.out.event is not None]
+
+    def __enter__(self):
+        self.saved = [out._callback for out in self.outs]
+        for out in self.outs:
+            def _out(ctx, out=out):
+                return out.event.callback(ctx).cache[out.cache_index]
+            out._callback = _out
+
+    def __exit__(self, *exc):
+        for out, cb in zip(self.outs, self.saved):
+            out._callback = cb
+        return False
 
 
 def _findop(
     system, base_context, initial_guess, input_port, tol, max_iter, damping,
     axis_mask, residual_fn, residual_scaling, scaling_eps, output_targets,
-    free_inputs,
+    free_inputs, discrete=False,
 ):
     from jax.flatten_util import ravel_pytree
 
@@ -532,34 +634,73 @@ def _findop(
         if isinstance(leaf, TransportDelay)
     ]
 
-    def _masked_residual(z):
+    # With ``discrete``, each sampled block's state is solved too, after the
+    # state and the free inputs, for its update's fixed point.
+    sampled = _sampled_blocks(system, base_context, delays) if discrete else []
+    n_u = u0_flat.shape[0]
+    d_sizes = [s.flat.shape[0] for s in sampled]
+    n_d = int(sum(d_sizes))
+    d_splits = np.cumsum(d_sizes)[:-1].tolist()
+    xd0_flat = (
+        jnp.concatenate([s.flat for s in sampled]) if n_d
+        else jnp.zeros((0,), dtype=x0_flat.dtype)
+    )
+
+    def _parts(z):
+        return jnp.split(z[n_x + n_u:], d_splits) if sampled else []
+
+    def _at(z, fn):
+        # ``fn(x, ctx, parts)`` in the context at ``z``: its continuous state,
+        # each sampled block's discrete state (``parts``), the held and free
+        # inputs fixed, each delay passed through and each sampled block's
+        # output the one its tick computes.
         x = _full_from_z(z)
         ctx = base_context.with_continuous_state(x)
-        held = [] if input_is_free or input_port is None else [(input_port, u0)]
-        values = held + list(zip(free_ports, unravel_u(z[n_x:])))
+        parts = _parts(z)
+        for s, part in zip(sampled, parts):
+            if s.update is not None:
+                sub = ctx[s.block.system_id].with_discrete_state(s.unravel(part))
+                ctx = ctx.with_subcontext(s.block.system_id, sub)
+        fixed = [] if input_is_free or input_port is None else [(input_port, u0)]
+        values = fixed + list(zip(free_ports, unravel_u(z[n_x:n_x + n_u])))
         # Each evaluation fixes the ports it reads; findop restores them all.
         for port, value in values:
             port.fix_value(value)
         try:
-            with _pass_through(delays):
-                r = residual_fn(x) if residual_fn is not None else (
-                    system.eval_time_derivatives(ctx)
-                )
-                errors = [
-                    jnp.ravel(jnp.asarray(port.eval(ctx)) - jnp.asarray(target))
-                    for port, target in targets
-                ]
+            with _pass_through(delays), _ticked_outputs(sampled):
+                return fn(x, ctx, parts)
         finally:
             for port, _ in values:
                 port.unfix()
+
+    def _residual_parts(x, ctx, parts):
+        r = residual_fn(x) if residual_fn is not None else (
+            system.eval_time_derivatives(ctx)
+        )
+        errors = [
+            jnp.ravel(jnp.asarray(port.eval(ctx)) - jnp.asarray(target))
+            for port, target in targets
+        ]
+        # A block's state changes by its step per tick: over its period, a
+        # rate as ``ẋ`` is, so neither swamps the other in the Newton step.
+        steps = [
+            (ravel_pytree(s.update.callback(ctx).discrete_state)[0] - part) / s.dt
+            for s, part in zip(sampled, parts)
+            if s.update is not None
+        ]
+        return r, errors, steps
+
+    def _masked_residual(z):
+        r, errors, steps = _at(z, _residual_parts)
         r = jnp.atleast_1d(ravel_pytree(r)[0])
         # The state's own residual is masked to the solved components; a
         # residual of another length (extra equilibrium conditions) is kept
         # whole, every entry of it.
         r = r[free_idx_j] if r.shape[0] == n_total else r
-        return jnp.concatenate([r, *errors]) if errors else r
+        rest = errors + steps
+        return jnp.concatenate([r, *rest]) if rest else r
 
-    z = jnp.concatenate([x0_flat[free_idx_j], u0_flat])
+    z = jnp.concatenate([x0_flat[free_idx_j], u0_flat, xd0_flat])
 
     # Per-component residual scaling (applied to the solved-for subset).
     r0 = _masked_residual(z)
@@ -569,9 +710,12 @@ def _findop(
         scale = 1.0 / jnp.maximum(jnp.abs(r0), scaling_eps)
     else:
         scale = jnp.asarray(residual_scaling).ravel()
-        n_extra = r0.shape[0] - n_x  # output-target entries after the state's
+        # Output-target entries after the state's, then the sampled blocks'.
+        n_extra = r0.shape[0] - n_x - n_d
         if scale.shape[0] == n_total + n_extra and n_x != n_total:
             scale = jnp.concatenate([scale[:n_total][free_idx_j], scale[n_total:]])
+        if n_d and scale.shape[0] == r0.shape[0] - n_d:
+            scale = jnp.concatenate([scale, jnp.ones((n_d,), dtype=scale.dtype)])
         if scale.shape[0] != r0.shape[0]:
             raise ValueError(
                 f"findop(): residual_scaling has {scale.shape[0]} entries but "
@@ -611,8 +755,21 @@ def _findop(
             float(res_norm), bool(converged), int(iterations)
         )
 
-    u_free = tuple(unravel_u(z[n_x:]))
+    u_free = tuple(unravel_u(z[n_x:n_x + n_u]))
     u = next((v for port, v in zip(free_ports, u_free) if port is input_port), u0)
+
+    # Each trimmed block's state, and the output it holds there.
+    discrete_states, held = {}, {}
+    if sampled:
+        ticked = _at(z, lambda x, ctx, parts: [
+            s.out.event.callback(ctx).cache[s.out.cache_index] if s.out.event is not None else None
+            for s in sampled
+        ])
+        for s, part, y in zip(sampled, _parts(z), ticked):
+            if s.update is not None:
+                discrete_states[s.block.system_id] = s.unravel(part)
+            if y is not None:
+                held[(s.block.system_id, s.out.cache_index)] = y
 
     return OperatingPoint(
         x=_full_from_z(z),
@@ -622,6 +779,8 @@ def _findop(
         iterations=iterations,
         residual=res_val,
         inputs=u_free,
+        discrete=discrete_states,
+        held=held,
     )
 
 
