@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 from functools import partial
+import keyword
 
 import jax
 import jax.numpy as jnp
@@ -20,6 +21,163 @@ else:
 
 
 jax.config.update("jax_enable_x64", True)
+
+
+# A network of identical components (the cells of a pack) poses the same
+# equation once per copy, in the copy's own symbols. Below this many copies of
+# one shape the equations are lambdified one by one, as written.
+VECTORIZE_MIN_COPIES = 8
+
+
+def _argument_locations(sym_args):
+    """Each atom of ``sym_args`` (as passed to ``sp.lambdify``) by where its
+    value arrives, ``(position, index)`` with ``index`` None for a scalar
+    argument; and the atoms whose binding depends on the order in which
+    lambdify substitutes its arguments: one passed twice, or one that holds
+    another argument (an ``interp`` of a state, passed as a known, is
+    evaluated rather than bound once the state inside it is substituted)."""
+    where, seen_twice = {}, set()
+    for pos, arg in enumerate(sym_args):
+        for i, atom in enumerate(arg) if isinstance(arg, (list, tuple)) else [(None, arg)]:
+            if atom in where:
+                seen_twice.add(atom)
+            where[atom] = (pos, i)
+
+    def _plain(node):  # a symbol lambdify passes by its own name
+        return isinstance(node, sp.Symbol) and str(node).isidentifier() and not keyword.iskeyword(str(node))
+
+    ambiguous = set(seen_twice)
+    for atom in where:
+        if isinstance(atom, sp.Basic) and not atom.is_Atom:
+            if any(sub in where and not _plain(sub) for sub in sp.preorder_traversal(atom) if sub is not atom):
+                ambiguous.add(atom)
+    return where, ambiguous
+
+
+def _shape_of(expr, where, ambiguous):
+    """``expr`` with its argument atoms replaced by placeholders in order of
+    first appearance, as a hashable key, and those atoms; None when ``expr``
+    holds a symbol that is not an argument, or an argument whose binding is
+    ambiguous. (An applied function that is no argument, a lookup table's
+    ``interp``, is part of the shape.)"""
+    atoms = []
+    traversal = sp.preorder_traversal(expr)
+    for node in traversal:
+        if node in where:
+            if node in ambiguous:
+                return None
+            if node not in atoms:
+                atoms.append(node)
+            traversal.skip()
+        elif isinstance(node, sp.Symbol):
+            return None
+    holders = [sp.Symbol(f"_arg{i}") for i in range(len(atoms))]
+    template = expr.xreplace(dict(zip(atoms, holders)))
+    return (sp.srepr(template), len(atoms)), atoms, template, holders
+
+
+def vectorized_lambdify(sym_args, exprs, modules, min_copies=VECTORIZE_MIN_COPIES):
+    """A JAX function of ``sym_args`` returning ``exprs`` stacked (each value
+    squeezed, as ``npa.array([npa.squeeze(v) for v in lambdified(*args)])``),
+    with each expression shape that recurs at least ``min_copies`` times
+    lambdified once and evaluated under ``jax.vmap`` over its copies' atoms.
+
+    The program then holds one copy of each component's equations, not one
+    per component, so tracing and XLA compiling it no longer grow with the
+    number of identical components. The values are those of the equations as
+    written up to the order in which a sum's or product's terms are taken.
+    Returns None when no shape recurs that often: the caller lambdifies the
+    expressions as before.
+    """
+    exprs = list(exprs)
+    where, ambiguous = _argument_locations(sym_args)
+    groups, alone = {}, []
+    for i, expr in enumerate(exprs):
+        shape = _shape_of(expr, where, ambiguous) if isinstance(expr, sp.Basic) else None
+        if shape is None:
+            alone.append(i)
+            continue
+        key, atoms, template, holders = shape
+        entry = groups.setdefault(key, (template, holders, [], []))
+        entry[2].append(i)
+        entry[3].append(atoms)
+    for key in [k for k, g in groups.items() if len(g[2]) < min_copies]:
+        alone.extend(groups.pop(key)[2])
+    # A system's own variables (a derivative's alias) recur in any model with
+    # a few states: only a repeated component makes the change worth it.
+    if not any(not isinstance(g[0], sp.Symbol) for g in groups.values()):
+        return None
+    alone.sort()
+
+    rest = sp.lambdify(sym_args, [exprs[i] for i in alone], modules=modules) if alone else None
+    order, plans = list(alone), []
+    for template, holders, members, member_atoms in groups.values():
+        order.extend(members)
+        slots = []
+        for j in range(len(holders)):
+            column = [atoms[j] for atoms in member_atoms]
+            if all(a == column[0] for a in column):
+                slots.append(("shared", where[column[0]]))
+            else:
+                locations = [where[a] for a in column]
+                pos = {p for p, _ in locations}
+                if len(pos) == 1 and all(i is not None for _, i in locations):
+                    slots.append(("index", (pos.pop(), np.array([i for _, i in locations]))))
+                else:
+                    slots.append(("stack", locations))
+        fn = sp.lambdify(holders, template, modules=modules)
+        plans.append((fn, slots, len(members)))
+    # Position in the stacked parts of each expression, in its own order.
+    take = np.empty(len(exprs), dtype=np.int64)
+    take[np.array(order)] = np.arange(len(exprs))
+
+    def _value(args, location):
+        pos, i = location
+        return args[pos] if i is None else args[pos][i]
+
+    def stacked(*args):
+        parts = []
+        if rest is not None:
+            parts.append(jnp.array([jnp.squeeze(v) for v in rest(*args)]))
+        for fn, slots, k in plans:
+            columns, axes = [], []
+            for kind, how in slots:
+                if kind == "shared":
+                    columns.append(_value(args, how)), axes.append(None)
+                elif kind == "index":
+                    source = args[how[0]]
+                    if isinstance(source, (list, tuple)):  # values of several shapes
+                        columns.append(jnp.stack([jnp.asarray(source[i]) for i in how[1]]))
+                    else:
+                        columns.append(jnp.asarray(source)[how[1]])
+                    axes.append(0)
+                else:
+                    columns.append(jnp.stack([jnp.asarray(_value(args, loc)) for loc in how]))
+                    axes.append(0)
+            if any(a == 0 for a in axes):
+                out = jax.vmap(fn, in_axes=axes)(*columns)
+            else:
+                out = jnp.broadcast_to(jnp.asarray(fn(*columns)), (k,))
+            parts.append(jnp.reshape(out, (k,)))
+        return jnp.concatenate([jnp.asarray(p) for p in parts])[take]
+
+    return stacked
+
+
+def _lambdify_stacked(sym_args, eqs):
+    """``eqs`` as one JAX function of ``sym_args`` returning their values
+    stacked, each squeezed; a network of identical components evaluates each
+    equation shape once over its copies (``vectorized_lambdify``)."""
+    modules = ["jax", {"npa": npa}]
+    stacked = vectorized_lambdify(sym_args, eqs, modules)
+    if stacked is not None:
+        return stacked
+    listed = sp.lambdify(sym_args, eqs, modules=modules)
+
+    def _stacked(*args):
+        return jnp.array([jnp.squeeze(val) for val in listed(*args)])
+
+    return _stacked
 
 
 def extract_vars(eq, known_vars):
@@ -452,12 +610,10 @@ def _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False):
     if full_X:
         sym_args = (t, X, knowns_symbols)
 
-        F_full = sp.lambdify(sym_args, eqs, modules=["jax", {"npa": npa}])
+        F_full = _lambdify_stacked(sym_args, eqs)
 
         def F(X_vals):
-            res = F_full(0.0, X_vals, knowns_vals)
-            res_squeezed = [jnp.squeeze(val) for val in res]
-            return jnp.array(res_squeezed)
+            return F_full(0.0, X_vals, knowns_vals)
 
         X_0 = jnp.array([ics_all[var] for var in X])
 
@@ -477,12 +633,10 @@ def _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False):
         x_0_arr = jnp.array(x_0)
 
         sym_args = (t, x + y, knowns_symbols)
-        F_full = sp.lambdify(sym_args, eqs, modules=["jax", {"npa": npa}])
+        F_full = _lambdify_stacked(sym_args, eqs)
 
         def F(y_vals):
-            res = F_full(0.0, jnp.hstack((x_0_arr, y_vals)), knowns_vals)
-            res_squeezed = [jnp.squeeze(val) for val in res]
-            return jnp.array(res_squeezed)
+            return F_full(0.0, jnp.hstack((x_0_arr, y_vals)), knowns_vals)
 
         # one compiled program instead of an eager op per equation term
         jac_F = jax.jit(jax.jacfwd(F))(jnp.array(y_0))
@@ -544,12 +698,10 @@ def _get_root_function(t, eqs, X, ics, ics_weak, knowns):
     if entry is None:
         if len(_ROOT_FUNCTIONS) >= 64:
             _ROOT_FUNCTIONS.clear()
-        F_full = sp.lambdify(sym_args, eqs, modules=["jax", {"npa": npa}])
+        F_full = _lambdify_stacked(sym_args, eqs)
 
         def F_of(y_vals, x_0_arr, knowns_vals):
-            res = F_full(0.0, jnp.hstack((x_0_arr, y_vals)), knowns_vals)
-            res_squeezed = [jnp.squeeze(val) for val in res]
-            return jnp.array(res_squeezed)
+            return F_full(0.0, jnp.hstack((x_0_arr, y_vals)), knowns_vals)
 
         # the values are arguments, so one compiled program serves them all
         pair = jax.jit(lambda *a: (F_of(*a), jax.jacfwd(F_of)(*a)))

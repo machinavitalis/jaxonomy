@@ -21,7 +21,6 @@ from .equation_utils import (
 )
 from .graph_utils import (
     augmentpath,
-    delete_var_nodes_with_zero_A,
     is_structurally_feasible,
     singular_blocks,
     sort_block_by_number_of_eq_derivatives,
@@ -35,6 +34,46 @@ else:
     sp = LazyLoader("sp", globals(), "sympy")
     nx = LazyLoader("nx", globals(), "networkx")
     bipartite = LazyLoader("bipartite", globals(), "networkx.algorithms.bipartite")
+
+
+def _solve_by_blocks(eqs, x_dot):
+    """``sp.solve(eqs, x_dot, dict=True)[0]``, solved block by block: the
+    equations that share a derivative, directly or through others, are one
+    block, and the blocks are independent. One solve of a long string of
+    cells was most of its semi-explicit conversion; its blocks are small.
+    The solution's keys come in the order one solve gives them (``ordered``).
+    """
+    wanted = set(x_dot)
+    holds = [eq.atoms(sp.Derivative) & wanted for eq in eqs]
+    parent = list(range(len(eqs)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    first = {}
+    for i, held in enumerate(holds):
+        for d in held:
+            j = first.setdefault(d, i)
+            parent[root(i)] = root(j)
+    if len({root(i) for i in range(len(eqs))}) <= 1:
+        return sp.solve(eqs, x_dot, dict=True)[0]
+    blocks = {}
+    for i in range(len(eqs)):
+        blocks.setdefault(root(i), []).append(i)
+    solved = {}
+    for members in blocks.values():
+        unknowns = [d for d in x_dot if any(d in holds[i] for i in members)]
+        solutions = sp.solve([eqs[i] for i in members], unknowns, dict=True)
+        if len(solutions) != 1:
+            # Which combination of the blocks' solutions one solve takes
+            # first is its own choice: let it make it.
+            return sp.solve(eqs, x_dot, dict=True)[0]
+        solved.update(solutions[0])
+    solved = {k: solved[k] for k in sp.ordered(solved)}
+    return solved
 
 
 @dataclass
@@ -803,22 +842,29 @@ class IndexReduction:
             pathfound = False
             counter_steps = 0
             while not pathfound and (counter_steps < max_steps):
-                G = self.G.copy()
-                delete_var_nodes_with_zero_A(G, self.A, self.X)
-                nx.set_node_attributes(G, "white", "color")
+                # The graph without the variables that have a derivative, as
+                # a view (a copy per equation grows as the square of the
+                # system), each node's colour held apart.
+                differentiated = {
+                    x for j, x in enumerate(self.X) if self.A[j] is not None
+                }
+                G = nx.subgraph_view(
+                    self.G, filter_node=lambda n: n not in differentiated
+                )
+                colors = dict.fromkeys(G.nodes, "white")
                 pathfound = False
                 pathfound, self.assign = augmentpath(
-                    G, i, pathfound, self.assign, self.v_mapping
+                    G, i, pathfound, self.assign, self.v_mapping, colors
                 )
                 colored_e_nodes = [
                     n
                     for n, d in G.nodes(data=True)
-                    if d["color"] == "red" and d["bipartite"] == 0
+                    if colors[n] == "red" and d["bipartite"] == 0
                 ]
                 colored_v_nodes = [
                     n
                     for n, d in G.nodes(data=True)
-                    if d["color"] == "red" and d["bipartite"] == 1
+                    if colors[n] == "red" and d["bipartite"] == 1
                 ]
 
                 if not pathfound:
@@ -1848,7 +1894,7 @@ class IndexReduction:
         diff_eqs_to_solve = [eqs[idx] for idx in diff_eqs_idx_to_solve]
         try:
             # if multiple solutions exist, pick the first one [0]
-            sol = sp.solve(diff_eqs_to_solve, x_dot, dict=True)[0]
+            sol = _solve_by_blocks(diff_eqs_to_solve, x_dot)
         except Exception as e:
             raise AcausalCompilerError(
                 message=(

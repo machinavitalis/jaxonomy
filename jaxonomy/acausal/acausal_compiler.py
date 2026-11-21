@@ -15,6 +15,7 @@ from jaxonomy.acausal.index_reduction.index_reduction import (
 )
 from jaxonomy.acausal.index_reduction.equation_utils import (
     compute_initial_conditions,
+    vectorized_lambdify,
 )
 from jaxonomy.acausal.error import (
     AcausalModelError,
@@ -219,7 +220,16 @@ class AcausalSystem(LeafSystem):
         )
 
     def _configure_continuous_state(self, sym_args, leaf_backend):
-        sp_rhs = _lambdify_with_diagnostics(
+        # A network of identical components: each equation shape evaluated
+        # once over its copies (``vectorized_lambdify``), else one by one.
+        stacked = (
+            vectorized_lambdify(
+                sym_args, self.sed.f + self.sed.g, modules=[leaf_backend, {"npa": npa}]
+            )
+            if leaf_backend == "jax"
+            else None
+        )
+        sp_rhs = None if stacked is not None else _lambdify_with_diagnostics(
             sym_args,
             self.sed.f + self.sed.g,
             modules=[leaf_backend, {"npa": npa}],
@@ -242,6 +252,8 @@ class AcausalSystem(LeafSystem):
             param_values = [params[k] for k in param_keys_str]
             x = cstate[:n_ode]
             y = cstate[n_ode:]  # noqa
+            if stacked is not None:
+                return stacked(time, x, y, *u, *param_values)
             res = sp_rhs(time, x, y, *u, *param_values)
             res_squeezed = [npa.squeeze(val) for val in res]
             return npa.array(res_squeezed)

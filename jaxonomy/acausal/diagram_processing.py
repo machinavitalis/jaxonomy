@@ -72,6 +72,8 @@ class DiagramProcessing:
         self.next_sym_idx = 0
         self.syms_append(eqn_env.syms)
         self.eqs = {}
+        # Which equations hold each atom, while alias elimination runs.
+        self._atom_eqs = None
         # dict{sympy symbol: parent 'Sym' object} used to dereference to the parent.
         self.syms_map = {}
 
@@ -199,7 +201,6 @@ class DiagramProcessing:
             remaining_syms.update(symbols)
             remaining_syms.update(fcns)
 
-        remaining_syms = list(remaining_syms)
         self.syms = {i: s for i, s in self.syms.items() if s.s in remaining_syms}
 
     def get_some_syms(self, eqn_kind_filter: list = None):
@@ -215,7 +216,6 @@ class DiagramProcessing:
             remaining_syms.update(symbols)
             remaining_syms.update(fcns)
 
-        remaining_syms = list(remaining_syms)
         syms_new = {i: s for i, s in self.syms.items() if s.s in remaining_syms}
 
         return syms_new
@@ -238,13 +238,32 @@ class DiagramProcessing:
         # Returns the indices of the equations it touched.  An equation that
         # contains neither `sym` nor a Derivative is left as is: the
         # substitution would be a no-op and Eqn.subs would not call doit().
+        index = self._atom_eqs
+        if index is not None and isinstance(sym, (sp.Symbol, sp.Function)):
+            # Only the equations that hold `sym` (see `_index_atoms`).
+            holding = index.get(sym, ())
+            candidates = [i for i in self.eqs if i in holding]
+        else:
+            candidates = list(self.eqs)
         touched = []
-        for i, eq in self.eqs.items():
+        for i in candidates:
+            eq = self.eqs[i]
             if hasattr(eq.e, "has") and not eq.e.has(sym):
                 continue
             self.eqs[i] = eq.subs(sym, sub_expr)
             touched.append(i)
+            if index is not None:
+                self._index_atoms(i)
         return touched
+
+    def _index_atoms(self, i):
+        """Record equation ``i``'s symbols and applied functions in the
+        index of which equations hold each atom (an atom an equation lost
+        stays listed, which only costs that equation a ``has`` test)."""
+        e = self.eqs[i].e
+        if hasattr(e, "atoms"):
+            for atom in e.atoms(sp.Symbol, sp.Function):
+                self._atom_eqs.setdefault(atom, set()).add(i)
 
     def syms_subs(self, sym, sub_expr):
         # given a substitution pair, perform the subsitution in any
@@ -257,7 +276,9 @@ class DiagramProcessing:
         for i, s in self.syms.items():
             if s.kind in [SymKind.lut, SymKind.cond]:
                 del self.syms_map[s.s]
-                s_new = s.subs(sym, sub_expr)
+                # Substituting into a symbol that does not hold `sym` leaves it
+                # as it is: only the map's order moves, as it did.
+                s_new = s.subs(sym, sub_expr) if s.s.has(sym) else s
                 self.syms[i] = s_new
                 self.syms_map[s.s] = s_new
 
@@ -1374,6 +1395,13 @@ class DiagramProcessing:
 
         sp_bool_types = (sp.logic.boolalg.BooleanTrue, sp.logic.boolalg.BooleanFalse)
 
+        # Which equations hold each atom, so that a substitution visits only
+        # those: a scan of every equation per alias grows as the square of
+        # the network.
+        self._atom_eqs = {}
+        for i in self.eqs:
+            self._index_atoms(i)
+
         workset = list(self.eqs.keys())
         while workset:
             eq_idx = workset.pop()
@@ -1542,6 +1570,7 @@ class DiagramProcessing:
         # over-determined sign-flip pattern); naturally skips sensor-style
         # observation components.
         self._t036f_check_post_elim_sign_flip()
+        self._atom_eqs = None
 
         # prune syms to only those found in the remaining equations.
         self.update_syms()

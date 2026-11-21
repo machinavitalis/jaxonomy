@@ -30,15 +30,33 @@ def delete_var_nodes_with_zero_A(G, A, X):
         G.remove_node(node)
 
 
-def augmentpath(G, i, pathfound, assign, v_mapping):
+class _NodeColors:
+    """The ``color`` attribute of a graph's nodes, as a mapping."""
+
+    def __init__(self, G):
+        self.G = G
+
+    def __getitem__(self, node):
+        return self.G.nodes[node]["color"]
+
+    def __setitem__(self, node, color):
+        nx.set_node_attributes(self.G, {node: {"color": color}})
+
+
+def augmentpath(G, i, pathfound, assign, v_mapping, colors=None):
     """
     Algorithm 3.2 of
     Pantelides, C.C., 1988. The consistent initialization of differential-algebraic
     systems. SIAM Journal on scientific and statistical computing, 9(2), pp.213-231.
+
+    ``colors``, when given, holds each node's colour in place of the nodes'
+    ``color`` attribute, so the search can run on a view of a graph.
     """
+    if colors is None:
+        colors = _NodeColors(G)
     e_node = i
     # (1)
-    nx.set_node_attributes(G, {e_node: {"color": "red"}})
+    colors[e_node] = "red"
     # (2)
     neighbors = list(G.neighbors(e_node))
     for v_node in neighbors:
@@ -47,6 +65,17 @@ def augmentpath(G, i, pathfound, assign, v_mapping):
             pathfound = True
             assign[j] = i
             return pathfound, assign
+    # (3)
+    for v_node in neighbors:
+        j = v_mapping[v_node]
+        if colors[v_node] == "white":
+            colors[v_node] = "red"
+            k = assign[j]
+            pathfound, assign = augmentpath(G, k, pathfound, assign, v_mapping, colors)
+            if pathfound:
+                assign[j] = i
+                return pathfound, assign
+    return pathfound, assign
     # (3)
     for v_node in neighbors:
         j = v_mapping[v_node]
