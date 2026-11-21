@@ -137,6 +137,11 @@ def rk4_step_warning(system, context, t_span, step) -> str | None:
     cannot be evaluated outside a run."""
     import jax
 
+    if any(isinstance(x, jax.core.Tracer) for x in jax.tree_util.tree_leaves(
+            (tuple(t_span), step))):
+        # Under an outer jit, grad or vmap of the span there is no horizon to
+        # check on, and none to key the check by, as for the ``auto`` decision.
+        return None
     # One check per model, horizon and step, as the ``auto`` decision is.
     lineage = getattr(system, "_kernel_lineage_token", None)
     anchor = lineage() if callable(lineage) else system

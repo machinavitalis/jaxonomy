@@ -12,6 +12,7 @@ silent.
 
 import warnings
 
+import jax
 import numpy as np
 import pytest
 
@@ -60,3 +61,25 @@ def test_a_stable_rk4_step_is_silent():
     y, said = _run(max_minor_step_size=1e-3)
     assert said == []
     assert abs(y[-1] - 1.0) < 1e-6
+
+
+def test_an_rk4_run_whose_end_time_is_traced_runs_unchecked():
+    # Under an outer jit over the end time there is no horizon to check the
+    # step on, as for the ``auto`` decision: the run goes ahead, silent.
+    d, y = _lag()
+    opts = SimulatorOptions(
+        ode_solver_method="rk4", max_minor_step_size=1e-3, max_major_steps=1000)
+    ctx = d.create_context()
+
+    @jax.jit
+    def end(tf):
+        res = jaxonomy.simulate(d, ctx, (0.0, tf), options=opts)
+        return res.context[y.system_id].continuous_state
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        traced = float(end(0.2))
+    assert [w for w in caught if "rk4" in str(w.message)] == []
+    res = jaxonomy.simulate(d, ctx, (0.0, 0.2), options=opts)
+    assert traced == pytest.approx(
+        float(res.context[y.system_id].continuous_state), abs=1e-12)
