@@ -1088,8 +1088,9 @@ def simulate_batch(
         simulate(diagram.with_parameters(row), ..., seed=results.seeds[i])
 
     gives row ``i`` bit for bit (same options, recorded signals and results
-    options), except on the vmap path, whose vectorised kernel can round
-    differently from a single run (in the last digits);
+    options), except on the vmap path where a block multiplies matrices (an
+    ``LTISystem``): XLA takes the batch's matrix-vector products as one
+    matrix-matrix product, which can round differently in the last digits;
     ``results.replay(i)`` gives row ``i`` bit for bit on every path. The
     solver ``"auto"`` resolves to is picked once, from member
     0, as ``simulate`` picks it. A random block built with

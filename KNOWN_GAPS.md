@@ -605,10 +605,14 @@ Each entry has the same shape:
   - block seeds need `blake3`, which `requirements.in` does not install
     on Pyodide/WASM; a seeded run there fails on the missing module
     rather than derive another seed
-  - on the vmap path, `simulate` on a member's values and seed can
-    differ from its row in the last digits (the vectorised kernel rounds
-    differently); `BatchSimulationResults.replay(i)` gives the row bit for
-    bit, at the cost of one batch run and without a final context
+  - on the vmap path, where a block multiplies matrices (an `LTISystem`,
+    say), `simulate` on a member's values and seed can differ from its row
+    in the last digits: XLA takes the batch's matrix-vector products as one
+    matrix-matrix product, which sums in another order; a model of
+    elementwise blocks gives its row bit for bit
+    (`test/simulation/test_a_vectorised_member_run_alone.py`), and
+    `BatchSimulationResults.replay(i)` gives the row bit for bit in either
+    case, at the cost of one batch run and without a final context
   - with `devices=k`, a shard of one or two members can round differently
     from the same members on one device
   - randomness inside a `CustomPythonBlock` or a user `LeafSystem` that
