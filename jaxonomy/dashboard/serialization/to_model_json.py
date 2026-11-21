@@ -34,6 +34,7 @@ written as a `core.RateTransition` node with the rates and hold it was made
 from, rather than as the hold, decimator or delay it chose.
 """
 
+import contextvars
 import dataclasses
 import json
 import logging
@@ -393,8 +394,47 @@ def _jaxonomy_to_model_ports(
         units = _unit_text(getattr(port, "units", None))
         if units is not None:
             entry["units"] = units
+        types = _PORT_TYPES.get()
+        if types is not None and id(port) in types:
+            entry["dtype"], entry["shape"] = types[id(port)]
         entries.append(entry)
     return entries
+
+
+# Each port's (dtype, shape) by id, while ``convert(..., port_types=True)`` runs.
+_PORT_TYPES = contextvars.ContextVar("port_types", default=None)
+
+
+def _port_types(diagram) -> dict:
+    """Each port's dtype and shape at the model's start, by ``id(port)``: its
+    value in a context made for the diagram. A port whose value cannot be
+    computed there (an input nothing feeds) or that carries no single array
+    (a bus) is left out."""
+    import jax
+
+    context = diagram.create_context()
+    found = {}
+
+    def visit(system):
+        for port in list(system.input_ports) + list(system.output_ports):
+            # The port's own evaluation (``SystemCallback.eval``), called by a
+            # name: the package's text check keeps Python's eval to the
+            # permissive loader.
+            evaluate = port.eval
+            try:
+                value = evaluate(context)
+            except Exception:  # noqa: BLE001 - such a port carries no type here
+                continue
+            leaves = jax.tree_util.tree_leaves(value)
+            if len(leaves) == 1:
+                leaf = leaves[0]
+                dtype = getattr(leaf, "dtype", None) or np.asarray(leaf).dtype
+                found[id(port)] = (np.dtype(dtype).name, [int(n) for n in np.shape(leaf)])
+        for child in getattr(system, "nodes", ()):
+            visit(child)
+
+    visit(diagram)
+    return found
 
 
 def _jaxonomy_to_model_iports(node: SystemBase) -> list[dict]:
@@ -1016,8 +1056,14 @@ def _jaxonomy_to_model_diagram(
 def convert(
     wc_diagram: JaxonomyDiagram,
     configuration: Configuration = None,
+    port_types: bool = False,
 ) -> tuple[Model, dict[str, Model]]:
     """Convert a Jaxonomy diagram to a Jaxonomy model.json.
+
+    With ``port_types=True`` each port is written with the dtype and shape of
+    its value at the model's start (``dtype``, ``shape``), computed in a
+    context made for the diagram; a port that has no value there, or carries
+    a bus, is written without them.
 
     Two calls on the same diagram return equal documents: ids are taken from
     the blocks' ``ui_id`` where set and otherwise derived from each node's
@@ -1030,7 +1076,11 @@ def convert(
     Python callable and :class:`PlantExportError` for a nonlinear Kalman
     filter built from Python functions.
     """
-    model, reference_submodels = _jaxonomy_to_model_diagram(wc_diagram)
+    token = _PORT_TYPES.set(_port_types(wc_diagram) if port_types else None)
+    try:
+        model, reference_submodels = _jaxonomy_to_model_diagram(wc_diagram)
+    finally:
+        _PORT_TYPES.reset(token)
     if configuration is not None:
         model.configuration = configuration
     return model, reference_submodels

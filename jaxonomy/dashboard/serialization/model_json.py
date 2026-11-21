@@ -76,6 +76,14 @@ class IOPort:
     units: Optional[str] = dataclasses.field(
         default=None, metadata=config(exclude=lambda v: v is None)
     )
+    # The signal's dtype and shape at the model's start, written only when
+    # the document is exported with ``port_types=True``.
+    dtype: Optional[str] = dataclasses.field(
+        default=None, metadata=config(exclude=lambda v: v is None)
+    )
+    shape: Optional[list[int]] = dataclasses.field(
+        default=None, metadata=config(exclude=lambda v: v is None)
+    )
 
 
 @dataclass_json
