@@ -187,14 +187,6 @@ MANIFEST: tuple[Notebook, ...] = (
         WEEKLY,
         timeout=180,
         requires=("pysindy",),
-        note=(
-            "Known red. The pysindy >=2 t=None rejection is handled in "
-            "jaxonomy.library.sindy, which now falls back to unit spacing, but "
-            "the notebook constructs Sindy without dt= and then compares the "
-            "simulated trajectory against data sampled at dt=0.1, so the two "
-            "differ by that factor and the RMS-error cell raises. Fixing it "
-            "means passing dt through in the notebook and re-executing it."
-        ),
     ),
     Notebook(
         "docs/examples/battery_part_7_data_driven_models_Neural_Networks.ipynb",
