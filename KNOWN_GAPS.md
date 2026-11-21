@@ -195,9 +195,17 @@ Each entry has the same shape:
   crossing changes the right-hand side is
   located on the crossing step's dense output, so its time is as accurate
   as that output; an event declared without a reset at a kink compiles the
-  extra steps unless it says `continuous=True`
+  extra steps unless it says `continuous=True`; a right-hand side that
+  switches with the state where no event marks the switch (a brake torque
+  `T * sign(omega)` on a locked wheel) keeps BDF's Newton iteration from
+  settling, so its steps fall to nanoseconds and the run crawls where
+  Dopri5 chatters through at microseconds, and `ode_solver_method="auto"`
+  can pick BDF for such a model from the spread of its eigenvalues at the
+  start
 - **Workaround**: on a sampled-data model under BDF with autodiff or a mass
-  matrix, a tighter `rtol` or a `max_minor_step_size` at the sample period
+  matrix, a tighter `rtol` or a `max_minor_step_size` at the sample period;
+  for a switch in the right-hand side, `ode_solver_method="dopri5"`, a zero
+  crossing at the switch, or a smooth switch (`tanh`)
 
 ### Performance — a diagram copy per sweep value costs a copy and a context
 
