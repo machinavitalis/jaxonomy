@@ -42,6 +42,16 @@ arm64 CPU, median of 5 processes):
 - **Python tracing is not cacheable.** The cache stores compiled XLA
   executables, not traces. What is left in the later process is the model
   build plus JAX tracing and lowering, which every process pays.
+- **A model built again is the same program in any process.** A block
+  diagram, a vectorised `simulate_batch` and an acausal network built in a
+  process with another `PYTHONHASHSEED` compile to the programs the first
+  process stored, and add no entries.
+- **Processes that share a directory share what they run with.** The key
+  holds the jaxlib version, the XLA flags and the devices, so a process with
+  other `XLA_FLAGS` or another device count compiles and stores its own
+  programs. Where several processes write to one directory at once, set
+  `jax_compilation_cache_max_size` as well: JAX then evicts the oldest
+  entries past that size and holds a file lock while it reads or writes one.
 
 **Within one process, repeated runs are fast without the cache.**
 `simulate` keeps the compiled kernel of a system and reuses it when it is
