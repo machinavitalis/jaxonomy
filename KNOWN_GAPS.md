@@ -641,7 +641,11 @@ Each entry has the same shape:
   the solver's unprojected interpolant. Under `rk4` the zero-crossing times
   are located with a linear interpolant, so rows after an event carry that
   location error (about 1e-5 m on a bouncing ball at a 1 ms step) even
-  though rows between events use the cubic Hermite
+  though rows between events use the cubic Hermite. A row is after an
+  event when its instant is at or after the event's located time, which a
+  crossing's bisection puts up to its width (picoseconds) past the instant
+  the model means, so a row exactly on a fault's end or a chart's
+  transition can read the state before it
 - **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
   `max_minor_step_size`
 

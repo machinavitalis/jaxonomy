@@ -495,12 +495,28 @@ class ResultsRecorder:
         """Write the instants of a major step without continuous state.
 
         The state is held at its value at the step's start; the recorded
-        signals are evaluated at each instant's own time.
+        signals are evaluated at each instant's own time. The instants are
+        written up to the step's planned end before its zero crossings are
+        checked, so a step a crossing cuts short has written the instants
+        after the crossing with the state before it: each step therefore
+        starts writing at its own start, the crossing where the step before
+        it ended, and writes those instants again from the reset state.
         """
         if not self._fixed_enabled(results_data):
             return results_data
+        import dataclasses
+
+        from ..backend import ResultsData
         from ..backend import numpy_api as npa
         from ..framework.event import IntegerTime
+
+        inner = results_data._solution_data
+        int_t0 = IntegerTime.from_decimal(context.time)
+        first = npa.sum(npa.asarray(self.fixed_grid.int_times) < int_t0)
+        first = npa.asarray(first, dtype=npa.asarray(inner.fixed_index).dtype)
+        results_data = ResultsData(dataclasses.replace(
+            inner, fixed_index=npa.minimum(inner.fixed_index, first)
+        ))
 
         int_tf = npa.asarray(int_tf, dtype=IntegerTime.dtype)
 
