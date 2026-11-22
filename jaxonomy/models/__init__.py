@@ -11,7 +11,7 @@ from .compass_gait import CompassGait
 from .compact_ev import CompactEV, DummyBlock
 from .acrobot import Acrobot, animate_acrobot
 from .cartpole import CartPole, animate_cartpole
-from .battery_ecm import Battery
+from .battery_ecm import Battery, soc_estimator
 from .hairer import (
     EulerRigidBody,
     ArenstorfOrbit,
@@ -38,6 +38,7 @@ __all__ = [
     "CartPole",
     "animate_cartpole",
     "Battery",
+    "soc_estimator",
     "EulerRigidBody",
     "ArenstorfOrbit",
     "Lorenz",

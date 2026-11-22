@@ -128,7 +128,10 @@ results = jx.simulate(
 Standard blocks live under `jx.library`, split by category (sources, math_ops,
 logic, routing, dynamics, nonlinearities, tables); `jx.library.primitives`
 re-exports them for back-compat. Controls/estimation blocks (LQR, MPC, PID,
-Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling.
+Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling. A
+cell's state of charge has one packaged:
+`jx.models.soc_estimator(cell, dt, voltage_noise_std=, current_noise_std=,
+initial_soc=)`, an EKF around the equivalent-circuit `jx.models.Battery`.
 
 ### Analysis and optimization
 
