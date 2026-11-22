@@ -132,6 +132,11 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling. A
 cell's state of charge has one packaged:
 `jx.models.soc_estimator(cell, dt, voltage_noise_std=, current_noise_std=,
 initial_soc=)`, an EKF around the equivalent-circuit `jx.models.Battery`.
+To test logic against faults, put a `jx.library.Fault` on each signal (a
+stuck, frozen, offset, scaled, dropped or noisy reading, from a time or a
+trigger), run one scenario per `FaultSpec` as one batch with
+`simulate_faults`, and read each scenario's deadline with
+`check_safe_state` (on a fixed results grid for exact times).
 
 ### Analysis and optimization
 
