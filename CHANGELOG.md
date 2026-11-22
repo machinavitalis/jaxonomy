@@ -226,6 +226,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
+- **A resistance in `Ohm` reads as the engine's `Ω`** (`parse_unit`, `Parameter(units=...)`, `load_model`, `load_model_strict`): `Ohm`, the spelling of Modelica, FMI and other tools' unit vocabularies, is read as `ohm` and `Ω` are, alone and in a compound (`V/Ohm`), with or without pint, where a model document or a parameter naming it was refused as an unknown symbol.
 - **A `Sensor` exports to itself** (kind `core.Sensor`): its `shape` and `seed` load back as a tuple of whole numbers and an integer, as written, where both loaders read them as an array of floats and a float, so a model with a sensor did not export to the same document.
 - **A 2-DOF PID's tracking time constant at or below half its period is refused** (`PIDController2DOF(tracking_enabled=True)`): each tick multiplies the tracking error by `1 - dt / tracking_gain`, which does not settle for `tracking_gain <= dt / 2`, so the block raises `BlockParameterError` naming the bound and the way out where the run ended in NaN.
 - **Reverse-mode differentiation of a run that cannot take it says why** (`simulate`): `jax.grad`, `jax.vjp` or `jax.jacrev` through a run without `SimulatorOptions(enable_autodiff=True)`, or through a `ResultsMode.fixed_interval` grid, raises a `ValueError` naming the results mode and the ways out (`jax.jacfwd`, `enable_autodiff=True` with the final context, `record_trajectory`), where JAX failed from inside the loop with "Reverse-mode differentiation does not work for lax.while_loop".

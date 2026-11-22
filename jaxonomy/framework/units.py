@@ -1318,6 +1318,7 @@ _SYMBOL_TABLE: dict[str, "Unit"] = {
     "V":  volt,
     "Ω":  ohm,
     "ohm": ohm,
+    "Ohm": ohm,  # Modelica's and FMI's spelling, which pint does not know
     "F":  farad,
     "Wb": weber,
     "H":  henry,
