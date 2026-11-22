@@ -31,6 +31,7 @@ internal memory.
 
 from __future__ import annotations
 
+import warnings
 from typing import Optional
 
 import numpy as np
@@ -61,10 +62,13 @@ class LinearQuadraticGaussian(LeafSystem):
     ``E[w w'] = Qn``. Left unset it is the identity (MATLAB's ``lqg``
     convention): noise on every state, positions as well as velocities, which
     for a mechanical plant can leave a pair of observer poles slower than the
-    regulator's. Give ``G`` the columns the noise enters by (often ``B``) to
-    say otherwise. ``observer_poles`` (of ``A - L C``) and
-    ``regulator_poles`` (of ``A - B K``) are on the block, to check that the
-    observer is the faster.
+    regulator's; the block then warns, naming both poles, wherever its slowest
+    pole is not twice as fast as the regulator's (the usual rule is two to ten
+    times). Give ``G`` the
+    columns the noise enters by (often ``B``, python-control's ``lqe``
+    convention for a system) to say otherwise. ``observer_poles`` (of
+    ``A - L C``) and ``regulator_poles`` (of ``A - B K``) are on the block,
+    to check that the observer is the faster.
 
     The matrices are static parameters (the gains are designed once, at
     construction), which is what a model document holds for the block.
@@ -94,7 +98,8 @@ class LinearQuadraticGaussian(LeafSystem):
         D = np.asarray(D)
         nx, nu = B.shape
         ny = C.shape[0]
-        if G is None:
+        g_defaulted = G is None
+        if g_defaulted:
             G = np.eye(nx)
         G = np.asarray(G)
 
@@ -112,6 +117,8 @@ class LinearQuadraticGaussian(LeafSystem):
         self.K = np.asarray(K)
         self.observer_poles = np.linalg.eigvals(A - self.L @ C)
         self.regulator_poles = np.linalg.eigvals(A - B @ self.K)
+        if g_defaulted:
+            self._warn_if_observer_slower()
 
         # Pre-compute observer closed-loop matrices for cheaper ODE eval:
         #     dx̂/dt = (A − B·K − L·C) x̂ + L·y     (u = −K·x̂)
@@ -137,6 +144,35 @@ class LinearQuadraticGaussian(LeafSystem):
             self._compute_u,
             prerequisites_of_calc=[self.input_ports[0].ticket],
             name="u",
+        )
+
+    # The usual rule puts the observer's poles two to ten times faster than
+    # the regulator's, so the estimate settles before the loop acts on it.
+    OBSERVER_SPEEDUP = 2.0
+
+    def _warn_if_observer_slower(self):
+        """With ``G`` left at the identity, say where the observer's slowest
+        pole is not ``OBSERVER_SPEEDUP`` times as fast as the regulator's: the
+        estimate then lags the loop it feeds, and the default, not the
+        design, put it there."""
+        slow_obs = float(np.min(-self.observer_poles.real))
+        slow_reg = float(np.min(-self.regulator_poles.real))
+        if slow_obs >= self.OBSERVER_SPEEDUP * slow_reg:
+            return
+        relation = (
+            "slower than" if slow_obs < slow_reg
+            else f"not {self.OBSERVER_SPEEDUP:g} times as fast as"
+        )
+        warnings.warn(
+            f"LinearQuadraticGaussian {self.name!r}: with the process noise on "
+            f"every state (G left at the identity, MATLAB lqg's convention), the "
+            f"observer's slowest pole ({-slow_obs:.3g}) is {relation} the "
+            f"regulator's slowest ({-slow_reg:.3g}), so the estimate lags the "
+            f"loop it feeds. Give G the columns the noise enters by, G=B for "
+            f"noise on the inputs (python-control's lqe convention for a "
+            f"system), or a G and Qn that say where it enters.",
+            UserWarning,
+            stacklevel=3,
         )
 
     def _ode(self, time, state, *inputs, **params):
