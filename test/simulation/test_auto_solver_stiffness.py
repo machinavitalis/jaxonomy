@@ -12,6 +12,7 @@ import jaxonomy
 from jaxonomy import LeafSystem, SimulatorOptions, backend as npa
 from jaxonomy import library as lib
 from jaxonomy.simulation import stiffness
+from jaxonomy.simulation.early_stop import EarlyStopWarning
 
 pytestmark = pytest.mark.minimal
 
@@ -154,3 +155,78 @@ def test_auto_under_an_outer_jit_keeps_the_mass_matrix_rule():
 
     y = final(jnp.array([1.0, 0.0, 0.0]))
     assert np.isfinite(np.asarray(y)).all()
+
+
+class _BrakedWheel(LeafSystem):
+    """A car's speed ``v`` and its wheel's ``w``: grip ``20 tanh(v - w)``, drag on
+    the car, and a brake torque ``50 sign(w)`` that flips with the wheel's speed
+    once it locks. The wheel's 5 ms mode against the car's 100 s one is a
+    stiffness ratio of about 2e4. With ``period``, a discrete update every
+    ``period`` seconds caps each step of the run."""
+
+    def __init__(self, period=None):
+        super().__init__(name="wheel")
+        self.declare_continuous_state(default_value=np.array([30.0, 30.0]), ode=self._ode)
+        self.declare_continuous_state_output()
+        if period is not None:
+            self.declare_discrete_state(default_value=np.array(0.0))
+            self.declare_periodic_update(
+                lambda t, s, *i, **p: s.discrete_state + 1.0, period=period, offset=0.0
+            )
+
+    def _ode(self, time, state, *inputs, **p):
+        v, w = state.continuous_state
+        grip = 20.0 * npa.tanh(v - w)
+        return npa.array([(-grip - 1.0 * v) / 100.0, (grip - 50.0 * npa.sign(w + 1e-9)) / 0.1])
+
+
+def test_auto_keeps_dopri5_where_the_update_period_holds_an_explicit_step_stable():
+    """A stiff model whose own updates cap every step at a size where an explicit
+    step is stable for its fastest mode gains nothing from BDF; and BDF's Newton
+    iteration cannot settle where the wheel locks and its brake torque flips."""
+    sys_ = _BrakedWheel(period=0.01)
+    ctx = sys_.create_context()
+    method, reason = stiffness.resolve_auto_method(sys_, ctx, (0.0, 15.0), 1e-2, 1e-4)
+    assert method == "dopri5"
+    assert reason["rule"] == "explicit_stable_at_update_period"
+    assert reason["ratio"] >= reason["threshold"]  # stiff by its spread alone
+    assert reason["update_period_s"] == pytest.approx(0.01)
+    assert reason["fast_state"] == "wheel[1]"
+    # The explicit step chatters through the locked wheel, and the run says so.
+    with pytest.warns(EarlyStopWarning, match="chattering"):
+        res = jaxonomy.simulate(
+            sys_, ctx, (0.0, 15.0),
+            options=SimulatorOptions(rtol=1e-2, atol=1e-4, record_provenance=True),
+        )
+    assert res.provenance.options["ode_solver_method"] == "dopri5"
+    v, w = np.asarray(res.context.continuous_state)
+    assert abs(w) < 0.05 and 20.0 < v < 30.0  # the wheel locked; the car slows
+
+
+def test_auto_keeps_bdf_where_an_explicit_step_at_the_update_period_is_unstable():
+    """The same 10 ms update on the stiff chemistry leaves BDF its choice: an
+    explicit step of 10 ms amplifies its fast mode."""
+
+    class _SampledRobertson(Robertson):
+        def __init__(self):
+            super().__init__()
+            self.declare_discrete_state(default_value=np.array(0.0))
+            self.declare_periodic_update(
+                lambda t, s, *i, **p: s.discrete_state + 1.0, period=0.01, offset=0.0
+            )
+
+    sys_ = _SampledRobertson()
+    method, reason = stiffness.resolve_auto_method(
+        sys_, sys_.create_context(), (0.0, 100.0), 1e-6, 1e-8
+    )
+    assert method == "bdf" and reason["rule"] == "stiffness_ratio"
+
+
+def test_auto_keeps_bdf_for_the_stiff_wheel_with_no_update_to_cap_its_steps():
+    """Without an update period nothing caps the step, and the spread alone
+    decides, as before."""
+    sys_ = _BrakedWheel()
+    method, reason = stiffness.resolve_auto_method(
+        sys_, sys_.create_context(), (0.0, 15.0), 1e-2, 1e-4
+    )
+    assert method == "bdf" and reason["rule"] == "stiffness_ratio"

@@ -14,6 +14,17 @@ the horizon: a model whose fast scale only appears once its state leaves an
 exact initial value (Robertson's chemistry starts with two species at zero,
 where the fast reactions are switched off) shows its stiffness there.
 
+Stiffness is a property of the steps a run takes, not of the model alone: an
+explicit method is held back only where its stability, not its accuracy,
+limits the step. A model's periodic updates end a step at every sample, so a
+stiff model whose smallest update period is a step at which Dopri5 is already
+stable for every decaying mode (``|R(h λ)| <= 1`` for Dopri5's stability
+function ``R``) gains nothing from BDF, and keeps Dopri5
+(``rule="explicit_stable_at_update_period"``). Such a model is often one whose
+right-hand side switches with its state (a brake or a Coulomb friction torque
+``T * sign(ω)``), where BDF's Newton iteration cannot settle once the switch
+chatters and its steps collapse, while an explicit step chatters through.
+
 The estimate costs one compiled Jacobian per model; above ``MAX_STATES``
 continuous states it is skipped, saying so, and today's rule applies. The
 decision is made once per model (and its ``with_parameters`` copies) and
@@ -120,7 +131,43 @@ def _jacobians(system, context, t_span):
 def _estimate(system, context, t_span):
     jacobians = _jacobians(system, context, t_span)
     best = max((_spread(J) for J in jacobians), key=lambda r: r[0])
-    return best
+    return best, jacobians
+
+
+def _update_period(system) -> float | None:
+    """The smallest period of the system's periodic updates, which caps every
+    step of a run; None without one."""
+    import jax
+
+    from ..framework.event import is_event_data
+
+    periodic = system.periodic_events
+    if not periodic.has_events:
+        return None
+    periods = jax.tree_util.tree_leaves(
+        jax.tree_util.tree_map(lambda e: e.period, periodic, is_leaf=is_event_data)
+    )
+    finite = [float(p) for p in periods if np.isfinite(float(p)) and float(p) > 0]
+    return min(finite) if finite else None
+
+
+def _dopri5_gain(z):
+    """|R(z)| of Dopri5 (Dormand and Prince's 5th-order solution): how much one
+    step multiplies a mode ``y' = lambda y`` by, at ``z = h lambda``."""
+    return np.abs(1 + z + z**2 / 2 + z**3 / 6 + z**4 / 24 + z**5 / 120 + z**6 / 600)
+
+
+def _explicit_stable_at(jacobians, step) -> bool:
+    """Whether a Dopri5 step of ``step`` damps every decaying mode of every
+    Jacobian (so stability never holds its steps below ``step``)."""
+    for J in jacobians:
+        if not np.isfinite(J).all():
+            return False
+        lam = np.linalg.eigvals(J)
+        lam = lam[lam.real < 0]
+        if lam.size and float(np.max(_dopri5_gain(step * lam))) > 1 + 1e-9:
+            return False
+    return True
 
 
 def _rk4_gain(z):
@@ -252,7 +299,9 @@ def resolve_auto_method(
         choice = ("dopri5", {"rule": "too_many_states_to_estimate", "n_states": len(names)})
     else:
         try:
-            ratio, fast, slow, fast_rate, slow_rate = _estimate(system, context, t_span)
+            (ratio, fast, slow, fast_rate, slow_rate), jacobians = _estimate(
+                system, context, t_span
+            )
         except Exception as exc:  # the model cannot be evaluated outside a run
             logger.info(
                 "ode_solver_method='auto': no stiffness estimate (%s); using dopri5.",
@@ -272,13 +321,31 @@ def resolve_auto_method(
                 "fast_time_scale_s": None if fast_rate is None else 1.0 / fast_rate,
                 "slow_time_scale_s": None if slow_rate is None else 1.0 / slow_rate,
             }
-            logger.info(
-                "ode_solver_method='auto' chose %s: stiffness ratio %.3g %s %.0e "
-                "(fast time scale %.3g s in %s, slow %.3g s in %s).",
-                method, ratio, ">=" if stiff else "<", STIFFNESS_THRESHOLD,
-                reason["fast_time_scale_s"] or float("nan"), reason["fast_state"],
-                reason["slow_time_scale_s"] or float("nan"), reason["slow_state"],
-            )
+            period = _update_period(system) if stiff else None
+            if period is not None and _explicit_stable_at(jacobians, period):
+                method = "dopri5"
+                reason = {
+                    **reason,
+                    "rule": "explicit_stable_at_update_period",
+                    "update_period_s": period,
+                }
+                logger.info(
+                    "ode_solver_method='auto' chose dopri5: stiffness ratio %.3g >= "
+                    "%.0e (fast time scale %.3g s in %s), but the model's updates "
+                    "every %.3g s end each step where an explicit step is stable "
+                    "for every mode, so BDF would take no longer steps.",
+                    ratio, STIFFNESS_THRESHOLD,
+                    reason["fast_time_scale_s"] or float("nan"), reason["fast_state"],
+                    period,
+                )
+            else:
+                logger.info(
+                    "ode_solver_method='auto' chose %s: stiffness ratio %.3g %s %.0e "
+                    "(fast time scale %.3g s in %s, slow %.3g s in %s).",
+                    method, ratio, ">=" if stiff else "<", STIFFNESS_THRESHOLD,
+                    reason["fast_time_scale_s"] or float("nan"), reason["fast_state"],
+                    reason["slow_time_scale_s"] or float("nan"), reason["slow_state"],
+                )
             choice = (method, reason)
     _DECISIONS[key] = (_ref(anchor), choice)
     if len(_DECISIONS) > 256:

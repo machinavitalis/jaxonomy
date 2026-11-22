@@ -199,9 +199,10 @@ Each entry has the same shape:
   switches with the state where no event marks the switch (a brake torque
   `T * sign(omega)` on a locked wheel) keeps BDF's Newton iteration from
   settling, so its steps fall to nanoseconds and the run crawls where
-  Dopri5 chatters through at microseconds, and `ode_solver_method="auto"`
-  can pick BDF for such a model from the spread of its eigenvalues at the
-  start
+  Dopri5 chatters through at microseconds; `ode_solver_method="auto"`
+  keeps Dopri5 where the model's periodic updates already hold each step
+  where an explicit step is stable, but a stiff model with no such update
+  gets BDF from the spread of its eigenvalues, and nothing ends its run
 - **Workaround**: on a sampled-data model under BDF with autodiff or a mass
   matrix, a tighter `rtol` or a `max_minor_step_size` at the sample period;
   for a switch in the right-hand side, `ode_solver_method="dopri5"`, a zero
@@ -314,13 +315,17 @@ Each entry has the same shape:
 - **Status**: known limitation
 - **What works**: BDF for a mass matrix or a model whose Jacobian
   eigenvalues at the initial state, or a short way along its initial
-  direction of motion, spread over three decades or more; Dopri5
-  otherwise (`test/simulation/test_auto_solver_stiffness.py`)
+  direction of motion, spread over three decades or more, unless its
+  smallest update period is a step at which Dopri5 is stable for every
+  decaying mode, which BDF would not lengthen; Dopri5 otherwise
+  (`test/simulation/test_auto_solver_stiffness.py`)
 - **What doesn't**: no switching during a run, so a model that becomes
   stiff later keeps Dopri5; above 200 continuous states the estimate is
   skipped and Dopri5 is used. `simulate_batch` decides once for all its
   members, from member 0; a `Simulator` built by hand keeps the
-  mass-matrix rule
+  mass-matrix rule; a step cap set in the options
+  (`max_major_step_length`, `max_minor_step_size`) is not weighed, only
+  the model's own update periods
 - **Workaround**: set `ode_solver_method="bdf"` for a model known to be
   stiff
 
