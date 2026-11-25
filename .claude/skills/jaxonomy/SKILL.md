@@ -218,6 +218,9 @@ trigger), run one scenario per `FaultSpec` as one batch with
   `jx.simulation.record_trajectory`) and the result carries the covariance at
   the optimum (Gauss–Newton), standard errors, confidence intervals, and the
   parameters the data does not determine (`unidentifiable_params`).
+  `docs/examples/motor_identification_tune_parameters.ipynb` identifies a DC
+  motor's torque constant, friction and inertia this way, each residual divided
+  by its sensor's noise, and judges the fit on a run held out of it.
 
   ```python
   import numpy as np

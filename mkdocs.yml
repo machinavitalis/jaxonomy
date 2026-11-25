@@ -195,6 +195,7 @@ nav:
           - Quantitative model slicing: examples/quantitative_model_slicing.ipynb
           - Engine map fitting → MPC: examples/engine_map_fitting_to_mpc.ipynb
           - Actuator delay identification: examples/actuator_delay_identification.ipynb
+          - Motor identification (tune_parameters): examples/motor_identification_tune_parameters.ipynb
           - Multirate controller (1k/100/10 Hz): examples/multirate_controller.ipynb
           - Real-time fixed-step controller: examples/realtime_fixed_step_controller.ipynb
           - Container blocks tour: examples/container_blocks_tour.ipynb
