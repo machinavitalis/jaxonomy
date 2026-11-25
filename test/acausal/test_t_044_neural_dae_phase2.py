@@ -75,6 +75,26 @@ def _final_state(sys, params=None, autodiff=True):
     return res.context[s.system_id].continuous_state
 
 
+def _final_state_of(sys, autodiff=True):
+    """``params -> final state``, the diagram and its context built once: a
+    diagram built anew is compiled anew, so a fit that rebuilt it for every
+    loss compiled the simulation at each step."""
+    builder = jaxonomy.DiagramBuilder()
+    s = builder.add(sys)
+    diagram = builder.build()
+    ctx = diagram.create_context()
+
+    def final_state(params):
+        sub = ctx[s.system_id]
+        for k, v in params.items():
+            sub = sub.with_parameter(k, v)
+        res = jaxonomy.simulate(diagram, ctx.with_subcontext(s.system_id, sub),
+                                (0.0, 3.0), options=_opts(autodiff))
+        return res.context[s.system_id].continuous_state
+
+    return final_state
+
+
 def test_zero_nn_byte_equivalence():
     """An inert diagram-authored block matches the bare system exactly."""
     base = np.asarray(_final_state(_msd()[0], autodiff=False))
@@ -281,9 +301,10 @@ def test_drag_recovery_reduces_loss():
     Damper component produced."""
     truth = _final_state(_msd(D=0.3)[0], autodiff=False)[:2]
     model, _ = _build_with_drag(theta=jnp.zeros(1))
+    final_state = _final_state_of(model)
 
     def loss(theta):
-        fs = _final_state(model, params={"drag_theta": theta})[:2]
+        fs = final_state({"drag_theta": theta})[:2]
         return jnp.sum((fs - truth) ** 2)
 
     grad = jax.grad(loss)

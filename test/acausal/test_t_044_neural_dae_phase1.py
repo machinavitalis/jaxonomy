@@ -74,6 +74,24 @@ def _final_state(sys, theta=None, autodiff=True):
     return res.context[s.system_id].continuous_state
 
 
+def _final_state_of(sys, autodiff=True):
+    """``theta -> final state``, the diagram and its context built once: a
+    diagram built anew is compiled anew, so a fit that rebuilt it for every
+    loss compiled the simulation at each step."""
+    builder = jaxonomy.DiagramBuilder()
+    s = builder.add(sys)
+    diagram = builder.build()
+    ctx = diagram.create_context()
+
+    def final_state(theta):
+        sub = ctx[s.system_id].with_parameter("nn_theta", theta)
+        res = jaxonomy.simulate(diagram, ctx.with_subcontext(s.system_id, sub),
+                                (0.0, 3.0), options=_opts(autodiff))
+        return res.context[s.system_id].continuous_state
+
+    return final_state
+
+
 def test_zero_nn_byte_equivalence():
     """With ``f_NN ≡ 0`` the corrected system matches the bare system exactly."""
     base = np.asarray(_final_state(_build_msd(), autodiff=False))
@@ -136,13 +154,14 @@ def test_drag_recovery_reduces_loss():
     truth = _final_state(_build_msd(D=0.3), autodiff=False)[:2]
     model = _build_msd()
     add_neural_correction(model, lambda t, x, th: th * x, jnp.zeros(2))
+    final_state = _final_state_of(model)
 
     def loss(theta):
-        return jnp.sum((_final_state(model, theta)[:2] - truth) ** 2)
+        return jnp.sum((final_state(theta)[:2] - truth) ** 2)
 
-    # NB: ``loss`` rebuilds the Diagram + Context each call (the acausal
-    # consistent-IC solve is not jit-safe), so differentiate it directly rather
-    # than ``jax.jit``-ing the whole loss.
+    # NB: the acausal consistent-IC solve is not jit-safe, so ``loss`` is
+    # differentiated directly rather than ``jax.jit``-ed whole; its diagram and
+    # context are built once, so each step reuses one compiled simulation.
     grad = jax.grad(loss)
     theta = jnp.zeros(2)
     l0 = float(loss(theta))
