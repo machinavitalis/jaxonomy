@@ -15,6 +15,7 @@ from jaxonomy.acausal.index_reduction.index_reduction import (
 )
 from jaxonomy.acausal.index_reduction.equation_utils import (
     compute_initial_conditions,
+    lambdify_used,
     vectorized_lambdify,
 )
 from jaxonomy.acausal.error import (
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
 
 def _lambdify_with_diagnostics(sym_args, expr, modules, context: str, dp: DiagramProcessing):
     try:
-        return sp.lambdify(sym_args, expr, modules=modules)
+        return lambdify_used(sym_args, expr, modules)
     except Exception as err:
         fcns = sorted({str(f.func) for f in expr.atoms(sp.Function)})
         dp._update_dpd()

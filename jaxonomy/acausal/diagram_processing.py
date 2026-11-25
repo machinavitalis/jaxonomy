@@ -930,7 +930,11 @@ class DiagramProcessing:
         """
         self.update_syms_map()
         self.update_syms_map(do_original=True)
-        self.eqs_original = copy.deepcopy(self.eqs)
+        # A copy of each equation's holder, which compiling rewrites in place;
+        # its sympy expressions are immutable and shared. (A deep copy rebuilt
+        # every expression, and each Eq asked again whether its sides are
+        # equal, which grew with the network.)
+        self.eqs_original = {k: copy.copy(eq) for k, eq in self.eqs.items()}
 
     def collect_zcs(self):
         idx = 0

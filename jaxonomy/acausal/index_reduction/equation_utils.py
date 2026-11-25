@@ -35,7 +35,12 @@ def _argument_locations(sym_args):
     argument; and the atoms whose binding depends on the order in which
     lambdify substitutes its arguments: one passed twice, or one that holds
     another argument (an ``interp`` of a state, passed as a known, is
-    evaluated rather than bound once the state inside it is substituted)."""
+    evaluated rather than bound once the state inside it is substituted).
+
+    An atom that holds another argument is bound as lambdify binds it
+    (``_bound_whole``): to its own value, or evaluated from the arguments it
+    holds, when it is then no argument (dropped from the locations). Only
+    where lambdify's order cannot be read is it ambiguous."""
     where, seen_twice = {}, set()
     for pos, arg in enumerate(sym_args):
         for i, atom in enumerate(arg) if isinstance(arg, (list, tuple)) else [(None, arg)]:
@@ -43,15 +48,99 @@ def _argument_locations(sym_args):
                 seen_twice.add(atom)
             where[atom] = (pos, i)
 
+    ambiguous, holders = set(seen_twice), _holders(where)
+    bound = _bound_whole(sym_args, [a for a in holders if a not in seen_twice])
+    if bound is None:
+        ambiguous.update(holders)
+    else:
+        for atom, whole in bound.items():
+            if not whole:
+                del where[atom]
+    return where, ambiguous
+
+
+def _holders(arguments):
+    """The atoms of ``arguments`` that hold another one lambdify substitutes
+    (any but a symbol passed by its own name, as time is)."""
+
     def _plain(node):  # a symbol lambdify passes by its own name
         return isinstance(node, sp.Symbol) and str(node).isidentifier() and not keyword.iskeyword(str(node))
 
-    ambiguous = set(seen_twice)
-    for atom in where:
-        if isinstance(atom, sp.Basic) and not atom.is_Atom:
-            if any(sub in where and not _plain(sub) for sub in sp.preorder_traversal(atom) if sub is not atom):
-                ambiguous.add(atom)
-    return where, ambiguous
+    return [
+        atom for atom in arguments
+        if isinstance(atom, sp.Basic) and not atom.is_Atom
+        and any(sub in arguments and not _plain(sub)
+                for sub in sp.preorder_traversal(atom) if sub is not atom)
+    ]
+
+
+def lambdify_used(sym_args, exprs, modules):
+    """``sp.lambdify(sym_args, exprs, modules=modules)``, with each list of
+    ``sym_args`` cut to the atoms ``exprs`` hold.
+
+    The function lambdify writes unpacks a list argument into one value per
+    element at every call, so an output of a network, which reads a few of
+    its states, indexed every state of the network each time it was traced.
+    The cut keeps a list's atoms in their order and is made only where no
+    argument holds another, so each atom is bound as over the whole lists;
+    the values are the same. Returns a function of the same arguments."""
+    flat = [a for arg in sym_args for a in (arg if isinstance(arg, (list, tuple)) else [arg])]
+    lists = [i for i, arg in enumerate(sym_args) if isinstance(arg, (list, tuple))]
+    if not lists or len(set(flat)) < len(flat) or _holders(set(flat)):
+        return sp.lambdify(sym_args, exprs, modules=modules)
+    nodes = set()
+    for expr in exprs if isinstance(exprs, (list, tuple)) else [exprs]:
+        if isinstance(expr, sp.Basic):
+            nodes.update(sp.preorder_traversal(expr))
+    cut, take = list(sym_args), {}
+    for i in lists:
+        keep = [j for j, atom in enumerate(sym_args[i]) if atom in nodes]
+        if len(keep) < len(sym_args[i]):
+            cut[i] = [sym_args[i][j] for j in keep]
+            take[i] = np.asarray(keep, dtype=np.int64)
+    fn = sp.lambdify(tuple(cut), exprs, modules=modules)
+    if not take:
+        return fn
+
+    def _cut(*args):
+        args = list(args)
+        for i, keep in take.items():
+            value = args[i]
+            args[i] = [value[j] for j in keep] if isinstance(value, (list, tuple)) else value[keep]
+        return fn(*args)
+
+    return _cut
+
+
+def _bound_whole(sym_args, atoms):
+    """For each of ``atoms`` (arguments that hold other arguments), whether
+    ``sp.lambdify`` over ``sym_args`` binds it to its own value.
+
+    lambdify replaces its arguments by dummies one at a time, rewriting the
+    whole expression each time, so an atom one of whose inner arguments it
+    replaced first is no longer there to bind and is evaluated from that
+    argument: a derivative of a state binds whole, an ``interp`` of a state
+    passed as a known is evaluated from the state. The order is lambdify's
+    own, read from the dummies its preprocessing makes, in order, for the
+    arguments alone; None where it cannot be read, and the caller then leaves
+    these atoms to lambdify."""
+    if not atoms:
+        return {}
+    try:
+        from sympy.utilities.lambdify import _EvaluatorPrinter
+
+        dummies = {}
+        _EvaluatorPrinter()._preprocess(sym_args, [], _dummies_dict=dummies)
+        rank = {arg: dummy.dummy_index for arg, dummy in dummies.items()}
+    except Exception:  # another sympy's preprocessing
+        return None
+    bound = {}
+    for atom in atoms:
+        if atom not in rank:
+            return None
+        inner = [rank[s] for s in sp.preorder_traversal(atom) if s is not atom and s in rank]
+        bound[atom] = all(r > rank[atom] for r in inner)
+    return bound
 
 
 def _shape_of(expr, where, ambiguous):
@@ -109,7 +198,7 @@ def vectorized_lambdify(sym_args, exprs, modules, min_copies=VECTORIZE_MIN_COPIE
         return None
     alone.sort()
 
-    rest = sp.lambdify(sym_args, [exprs[i] for i in alone], modules=modules) if alone else None
+    rest = lambdify_used(sym_args, [exprs[i] for i in alone], modules) if alone else None
     order, plans = list(alone), []
     for template, holders, members, member_atoms in groups.values():
         order.extend(members)
