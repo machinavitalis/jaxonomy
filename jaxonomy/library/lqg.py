@@ -14,7 +14,8 @@ infinite-horizon LQR (regulator) per the separation principle:
 Input ports
     (0) y  — continuous-time measurement vector.
 Output ports
-    (0) u  — continuous-time control vector.
+    (0) u      — continuous-time control vector.
+    (1) x_hat  — the observer's state estimate, with ``state_output=True``.
 
 Parameters
     A, B, C, D : plant state-space matrices.
@@ -23,6 +24,7 @@ Parameters
                  Kalman filter.
     Qc, Rc     : state and control weighting matrices for the LQR.
     x_hat_0    : initial observer estimate.  Defaults to zeros.
+    state_output : declare the ``x_hat`` output.  Defaults to False.
 
 The block integrates the observer's continuous-time state internally;
 from the user's perspective it behaves as a direct map y → u with
@@ -70,11 +72,17 @@ class LinearQuadraticGaussian(LeafSystem):
     ``A - L C``) and ``regulator_poles`` (of ``A - B K``) are on the block,
     to check that the observer is the faster.
 
+    ``state_output=True`` declares a second output, ``x_hat``, carrying the
+    observer's estimate (the block's continuous state), so it can be recorded
+    beside the plant's state; the control is ``u = -K @ x_hat``.
+
     The matrices are static parameters (the gains are designed once, at
     construction), which is what a model document holds for the block.
     """
 
-    @parameters(static=["A", "B", "C", "D", "Qn", "Rn", "Qc", "Rc", "G", "x_hat_0"])
+    @parameters(
+        static=["A", "B", "C", "D", "Qn", "Rn", "Qc", "Rc", "G", "x_hat_0", "state_output"]
+    )
     def __init__(
         self,
         A: np.ndarray,
@@ -88,6 +96,7 @@ class LinearQuadraticGaussian(LeafSystem):
         G: Optional[np.ndarray] = None,
         x_hat_0: Optional[np.ndarray] = None,
         *args,
+        state_output: bool = False,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -134,8 +143,8 @@ class LinearQuadraticGaussian(LeafSystem):
             x_hat_0 = np.zeros(nx)
         x_hat_0 = np.asarray(x_hat_0)
 
-        # I/O: one input (y), one output (u).  The observer state is the
-        # block's continuous state.
+        # I/O: one input (y), one output (u), and the estimate if asked for.
+        # The observer state is the block's continuous state.
         self.declare_input_port(name="y")
         self.declare_continuous_state(
             ode=self._ode, shape=x_hat_0.shape, default_value=x_hat_0, as_array=True,
@@ -145,6 +154,8 @@ class LinearQuadraticGaussian(LeafSystem):
             prerequisites_of_calc=[self.input_ports[0].ticket],
             name="u",
         )
+        if state_output:
+            self.declare_continuous_state_output(name="x_hat")
 
     # The usual rule puts the observer's poles two to ten times faster than
     # the regulator's, so the estimate settles before the loop acts on it.
