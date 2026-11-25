@@ -398,6 +398,48 @@ class EqnKind(Enum):
     fluid = 6
 
 
+def _identity(lhs, rhs):
+    """``sp.true`` or ``sp.false`` where ``lhs = rhs`` reduces without asking
+    what its sides' assumptions imply, else ``None``.
+
+    SymPy's ``Eq(lhs, rhs)`` (``is_eq``) first tries the sides' own rules and
+    its dispatch, then structure; past that it asks whether either side is
+    infinite or real and whether their difference is zero, which on the long
+    sides of a network's equations is most of the time alias elimination
+    takes. This takes the same first steps, and a difference that comes out a
+    finite number, and leaves an equation that only those questions could
+    decide as it is.
+    """
+    from sympy.core.relational import _eval_is_eq, is_eq
+    from sympy.logic.boolalg import Boolean, BooleanAtom
+
+    for a, b in ((lhs, rhs), (rhs, lhs)):
+        rule = getattr(a, "_eval_Eq", None)
+        verdict = rule(b) if rule is not None else None
+        if verdict is not None:
+            return sp.sympify(verdict)
+    for a, b in ((lhs, rhs), (rhs, lhs)):
+        verdict = _eval_is_eq(a, b)
+        if verdict is not None:
+            return sp.sympify(verdict)
+    if lhs == rhs:
+        return sp.true
+    if isinstance(lhs, BooleanAtom) and isinstance(rhs, BooleanAtom):
+        return sp.false
+    if not (lhs.is_Symbol or rhs.is_Symbol) and isinstance(lhs, Boolean) != isinstance(rhs, Boolean):
+        return sp.false
+    if lhs.is_Number and rhs.is_Number:
+        verdict = is_eq(lhs, rhs)
+        return None if verdict is None else sp.sympify(verdict)
+    if isinstance(lhs, sp.Expr) and isinstance(rhs, sp.Expr):
+        unbounded = (sp.S.Infinity, sp.S.NegativeInfinity, sp.S.ComplexInfinity, sp.S.NaN)
+        if not (lhs.has(*unbounded) or rhs.has(*unbounded)):
+            difference = lhs - rhs
+            if difference.is_Number and difference.is_finite:
+                return sp.sympify(bool(difference.is_zero))
+    return None
+
+
 class Eqn:
     """Class for holding Sympy.Eq objects with additional qualification data.
 
@@ -419,7 +461,19 @@ class Eqn:
         self.kind = kind
         self.node_id = node_id  #
 
-    def subs(self, e1, e2):
+    def subs(self, e1, e2, evaluate=True):
+        """Substitute ``e2`` for ``e1``. With ``evaluate=False`` an equation is
+        rebuilt unevaluated from its substituted sides, and reduced to ``True``
+        or ``False`` only where its sides are identical or their difference is
+        a number (:func:`_identity`), not by SymPy's questions of every
+        assumption its sides carry."""
+        if not evaluate and isinstance(self.e, sp.Equality):
+            sides = [side.subs(e1, e2) for side in (self.e.lhs, self.e.rhs)]
+            if any(hasattr(s, "has") and s.has(sp.Derivative) for s in sides):
+                sides = [s.doit() for s in sides]
+            verdict = _identity(*sides)
+            self.e = verdict if verdict is not None else sp.Eq(*sides, evaluate=False)
+            return self
         self.e = self.e.subs(e1, e2)
         # After substitution, a Derivative may have a non-Function first
         # argument (e.g. Derivative(-f(t), t)) if the substitution introduced

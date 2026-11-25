@@ -76,6 +76,13 @@ def _solve_by_blocks(eqs, x_dot):
     return solved
 
 
+class _White(dict):
+    """A search's node colours: every node white until the search marks it."""
+
+    def __missing__(self, key):
+        return "white"
+
+
 @dataclass
 class SemiExplicitDAE:
     """
@@ -836,6 +843,10 @@ class IndexReduction:
         systems. SIAM Journal on scientific and statistical computing, 9(2), pp.213-231.
         """
         # Steps 1 and 2 are performed in `prepare_pantelides_system`
+        # Each node's place in the graph, the order its view lists them in: a
+        # search's red nodes are read in it, so a search costs the nodes it
+        # visits, not the whole graph (new nodes take the next places).
+        position = {n: k for k, n in enumerate(self.G)}
         # Step 3
         for k in range(self.Nprime):
             i = k
@@ -851,21 +862,17 @@ class IndexReduction:
                 G = nx.subgraph_view(
                     self.G, filter_node=lambda n: n not in differentiated
                 )
-                colors = dict.fromkeys(G.nodes, "white")
+                colors = _White()
                 pathfound = False
                 pathfound, self.assign = augmentpath(
                     G, i, pathfound, self.assign, self.v_mapping, colors
                 )
-                colored_e_nodes = [
-                    n
-                    for n, d in G.nodes(data=True)
-                    if colors[n] == "red" and d["bipartite"] == 0
-                ]
-                colored_v_nodes = [
-                    n
-                    for n, d in G.nodes(data=True)
-                    if colors[n] == "red" and d["bipartite"] == 1
-                ]
+                red = sorted(
+                    (n for n, c in colors.items() if c == "red"),
+                    key=position.__getitem__,
+                )
+                colored_e_nodes = [n for n in red if self.G.nodes[n]["bipartite"] == 0]
+                colored_v_nodes = [n for n in red if self.G.nodes[n]["bipartite"] == 1]
 
                 if not pathfound:
                     # (i)
@@ -876,6 +883,7 @@ class IndexReduction:
                         new_diff_var = sp.diff(self.X[j], self.t)
                         self.X.append(new_diff_var)
                         self.G.add_node(new_diff_var, bipartite=1)
+                        position.setdefault(new_diff_var, len(position))
                         self.A.append(None)
                         self.assign.append(None)
 
@@ -898,6 +906,7 @@ class IndexReduction:
 
                         new_eq_node = self.N - 1  # -1 because of 0-based indexing
                         self.G.add_node(new_eq_node, bipartite=0)
+                        position.setdefault(new_eq_node, len(position))
                         self.B.append(None)
                         self.eqs.append(sp.diff(self.eqs[e_node], self.t))
 
@@ -1884,7 +1893,8 @@ class IndexReduction:
 
         # Find which equations to use for substibution by maximum matching
         _mm = bipartite.matching.maximum_matching(G, top_nodes=v_nodes)
-        mm = {k: v for k, v in _mm.items() if v in v_nodes}
+        v_set = set(v_nodes)
+        mm = {k: v for k, v in _mm.items() if v in v_set}
         rmm = {v: k for k, v in mm.items()}
 
         # Symbolically solve the matched equations for the derivatives

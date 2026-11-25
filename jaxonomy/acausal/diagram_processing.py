@@ -250,7 +250,9 @@ class DiagramProcessing:
             eq = self.eqs[i]
             if hasattr(eq.e, "has") and not eq.e.has(sym):
                 continue
-            self.eqs[i] = eq.subs(sym, sub_expr)
+            # Unevaluated: an equation is tested for an identity once, by
+            # its sides (Eqn.subs), not by every assumption they carry.
+            self.eqs[i] = eq.subs(sym, sub_expr, evaluate=False)
             touched.append(i)
             if index is not None:
                 self._index_atoms(i)
@@ -1407,6 +1409,7 @@ class DiagramProcessing:
             self._index_atoms(i)
 
         workset = list(self.eqs.keys())
+        rebuilt = set()  # the equations a substitution rebuilt unevaluated
         while workset:
             eq_idx = workset.pop()
             eq = self.eqs[eq_idx]
@@ -1537,6 +1540,7 @@ class DiagramProcessing:
 
                 # perform the substitution
                 touched = set(self.eqs_subs(alias_sym, alias_sub_expr))
+                rebuilt |= touched
                 self.syms_subs(alias_sym, alias_sub_expr)  # LUT and COND syms
                 self.zcs_subs(alias_sym, alias_sub_expr)  # for ZC exprs
 
@@ -1575,6 +1579,18 @@ class DiagramProcessing:
         # observation components.
         self._t036f_check_post_elim_sign_flip()
         self._atom_eqs = None
+
+        # Each equation a substitution rebuilt is tested once for what only its
+        # sides' assumptions decide (SymPy's ``is_eq``), as ``Eq`` tested it at
+        # every substitution: one it reduces to True or False is removed, as
+        # the loop removes one reduced by its sides.
+        from sympy.core.relational import is_eq
+
+        for i in sorted(rebuilt):
+            eq = self.eqs.get(i)
+            if eq is not None and isinstance(eq.e, sp.Equality):
+                if is_eq(eq.e.lhs, eq.e.rhs) is not None:
+                    del self.eqs[i]
 
         # prune syms to only those found in the remaining equations.
         self.update_syms()
@@ -2140,8 +2156,10 @@ class DiagramProcessing:
         knowns_set = set(knowns.keys())
         not_y_list = list(x_set | x_dot_set | knowns_set)
 
-        # collect y by getting all other syms
-        y = [s.s for s in self.syms.values() if s.s not in not_y_list]
+        # collect y by getting all other syms (a set to test them against:
+        # the list's scan per symbol grows as the square of the network)
+        not_y = set(not_y_list)
+        y = [s.s for s in self.syms.values() if s.s not in not_y]
 
         X = x_set | x_dot_set | set(y)
 

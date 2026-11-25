@@ -98,7 +98,8 @@ def is_structurally_feasible(ics, Graph):
     v_nodes = [n for n, d in G.nodes(data=True) if d["bipartite"] == 1]
 
     _mm = bipartite.matching.maximum_matching(G, top_nodes=v_nodes)
-    mm = {k: v for k, v in _mm.items() if v in v_nodes}
+    v_set = set(v_nodes)
+    mm = {k: v for k, v in _mm.items() if v in v_set}
 
     return len(mm) == len(v_nodes)
 
