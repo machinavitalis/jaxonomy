@@ -169,6 +169,7 @@ nav:
           - PID 2-DOF + classical tuners: examples/pid_2dof_classical_tuning.ipynb
           - Limit cycles: examples/limit_cycles.ipynb
           - Kalman Filters: examples/state_estimation_with_Kalman_filters.ipynb
+          - Sensor fusion at two rates: examples/sensor_fusion_two_rates.ipynb
           - UDEs and SR: examples/ude_and_sr_lotka_volterra.ipynb
           - Differentiable predictive control (two-tank): examples/dpc_two_tank_reference_tracking.ipynb
           - Vehicle handling (autodiff): examples/vehicle_handling_autodiff.ipynb

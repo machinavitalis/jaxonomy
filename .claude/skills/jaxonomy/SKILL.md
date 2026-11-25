@@ -132,6 +132,11 @@ Kalman/EKF/UKF) are library blocks too — prefer them over hand-rolling. A
 cell's state of charge has one packaged:
 `jx.models.soc_estimator(cell, dt, voltage_noise_std=, current_noise_std=,
 initial_soc=)`, an EKF around the equivalent-circuit `jx.models.Battery`.
+A sensor slower than its filter (a 5 Hz fix into a 100 Hz Kalman filter)
+sends its measurement through a `RateTransition` and its
+`Sensor(fresh_output=True)` flag to the filter's `valid` input
+(`enable_validity=True`), so each fix corrects once, on the tick it arrives
+(`docs/examples/sensor_fusion_two_rates.ipynb`).
 `LinearQuadraticGaussian(state_output=True)` puts its estimate on an output,
 `x_hat`.
 To test logic against faults, put a `jx.library.Fault` on each signal (a

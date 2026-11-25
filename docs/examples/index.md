@@ -79,6 +79,10 @@ Demonstrates how to find limit cycles and assess their stability by leveraging t
 
 Demonstrates the use of Kalman filters (finite and infinite-horizon) and nonlinear extensions (Extended Kalman Filter and Unscented Kalman Filter) for state estimation in a pendulum model. Where necessary, the nonlinear Pendulum plant is automatically linearized and discretized by Jaxonomy for the construction of the filters.
 
+### [Fusing a 5 Hz position fix into a 100 Hz filter](sensor_fusion_two_rates.ipynb)
+
+A Kalman filter at an accelerometer's 100 Hz corrects with a 5 Hz position fix carried over by a `RateTransition`. The fix's `Sensor(fresh_output=True)` flag drives the filter's `valid` input (`enable_validity=True`), so each fix corrects once, on the tick it arrives; the same run with the held `valid` flag fuses each fix twenty times, and the filter's reported uncertainty no longer covers its errors.
+
 ### [Engine map fitting to MPC: differentiable lookup tables end-to-end](engine_map_fitting_to_mpc.ipynb)
 
 Fit a noisy 2-D engine torque map with `fit_lookup_table_2d`, optimise breakpoint placement with `fit_table_1d_with_grid`, drop the fitted `LookupTable2d` into a 1-DOF vehicle plant, run a short-horizon shooting MPC tracking a velocity reference, and take a single `jax.grad` of closed-loop tracking RMSE with respect to the table values, the grid placement, **and** the MPC weights — all in one call. Showcases the differentiable lookup-table family.
