@@ -518,11 +518,19 @@ class Sensor(LeafSystem):
         self.declare_output_port(
             self._output_y, name="y", default_value=jnp.zeros(self.shape), **held
         )
-        self.declare_output_port(
+        valid = self.declare_output_port(
             self._output_valid,
             name="valid",
             default_value=jnp.zeros(self.shape, dtype=bool),
             **held,
+        )
+        # What the rate check says to a faster block reading the held flag.
+        self.output_ports[valid].read_faster_instead = (
+            "'valid' is held between the sensor's ticks, so a faster block takes "
+            "each measurement as new on every one of its own ticks: "
+            + ("read" if fresh_output else "build it with Sensor(fresh_output=True) and read")
+            + " its 'fresh' output instead, true only on the tick a measurement "
+            "arrives and made to be read at any rate"
         )
         if fresh_output:
             # Not held: read at the instant, True only on the sensor's ticks,

@@ -646,16 +646,39 @@ class RateMismatch:
     #: The discrete block that samples the signal, when it reads it through
     #: memoryless blocks from ``dst`` on.
     sampled_by: Optional[str] = None
+    #: The ports' own names, where they have one (``valid``), else ``None``.
+    src_port_name: Optional[str] = None
+    dst_port_name: Optional[str] = None
+    #: For a signal into a hold or a sensor that samples it rightly: the
+    #: discrete block of another period that reads what the hold holds, where
+    #: the crossing is (listed on its own).
+    held_for: Optional[str] = None
+    #: What the source port says to read instead, for a faster reader.
+    instead: Optional[str] = None
 
     def describe(self) -> str:
+        def end(name, kind, index, port_name, st):
+            named = f"'{port_name}', " if port_name is not None else ""
+            return f"'{name}.{kind}[{index}]' ({named}{_describe(st)})"
+
         text = (
-            f"'{self.src_system_name}.out[{self.src_port_index}]' "
-            f"({_describe(self.src_sample_time)}) -> "
-            f"'{self.dst_system_name}.in[{self.dst_port_index}]' "
-            f"({_describe(self.dst_sample_time)})"
+            end(self.src_system_name, "out", self.src_port_index,
+                self.src_port_name, self.src_sample_time)
+            + " -> "
+            + end(self.dst_system_name, "in", self.dst_port_index,
+                  self.dst_port_name, self.dst_sample_time)
         )
         if self.sampled_by is not None:
             text += f", sampled by '{self.sampled_by}'"
+        if self.held_for is not None:
+            text += f", held there and read by '{self.held_for}' at another rate"
+        return text
+
+    def message(self, head: str) -> str:
+        """``head``, the crossing, and what to read instead where its source says."""
+        text = head + self.describe()
+        if self.instead is not None:
+            text += ". " + self.instead
         return text
 
 
@@ -665,6 +688,31 @@ def _describe(st: SampleTime) -> str:
     if st.kind == "inherited" and st.period is not None:
         return f"discrete @ {st.period}s (inherited through a memoryless block)"
     return st.kind
+
+
+def _port_name(ports, index: int, default: str) -> Optional[str]:
+    """A port's own name, or ``None`` where it carries the default one."""
+    if not 0 <= index < len(ports or ()):
+        return None
+    name = getattr(ports[index], "name", None)
+    return None if not name or name == default else name
+
+
+def _instead(src_sys, src_idx, src_st: SampleTime, dst_st: SampleTime) -> Optional[str]:
+    """What a held output says to read instead, where a faster block reads it
+    (``OutputPort.read_faster_instead``: a sensor's ``valid``)."""
+    ports = getattr(src_sys, "output_ports", None) or ()
+    text = getattr(ports[src_idx], "read_faster_instead", None) if 0 <= src_idx < len(ports) else None
+    rated = ("discrete", "inherited")
+    if (
+        text
+        and src_st.kind in rated
+        and dst_st.kind in rated
+        and None not in (src_st.period, dst_st.period)
+        and dst_st.period < src_st.period
+    ):
+        return text
+    return None
 
 
 def _read_at_any_rate(system: "SystemBase", port_index: int) -> bool:
@@ -723,11 +771,11 @@ def _find_rate_crossings(
                 stack.extend(downstream[consumer.system_id])
         return False
 
-    def _hold_feeds_another_rate(hold) -> bool:
-        # Whether a discrete block whose period is not the hold's reads the
-        # hold's output, directly or through memoryless blocks. An explicit
-        # rate transition is the declared bridge to its own rate, as in
-        # ``_implicit_readers``.
+    def _hold_feeds_another_rate(hold) -> Optional[str]:
+        # The name of a discrete block whose period is not the hold's and
+        # that reads the hold's output, directly or through memoryless
+        # blocks, or ``None``. An explicit rate transition is the declared
+        # bridge to its own rate, as in ``_implicit_readers``.
         period = infer_block_sample_time(hold).period
         stack, seen = list(downstream[hold.system_id]), set()
         while stack:
@@ -742,10 +790,10 @@ def _find_rate_crossings(
                 if period is None or not _periods_equal(
                     own.period, period, tolerance=period_tolerance
                 ):
-                    return True
+                    return consumer.name
             elif _inherits_rate(consumer, own):
                 stack.extend(downstream[consumer.system_id])
-        return False
+        return None
 
     def _implicit_readers(system) -> list:
         # The discrete blocks that read ``system``'s output, directly or
@@ -786,18 +834,22 @@ def _find_rate_crossings(
             continue
         src_st = sample_time(src_sys)
         dst_st = sample_time(dst_sys)
+        names = dict(
+            src_port_name=_port_name(src_sys.output_ports, src_idx, f"out_{src_idx}"),
+            dst_port_name=_port_name(dst_sys.input_ports, dst_idx, f"in_{dst_idx}"),
+        )
         unsampled = src_st.kind in ("continuous", "event_driven")
-        if (
-            unsampled
-            and getattr(dst_sys, "_jaxonomy_resamples_input", False)
-            and not _hold_feeds_another_rate(dst_sys)
-        ):
-            # A ZeroOrderHold that reads a continuous or event-driven signal
-            # is its declared sampler, unless a discrete block of another
-            # period reads what it holds.
-            if bridged is not None:
-                bridged.append((input_locator, output_locator))
-            continue
+        held_for = None
+        if unsampled and getattr(dst_sys, "_jaxonomy_resamples_input", False):
+            held_for = _hold_feeds_another_rate(dst_sys)
+            if held_for is None:
+                # A ZeroOrderHold that reads a continuous or event-driven
+                # signal is its declared sampler, unless a discrete block of
+                # another period reads what it holds: that reading is the
+                # crossing, listed on its own, and this one names its reader.
+                if bridged is not None:
+                    bridged.append((input_locator, output_locator))
+                continue
         if unsampled and _inherits_rate(dst_sys, infer_block_sample_time(dst_sys)):
             # The signal enters a memoryless block, which leaves it unsampled;
             # a discrete block reading it from there samples it implicitly.
@@ -818,6 +870,7 @@ def _find_rate_crossings(
                                 kind="inherited", period=reader_st.period, offset=0.0
                             ),
                             sampled_by=reader.name,
+                            **names,
                         ),
                     )
                 )
@@ -853,6 +906,9 @@ def _find_rate_crossings(
                     dst_system_name=dst_sys.name,
                     dst_port_index=dst_idx,
                     dst_sample_time=dst_st,
+                    held_for=held_for,
+                    instead=_instead(src_sys, src_idx, src_st, dst_st),
+                    **names,
                 ),
             )
         )
@@ -942,16 +998,19 @@ def detect_rate_mismatches(
         connected[src_sys.system_id] = src_sys
     _settle_sample_times(connected.values())
 
-    mismatches: list[RateMismatch] = []
-    for _, _, mismatch in _find_rate_crossings(
-        diagram.connection_map, period_tolerance=period_tolerance
-    ):
-        mismatches.append(mismatch)
-        if on_mismatch == "error":
-            raise RateMismatchError(
-                "Rate mismatch (no RateTransition block inserted): "
-                + mismatch.describe()
-            )
+    mismatches = [
+        mismatch
+        for _, _, mismatch in _find_rate_crossings(
+            diagram.connection_map, period_tolerance=period_tolerance
+        )
+    ]
+    if on_mismatch == "error" and mismatches:
+        # The first crossing itself, not a hold's input listed for the block
+        # that reads the hold at another rate: that reading is listed too.
+        first = next((m for m in mismatches if m.held_for is None), mismatches[0])
+        raise RateMismatchError(
+            first.message("Rate mismatch (no RateTransition block inserted): ")
+        )
 
     if on_mismatch == "warn" and mismatches:
         for mm in mismatches:
@@ -973,17 +1032,15 @@ def _format_mismatch_message(mm: "RateMismatch") -> str:
     src_ev = mm.src_sample_time.is_event_driven()
     dst_ev = mm.dst_sample_time.is_event_driven()
     if src_ev or dst_ev:
-        return (
+        return mm.message(
             "T-105 event-driven rate mismatch: event timing may not "
             "align with the discrete grid (insert a Sample-and-Hold or "
             "rebuild the downstream block to be event-driven too): "
-            + mm.describe()
         )
-    return (
+    return mm.message(
         "T-105 rate mismatch (insert a RateTransition between these "
         "ports, or build with "
         "DiagramBuilder(auto_insert_rate_transitions=True)): "
-        + mm.describe()
     )
 
 
