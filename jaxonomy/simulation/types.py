@@ -344,6 +344,10 @@ class SimulatorOptions:
     # time within some small fraction of the integrated time interval.
     # e.g. if the major step length is 1.0 second, and bisection is run for 40
     # loops, the zero crossing time tolerance is approx. 1e-12, a.k.a. picosecond.
+    # Without autodiff the loop stops once the bracket is one tick of the
+    # integer clock, and runs past this count while it is wider, so a crossing
+    # in a longer step is located to one tick too; a reverse-mode loop needs a
+    # fixed count, so under `enable_autodiff` this many iterations are run.
     zc_bisection_loop_count: int = 40
 
     # Scale of integer time used for event synchronization.

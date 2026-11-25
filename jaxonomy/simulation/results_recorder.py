@@ -104,6 +104,25 @@ _NS_PER_S = 1_000_000_000
 _MAX_FIXED_ROWS = 2**31 - 1
 
 
+def _edge_ticks(time):
+    """``IntegerTime.edge_tolerance`` at ``time``, in ticks of the integer
+    clock: how far before a located crossing a results instant still reads
+    the state the crossing made.
+
+    A crossing is located at the first tick its guard reads crossed. The
+    instant the model means (a fault's end at ``t_on + duration``, a chart's
+    ``t - t_mark >= 1.0``) can read a hair short of zero there from the
+    rounding of the guard, which puts the crossing a tick or two past it; a
+    row exactly on that instant then read the state before it. Timed sources
+    read an edge as reached within the same tolerance (``Step``, ``Pulse``).
+    """
+    from ..backend import numpy_api as npa
+    from ..framework.event import IntegerTime
+
+    ticks = npa.round(IntegerTime.edge_tolerance(time) * IntegerTime.inv_time_scale)
+    return npa.asarray(ticks, dtype=IntegerTime.dtype)
+
+
 def _ravel(tree):
     """Concatenate a state pytree's leaves, as the solvers' ``ravel`` does."""
     from jax import tree_util
@@ -463,15 +482,16 @@ class ResultsRecorder:
         y_a = _ravel(context_t0.continuous_state)
         y_b = step_state.y
         # A triggered step covers the instants before the crossing on the
-        # integer clock, which is where the next major step (the reset state)
-        # starts. The step that reaches the end of the major step covers every
-        # instant before the major step's integer end. Any other step covers
-        # the instants before its own (float) end.
+        # integer clock, less its edge tolerance (``_edge_ticks``), which is
+        # where the next major step (the reset state) starts. The step that
+        # reaches the end of the major step covers every instant before the
+        # major step's integer end. Any other step covers the instants before
+        # its own (float) end.
         triggered = npa.asarray(triggered)
         reached_end = (~triggered) & (t_b >= tf)
         int_zc = npa.where(
             triggered,
-            IntegerTime.from_decimal(t_end),
+            IntegerTime.from_decimal(t_end) - _edge_ticks(t_end),
             npa.asarray(IntegerTime.max_int_time, dtype=IntegerTime.dtype),
         )
 
@@ -500,7 +520,8 @@ class ResultsRecorder:
         checked, so a step a crossing cuts short has written the instants
         after the crossing with the state before it: each step therefore
         starts writing at its own start, the crossing where the step before
-        it ended, and writes those instants again from the reset state.
+        it ended (less its edge tolerance, ``_edge_ticks``), and writes those
+        instants again from the reset state.
         """
         if not self._fixed_enabled(results_data):
             return results_data
@@ -511,7 +532,7 @@ class ResultsRecorder:
         from ..framework.event import IntegerTime
 
         inner = results_data._solution_data
-        int_t0 = IntegerTime.from_decimal(context.time)
+        int_t0 = IntegerTime.from_decimal(context.time) - _edge_ticks(context.time)
         first = npa.sum(npa.asarray(self.fixed_grid.int_times) < int_t0)
         first = npa.asarray(first, dtype=npa.asarray(inner.fixed_index).dtype)
         results_data = ResultsData(dataclasses.replace(

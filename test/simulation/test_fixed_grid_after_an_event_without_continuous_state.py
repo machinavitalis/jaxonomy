@@ -34,10 +34,12 @@ def _changes(t, x):
 
 def _on_the_grid(changes):
     """Where each change of a run's own record falls on the grid: the first
-    instant at or after the event's located time, on the integer clock."""
+    instant at or after the event's located time less its edge tolerance (two
+    ticks here), on the integer clock."""
     out = []
     for time, value in changes:
-        k = int(np.ceil(int(IntegerTime.from_decimal(time)) / int(IntegerTime.from_decimal(DT))))
+        tick = int(IntegerTime.from_decimal(time)) - 2
+        k = int(np.ceil(tick / int(IntegerTime.from_decimal(DT))))
         out.append((round(k * DT, 9), value))
     return out
 

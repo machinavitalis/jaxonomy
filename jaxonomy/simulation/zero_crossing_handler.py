@@ -153,9 +153,12 @@ class ZeroCrossingHandler:
             # end, where the guards are not triggered, so every further step
             # returns the carry unchanged; stop there.  (A while loop is not
             # reverse-differentiable, so autodiff keeps the fixed count.)
+            # A step longer than 2**count ticks goes on past the count, so the
+            # crossing lands on the first tick its guard has crossed at, not
+            # up to the bracket's width after the instant the model means.
             def _cond(c):
                 i, d = c
-                return (i < bounds[1]) & (
+                return (i < _bisection_cap(bounds[1])) & (
                     d.zc_after_time - d.zc_before_time > 1
                 )
 
@@ -188,10 +191,11 @@ class ZeroCrossingHandler:
         carry = GuardIsolationData(int_t0, int_t1, zc_events, context_tf)
         bounds = (0, self.zc_bisection_loop_count)
         if self.bisection_early_exit:
-            # Same early exit as `localize`.
+            # Same early exit, and the same narrowing to one tick, as
+            # `localize`.
             def _cond(c):
                 i, d = c
-                return (i < bounds[1]) & (
+                return (i < _bisection_cap(bounds[1])) & (
                     d.zc_after_time - d.zc_before_time > 1
                 )
 
@@ -327,6 +331,14 @@ from ..backend import cond
 
 def _is_zc_event(x):
     return isinstance(x, ZeroCrossingEvent)
+
+
+def _bisection_cap(count):
+    """Iterations an early-exit bisection may take: its count, or as many as
+    halve any interval of the integer clock to one tick, whichever is more."""
+    import numpy as np
+
+    return max(int(count), np.iinfo(IntegerTime.dtype).bits)
 
 
 def _record_guard_values(
