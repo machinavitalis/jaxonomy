@@ -35,6 +35,30 @@ else:
     np = LazyLoader("np", globals(), "numpy")
 
 
+_REAL_UNKNOWN = None
+
+
+def _unknowns_eq(a, b):
+    """``sp.Eq(a, b)`` for two of the network's unknowns, a node's potential
+    and a port's. Two distinct real unknown functions of time are never decided
+    equal or unequal, so SymPy's equality test, a dozen assumption queries
+    each, leaves their ``Eq`` as ``evaluate=False`` builds it; any other pair
+    is built as ``sp.Eq`` builds it."""
+    global _REAL_UNKNOWN
+    if _REAL_UNKNOWN is None:
+        _REAL_UNKNOWN = dict(type(sp.Function("_", real=True)(sp.Symbol("t", real=True))).default_assumptions)
+    undef = sp.core.function.AppliedUndef
+    if (
+        isinstance(a, undef)
+        and isinstance(b, undef)
+        and a != b
+        and type(a).default_assumptions == _REAL_UNKNOWN
+        and type(b).default_assumptions == _REAL_UNKNOWN
+    ):
+        return sp.Eq(a, b, evaluate=False)
+    return sp.Eq(a, b)
+
+
 class DiagramProcessing:
     """
     This class transforms an AcausalDiagram object into a set of differential algebraic equations.
@@ -74,6 +98,9 @@ class DiagramProcessing:
         self.eqs = {}
         # Which equations hold each atom, while alias elimination runs.
         self._atom_eqs = None
+        # Alias elimination's lookup and condition syms, and their atoms (syms_subs).
+        self._lut_cond = None
+        self._lut_cond_atoms = None
         # dict{sympy symbol: parent 'Sym' object} used to dereference to the parent.
         self.syms_map = {}
 
@@ -111,6 +138,13 @@ class DiagramProcessing:
             print(tabs + f"\t{eq_idx}: {eq}")
 
     def sanitize_solve(self, s, eq):
+        if isinstance(eq.e, sp.Equality):
+            # An equation between `s` and another unknown or symbol: the other
+            # one, as the linear path below gives it, without its derivative.
+            undef = sp.core.function.AppliedUndef
+            for side, other in ((eq.e.lhs, eq.e.rhs), (eq.e.rhs, eq.e.lhs)):
+                if side == s and isinstance(other, (sp.Symbol, undef)) and not other.has(s):
+                    return other
         # Fast path: alias equations are linear in `s` with a numeric
         # coefficient, so the single solution is -(rest)/coef.
         if isinstance(eq.e, sp.Equality):
@@ -275,14 +309,26 @@ class DiagramProcessing:
         # if the substitution pair is x->a, then this function will
         # update the value in self.syms so that the value matches any
         # instance of the value's symbol in the equations.
-        for i, s in self.syms.items():
-            if s.kind in [SymKind.lut, SymKind.cond]:
-                del self.syms_map[s.s]
-                # Substituting into a symbol that does not hold `sym` leaves it
-                # as it is: only the map's order moves, as it did.
-                s_new = s.subs(sym, sub_expr) if s.s.has(sym) else s
-                self.syms[i] = s_new
-                self.syms_map[s.s] = s_new
+        # Alias elimination keeps the lookup and condition syms' indices, in
+        # the syms' order, with each one's atoms: one pass over every sym per
+        # alias, and a ``has`` test of each lookup, grew as the network's square.
+        lut_cond, atoms = self._lut_cond, self._lut_cond_atoms
+        if lut_cond is None:
+            lut_cond = [i for i, s in self.syms.items() if s.kind in (SymKind.lut, SymKind.cond)]
+        indexed = atoms is not None and isinstance(sym, (sp.Symbol, sp.Function))
+        for i in lut_cond:
+            s = self.syms[i]
+            del self.syms_map[s.s]
+            # Substituting into a symbol that does not hold `sym` leaves it
+            # as it is: only the map's order moves, as it did.
+            if (sym in atoms[i]) if indexed else s.s.has(sym):
+                s_new = s.subs(sym, sub_expr)
+                if atoms is not None:
+                    atoms[i] = s_new.s.atoms(sp.Symbol, sp.Function)
+            else:
+                s_new = s
+            self.syms[i] = s_new
+            self.syms_map[s.s] = s_new
 
     def zcs_subs(self, sym, sub_expr):
         # ZC expressions are kept separate from system equations
@@ -849,7 +895,7 @@ class DiagramProcessing:
                         node_pot = node_alias_map[der_idx]
                     self.eqs_append(
                         Eqn(
-                            e=sp.Eq(node_pot.s, this_var.int_sym.s),
+                            e=_unknowns_eq(node_pot.s, this_var.int_sym.s),
                             kind=EqnKind.pot,
                             node_id=node_id,
                         )
@@ -872,7 +918,7 @@ class DiagramProcessing:
                 # constraint equation for the potential variable
                 self.eqs_append(
                     Eqn(
-                        e=sp.Eq(node_pot.s, port.pot.s),
+                        e=_unknowns_eq(node_pot.s, port.pot.s),
                         kind=EqnKind.pot,
                         node_id=node_id,
                     )
@@ -894,7 +940,7 @@ class DiagramProcessing:
                         node_pot = node_alias_map[der_idx]
                     self.eqs_append(
                         Eqn(
-                            e=sp.Eq(node_pot.s, this_var.der_sym.s),
+                            e=_unknowns_eq(node_pot.s, this_var.der_sym.s),
                             kind=EqnKind.pot,
                             node_id=node_id,
                         )
@@ -1418,6 +1464,8 @@ class DiagramProcessing:
         self._atom_eqs = {}
         for i in self.eqs:
             self._index_atoms(i)
+        self._lut_cond = [i for i, s in self.syms.items() if s.kind in (SymKind.lut, SymKind.cond)]
+        self._lut_cond_atoms = {i: self.syms[i].s.atoms(sp.Symbol, sp.Function) for i in self._lut_cond}
 
         workset = list(self.eqs.keys())
         rebuilt = set()  # the equations a substitution rebuilt unevaluated
@@ -1590,6 +1638,7 @@ class DiagramProcessing:
         # observation components.
         self._t036f_check_post_elim_sign_flip()
         self._atom_eqs = None
+        self._lut_cond = self._lut_cond_atoms = None
 
         # Each equation a substitution rebuilt is tested once for what only its
         # sides' assumptions decide (SymPy's ``is_eq``), as ``Eq`` tested it at
