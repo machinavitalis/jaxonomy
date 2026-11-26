@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextvars
+import copy
 import dataclasses
 import json
 import math
@@ -295,6 +296,138 @@ def load_model_strict(
         return _load_model(model_json_obj, strict=True)
     finally:
         _SUPPLIED_KINDS.reset(token)
+
+
+class ParameterUpdateRefused(StrictLoadError):
+    """A built diagram cannot take a document's parameters in place (:func:`update_parameters_strict`).
+
+    The message names the node and why; nothing was set, and the caller loads
+    the document again.
+    """
+
+
+# The node kinds whose block the strict loader builds from the node alone (its
+# parameters and the model's sample time); the others need a sub-diagram, a
+# state machine, a plant or an acausal network the update does not rebuild.
+_UPDATE_REFUSED_KINDS = frozenset(
+    {"core.StateMachine", "core.ModelicaFMU"}
+    | set(block_interface.PLANT_KINDS)
+    | set(block_interface.CONTAINER_KINDS)
+)
+
+
+def _document_nodes(model: model_json.Model) -> dict[str, tuple[model_json.Node, list[str]]]:
+    """Every node of ``model`` by its ``uuid``, with its name path, the sub-diagrams' too."""
+    out: dict[str, tuple[model_json.Node, list[str]]] = {}
+
+    def walk(diagram: model_json.Diagram, path: list[str]) -> None:
+        for node in diagram.nodes or []:
+            out[node.uuid] = (node, [*path, node.name])
+            subdiagrams = model.subdiagrams
+            if subdiagrams is not None and node.uuid in (subdiagrams.references or {}):
+                walk(subdiagrams.get_diagram(node.uuid), [*path, node.name])
+
+    walk(model.diagram, [])
+    return out
+
+
+def _parameter_identity(value: Any) -> bytes:
+    """A parameter's value as the provenance fingerprint reads it: two values are the same when these bytes are."""
+    from jaxonomy.simulation.canonical import canonical_dumps
+    from jaxonomy.simulation.provenance import _fingerprint_value
+
+    return canonical_dumps(_fingerprint_value(value))
+
+
+def update_parameters_strict(diagram: SystemBase, model_json_obj: dict, ui_ids: list[str]) -> list[str]:
+    """Set the parameters of ``diagram``'s blocks ``ui_ids`` to the values the document gives them.
+
+    ``diagram`` was built by :func:`load_model_strict` from a version of the
+    document whose nodes ``ui_ids`` may have moved parameters. Each node's
+    block is built again as the strict loader builds it (its kind's block
+    function, its parameters read as literals, never evaluated), and the
+    built diagram's dynamic parameters that differ are set to its values
+    (:meth:`Parameter.set`): the diagram then fingerprints, makes its context
+    (each block's ``initialize`` runs again with the new values) and
+    simulates as a fresh :func:`load_model_strict` of the document does.
+
+    Returns the parameters set, as ``"<ui_id>/<name>"``. Raises
+    :class:`ParameterUpdateRefused`, with nothing set, for a node the
+    document does not hold, one that is not exactly one block of the
+    diagram, a kind built from more than its node (a state machine, a
+    plant, a container, an acausal network), a value the strict loader
+    refuses, or a static parameter that moved (the engine bakes it into a
+    compiled program: the document is loaded again).
+    """
+    model = model_json.Model.from_dict(copy.deepcopy(model_json_obj))
+    nodes = _document_nodes(model)
+    plan: list[tuple[Parameter, Parameter, str]] = []
+    for ui_id in ui_ids:
+        found = nodes.get(ui_id)
+        if found is None:
+            raise ParameterUpdateRefused(f"{ui_id!r} names no node of the document")
+        node, name_path = found
+        where = f"node {'.'.join(name_path)!r}"
+        fields = {"name_path": name_path, "ui_id_path": [ui_id]}
+        leaves = [leaf for leaf in diagram.leaf_systems if leaf.ui_id == ui_id]
+        if len(leaves) != 1:
+            raise ParameterUpdateRefused(f"{where} is no block of the diagram ({len(leaves)} blocks carry its id)", **fields)
+        leaf = leaves[0]
+        if node.type in _UPDATE_REFUSED_KINDS or node.type.startswith("acausal."):
+            raise ParameterUpdateRefused(f"{where} ({node.type}) is built from more than its node; load the document again", **fields)
+        try:
+            block_fcn = _resolve_block_fcn(node, True, name_path, [ui_id])
+            parameters = _evaluate_parameters(True, instance_parameters=node.parameters, name_path=name_path, ui_id_path=[ui_id])
+            built = block_fcn(
+                block_spec=node,
+                discrete_interval=model.configuration.sample_time,
+                name=leaf.name,
+                ui_id=ui_id,
+                **parameters,
+            )
+        except StrictLoadError as error:
+            raise ParameterUpdateRefused(str(error), **fields) from None
+        except (ExpressionError, BlockParameterError, ValueError, TypeError) as error:
+            raise ParameterUpdateRefused(f"{where} ({node.type}): {error}", **fields) from None
+        if type(built) is not type(leaf):
+            raise ParameterUpdateRefused(f"{where} builds a {type(built).__name__}, not the diagram's {type(leaf).__name__}", **fields)
+        if set(built.static_parameters) != set(leaf.static_parameters):
+            raise ParameterUpdateRefused(f"{where} declares other static parameters than the diagram's block", **fields)
+        for name in sorted(built.static_parameters):
+            if _parameter_identity(built.static_parameters[name]) != _parameter_identity(leaf.static_parameters[name]):
+                raise ParameterUpdateRefused(
+                    f"static parameter {name!r} of {where} moved; the engine bakes it into the compiled program, so the document is loaded again",
+                    parameter_name=name,
+                    **fields,
+                )
+        if set(built.dynamic_parameters) != set(leaf.dynamic_parameters):
+            raise ParameterUpdateRefused(f"{where} declares other parameters than the diagram's block", **fields)
+        for name in sorted(built.dynamic_parameters):
+            new, old = built.dynamic_parameters[name], leaf.dynamic_parameters[name]
+            if _parameter_identity(new) == _parameter_identity(old):
+                continue
+            shapes = [(np.shape(v), getattr(np.asarray(v), "dtype", None)) for v in (old.get(), new.get())]
+            if shapes[0] != shapes[1]:
+                raise ParameterUpdateRefused(
+                    f"parameter {name!r} of {where} changed from {shapes[0][1]}{list(shapes[0][0])} to "
+                    f"{shapes[1][1]}{list(shapes[1][0])}; a compiled program takes its values, not another shape, so the "
+                    "document is loaded again",
+                    parameter_name=name,
+                    **fields,
+                )
+            plan.append((old, new, f"{ui_id}/{name}"))
+    kept = [(target, target.value) for target, _, _ in plan]
+    try:
+        for target, source, _ in plan:
+            target.set(source.value)
+        moved = [path for target, source, path in plan if _parameter_identity(target) != _parameter_identity(source)]
+    except Exception as error:  # noqa: BLE001 - any failure leaves the diagram as it was
+        moved = [f"({type(error).__name__}: {error})"]
+    if moved:
+        for back, value in kept:
+            back.set(value)
+        raise ParameterUpdateRefused(f"{', '.join(moved)} reads otherwise in the built block; the document is loaded again")
+    return [path for _, _, path in plan]
 
 
 def _load_model(
