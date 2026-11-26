@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 
+from typing import TYPE_CHECKING
+
 from .framework import (
     DistributionConfig,
     Evosax,
@@ -60,12 +62,27 @@ from .worst_case import WorstCase, worst_case_search
 from .pareto import ParetoFront, non_dominated, pareto_front
 from .implicit import implicit_solver
 
-# RLEnv requires optional heavy dependencies (flax, brax).
-# Import lazily so missing deps don't break the rest of jaxonomy.optimization.
-try:
+# The RL environment is built on flax and Brax, and importing Brax imports
+# MuJoCo and MJX: they load on first use of one of these names, not with the
+# package. Each is None where flax or Brax is not installed.
+_RL_NAMES = ("PolicyTraining", "RLEnv", "mlp_policy", "train_policy")
+
+if TYPE_CHECKING:  # what the names are, for readers of the source and the API reference
     from .rl_env import PolicyTraining, RLEnv, mlp_policy, train_policy
-except ImportError:  # flax / brax not installed
-    RLEnv = PolicyTraining = mlp_policy = train_policy = None  # type: ignore[assignment,misc]
+
+
+def __getattr__(name):
+    if name not in _RL_NAMES:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    try:
+        from . import rl_env
+    except ImportError:  # flax / brax not installed
+        values = dict.fromkeys(_RL_NAMES)
+    else:
+        values = {n: getattr(rl_env, n) for n in _RL_NAMES}
+    globals().update(values)
+    return values[name]
+
 
 __all__ = [
     "Trainer",
