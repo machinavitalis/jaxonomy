@@ -22,6 +22,7 @@ from .equation_utils import (
 from .graph_utils import (
     augmentpath,
     is_structurally_feasible,
+    maximum_matching,
     singular_blocks,
     sort_block_by_number_of_eq_derivatives,
 )
@@ -750,7 +751,7 @@ class IndexReduction:
             G.add_edge(new_eq_idx, sp.diff(x, self.t))
 
         # Find maximum matching
-        mm = bipartite.matching.maximum_matching(G, top_nodes=self.v_nodes)
+        mm = maximum_matching(G, top_nodes=self.v_nodes)
 
         if len(mm) != 2 * (2 * self.n + self.m):
             message = "The system of equations is structurally singular. The DAE system is ill-posed. Aborting!"
@@ -1074,7 +1075,7 @@ class IndexReduction:
                 G.add_edge(new_eq_node, v_node)
 
         # Find maximum matching
-        _mm = bipartite.matching.maximum_matching(G, top_nodes=self.v_nodes)
+        _mm = maximum_matching(G, top_nodes=self.v_nodes)
         mm = {k: v for k, v in _mm.items() if k in e_nodes}
 
         if len(mm) != len(self.X):
@@ -1305,7 +1306,7 @@ class IndexReduction:
                         G_rem.remove_node(ic_var)
                 
                 v_nodes = [n for n, d in G_rem.nodes(data=True) if d["bipartite"] == 1]
-                _mm = bipartite.matching.maximum_matching(G_rem, top_nodes=v_nodes)
+                _mm = maximum_matching(G_rem, top_nodes=v_nodes)
                 mm = {k: v for k, v in _mm.items() if v in v_nodes}
                 
                 if len(mm) == len(v_nodes):
@@ -1334,7 +1335,7 @@ class IndexReduction:
                                 G_new.remove_node(ic_var)
                         
                         v_nodes_new = [n for n, d in G_new.nodes(data=True) if d["bipartite"] == 1]
-                        _mm_new = bipartite.matching.maximum_matching(G_new, top_nodes=v_nodes_new)
+                        _mm_new = maximum_matching(G_new, top_nodes=v_nodes_new)
                         mm_new = {k: v for k, v in _mm_new.items() if v in v_nodes_new}
                         
                         remaining_vars = [n for n, d in G_new.nodes(data=True) if d["bipartite"] == 0]
@@ -1892,7 +1893,7 @@ class IndexReduction:
         v_nodes = [n for n, d in G.nodes(data=True) if d["bipartite"] == 1]
 
         # Find which equations to use for substibution by maximum matching
-        _mm = bipartite.matching.maximum_matching(G, top_nodes=v_nodes)
+        _mm = maximum_matching(G, top_nodes=v_nodes)
         v_set = set(v_nodes)
         mm = {k: v for k, v in _mm.items() if v in v_set}
         rmm = {v: k for k, v in mm.items()}

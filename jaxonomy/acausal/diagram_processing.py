@@ -300,6 +300,13 @@ class DiagramProcessing:
 
         self.zcs = zcs_new
 
+    def _in_order(self, ports):
+        """``ports``, (component, port) pairs, in the order the diagram declared
+        them: each port's first connection. A set of them iterates in its
+        components' addresses' order, which changes from one process to the next,
+        and the node's stream equations were made in that order."""
+        return sorted(ports, key=self._port_rank.__getitem__)
+
     def check_port_set_domain(self, port_set, node_id):
         # T-104-followup-acausal-pantelides-units: also check
         # ``flow_units`` / ``pot_units`` consistency alongside the
@@ -316,7 +323,7 @@ class DiagramProcessing:
         pot_units = None
         reference_comp = None
         reference_port_name = None
-        for port_tuple in port_set:
+        for port_tuple in self._in_order(port_set):
             comp, port_name = port_tuple
             port = comp.ports[port_name]
             if domain is None:
@@ -327,7 +334,7 @@ class DiagramProcessing:
                 reference_port_name = port_name
             else:
                 if domain != port.domain:
-                    ports = list(port_set)
+                    ports = self._in_order(port_set)
                     message = "These connected component ports have mismatched domains."
                     raise AcausalModelError(
                         message=message,
@@ -347,7 +354,7 @@ class DiagramProcessing:
                             f"{comp.name}.{port_name} uses "
                             f"{this_flow.name if hasattr(this_flow, 'name') else this_flow!r}."
                         ),
-                        ports=list(port_set),
+                        ports=self._in_order(port_set),
                         include_port_domain=True,
                         dpd=self.dpd,
                     )
@@ -361,7 +368,7 @@ class DiagramProcessing:
                             f"{comp.name}.{port_name} uses "
                             f"{this_pot.name if hasattr(this_pot, 'name') else this_pot!r}."
                         ),
-                        ports=list(port_set),
+                        ports=self._in_order(port_set),
                         include_port_domain=True,
                         dpd=self.dpd,
                     )
@@ -413,6 +420,10 @@ class DiagramProcessing:
         If workset empty, we are done.
         """
         # print("AcausalCompiler.identify_nodes()")
+        self._port_rank = {}
+        for port_pair in self.diagram.connections:
+            for port_tuple in port_pair:
+                self._port_rank.setdefault(port_tuple, len(self._port_rank))
         nodes = {
             id: set(port_pair) for id, port_pair in enumerate(self.diagram.connections)
         }
@@ -439,7 +450,7 @@ class DiagramProcessing:
         self.nodes = nodes
         # create effectively the inverse mapping as well
         for node_id, port_set in self.nodes.items():
-            for port_tuple in port_set:
+            for port_tuple in self._in_order(port_set):
                 cmp, port_id = port_tuple
                 cmp_dict = self.port_to_node.get(cmp, {})
                 cmp_dict[port_id] = node_id
@@ -498,7 +509,7 @@ class DiagramProcessing:
                     raise AcausalCompilerError(message=msg, dpd=self.dpd)
                 node_id = workset.pop()
                 port_set = self.nodes[node_id]
-                for port_tuple in port_set:
+                for port_tuple in self._in_order(port_set):
                     cmp, port_id = port_tuple
                     if dbg_print:
                         print(f"\t{cmp}.{port_id}")
@@ -522,8 +533,8 @@ class DiagramProcessing:
             if fld_nodes & node_set:
                 message = "Detected fluid components with ports connected to multiple FluidProperties."
                 ports = []
-                for nid in node_set:
-                    ports = ports + list(self.nodes[nid])
+                for nid in sorted(node_set):
+                    ports = ports + self._in_order(self.nodes[nid])
                 raise AcausalModelError(
                     message=message,
                     ports=ports,
@@ -540,7 +551,7 @@ class DiagramProcessing:
             for node_id in node_ids:
                 port_set = self.nodes[node_id]
                 # print(f"{node_id=} {port_set=}")
-                for port_tuple in port_set:
+                for port_tuple in self._in_order(port_set):
                     cmp, port_id = port_tuple
                     # print(f"{cmp=} {port_id=}")
                     cmp.ports[port_id].assign_fluid(fp.fluid)
@@ -586,7 +597,7 @@ class DiagramProcessing:
         for node_id, port_set in self.nodes.items():
             flow_syms_on_node = set()
 
-            for port_tuple in port_set:
+            for port_tuple in self._in_order(port_set):
                 cmp, port_id = port_tuple
                 # HACK: this is a bit hacky. FluidProperties components have no
                 # flow nor potential symbols, so we allow skipping them here.
@@ -618,7 +629,7 @@ class DiagramProcessing:
                     # FIXME: maybe this should be done when fluid props are assigned to comp ports?
                     port_set_mflow = set()
                     port_set_no_mflow = set()
-                    for port_tuple in port_set:
+                    for port_tuple in self._in_order(port_set):
                         cmp, port_id = port_tuple
                         if not isinstance(cmp, FluidProperties):
                             if cmp.ports[port_id].no_mflow:
@@ -636,7 +647,7 @@ class DiagramProcessing:
                         # I'm chosing not to implement support for this case right now.
                         raise AcausalModelError(
                             message="not enough ports have non-zero mass flow allowed.",
-                            ports=list(port_set),
+                            ports=self._in_order(port_set),
                             dpd=self.dpd,
                         )
                     elif len(port_set_mflow) == 2:
@@ -644,7 +655,7 @@ class DiagramProcessing:
                             print("\t\tspecial case for cmp1<=>cmp2 connection")
                         # special case for cmp1<=>cmp2 connection
                         # covered in D.3.2 of https://web.mit.edu/crlaugh/Public/stream-docs.pdf
-                        port_list = list(port_set_mflow)
+                        port_list = self._in_order(port_set_mflow)
                         port_tuple_1 = port_list[0]
                         port_tuple_2 = port_list[1]
                         cmp_1, port_id_1 = port_tuple_1
@@ -702,7 +713,7 @@ class DiagramProcessing:
                             )
                             self.eqs_append(eq)
                             # ... and the aliases.
-                            for sensor_port_tuple in port_set_no_mflow:
+                            for sensor_port_tuple in self._in_order(port_set_no_mflow):
                                 sensor, sensor_port_id = sensor_port_tuple
                                 if self.verbose:
                                     print(f"\t\t\t{sensor=} {sensor_port_id=}")
@@ -720,7 +731,7 @@ class DiagramProcessing:
                         if self.verbose:
                             print("\t\tgeneral case cover in section D.2")
                         # general case cover in section D.2
-                        for port_tuple_i in port_set_mflow:
+                        for port_tuple_i in self._in_order(port_set_mflow):
                             cmp_i, port_id_i = port_tuple_i
                             if self.verbose:
                                 print(f"\t\t{cmp_i=} {port_id_i=}")
@@ -728,7 +739,7 @@ class DiagramProcessing:
                             port_set_j = port_set_mflow.difference({port_tuple_i})
                             num_terms = []
                             den_terms = []
-                            for port_tuple_j in port_set_j:
+                            for port_tuple_j in self._in_order(port_set_j):
                                 cmp_j, port_id_j = port_tuple_j
                                 if self.verbose:
                                     print(f"\t\t\t{cmp_j=} {port_id_j=}")
@@ -811,7 +822,7 @@ class DiagramProcessing:
             node_alias_map = {}
             if self.verbose:
                 print(f"\t{np_base_name=} {port_set=}")
-            for port_tuple in port_set:
+            for port_tuple in self._in_order(port_set):
                 cmp, port_id = port_tuple
                 if self.verbose:
                     print(f"\t\t{cmp=} {port_id=}")

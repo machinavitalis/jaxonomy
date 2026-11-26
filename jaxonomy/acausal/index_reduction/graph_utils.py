@@ -89,6 +89,25 @@ def augmentpath(G, i, pathfound, assign, v_mapping, colors=None):
     return pathfound, assign
 
 
+def maximum_matching(G, top_nodes):
+    """``bipartite.matching.maximum_matching(G, top_nodes)``, the same in every process.
+
+    Hopcroft–Karp walks sets of the graph's nodes, and a set of SymPy symbols
+    iterates in their names' hash order, which ``PYTHONHASHSEED`` changes; where
+    several matchings are maximum, which one it returns followed the seed. Here
+    each node is labelled by its place in ``G``'s own node order and the edges
+    are given in their labels' order, so the search, and the matching, depend
+    on the graph alone.
+    """
+    nodes = list(G)
+    label = {n: k for k, n in enumerate(nodes)}
+    H = nx.Graph()
+    H.add_nodes_from(range(len(nodes)))
+    H.add_edges_from(sorted(tuple(sorted((label[u], label[v]))) for u, v in G.edges()))
+    matched = bipartite.matching.maximum_matching(H, top_nodes=[label[n] for n in top_nodes])
+    return {nodes[a]: nodes[b] for a, b in matched.items()}
+
+
 def is_structurally_feasible(ics, Graph):
     G = Graph.copy()
 
@@ -97,7 +116,7 @@ def is_structurally_feasible(ics, Graph):
 
     v_nodes = [n for n, d in G.nodes(data=True) if d["bipartite"] == 1]
 
-    _mm = bipartite.matching.maximum_matching(G, top_nodes=v_nodes)
+    _mm = maximum_matching(G, top_nodes=v_nodes)
     v_set = set(v_nodes)
     mm = {k: v for k, v in _mm.items() if v in v_set}
 

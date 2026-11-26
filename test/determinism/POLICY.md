@@ -41,6 +41,19 @@ the reference test matrix:
 - Ensembles run through `simulate_batch` / `jax.vmap`.
 - `StateMachineBuilder`-constructed blocks.
 
+### Across processes: the acausal compile
+
+An acausal model reduces to the same equations in every process, whatever
+`PYTHONHASHSEED` and wherever the interpreter puts its objects: where the
+reduction iterates over a set or picks among equal candidates, it orders them
+by something stable (a node's ports in the order the diagram connected them,
+a matching's nodes in the graph's own order). A set of SymPy symbols iterates
+in their names' hash order, and a set of objects hashed by identity in their
+addresses' order; neither may decide a reduced form.
+`test_acausal_reduced_form_is_the_same_in_every_process.py` compiles the
+models whose form once depended on it in nine processes, under hash seeds 0
+to 7 and 0 again, and asserts one form per model.
+
 ## Scope — what the contract does NOT cover
 
 ### Cross-device reproducibility
