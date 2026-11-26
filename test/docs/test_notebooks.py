@@ -28,6 +28,11 @@ test this branch. ``repo_under_test`` below prevents that, and
 ``test_notebook_kernel_imports_repo_under_test`` proves it holds in a real
 kernel rather than merely in this process.
 
+Each notebook runs in a process of its own (``notebook_runner``), bounded by
+the notebook's timeout as a whole: a notebook that stops in its kernel's
+start, a cell or its kernel's shutdown fails by name, with that step, and
+the tier goes on. The test process never forks a kernel itself.
+
 Tiers come from ``notebook_manifest``: the smoke tier is unmarked and runs on
 every pull request, everything else carries the ``notebook`` marker that
 ``pytest.ini`` deselects by default. To run the full set locally::
@@ -46,6 +51,7 @@ from pathlib import Path
 import pytest
 
 from .notebook_manifest import MANIFEST, REPO_ROOT, SMOKE, Notebook
+from .notebook_runner import run_notebook
 
 nbformat = pytest.importorskip("nbformat")
 pytest.importorskip("nbclient")
@@ -56,7 +62,9 @@ def _params() -> list:
     """One pytest param per manifest entry, carrying its tier + timeout marks."""
     params = []
     for nb in MANIFEST:
-        marks = [pytest.mark.timeout(nb.timeout)]
+        # The runner's deadline is the notebook's timeout; this one is a backstop
+        # behind it, so the runner's failure, which names the step, comes first.
+        marks = [pytest.mark.timeout(nb.timeout + 60)]
         if nb.tier != SMOKE:
             marks.append(pytest.mark.notebook)
         params.append(pytest.param(nb, marks=marks, id=nb.path))
@@ -64,29 +72,23 @@ def _params() -> list:
 
 
 def _execute(nb: Notebook) -> None:
-    from nbclient import NotebookClient
-
-    document = nbformat.read(nb.full_path, as_version=4)
-    client = NotebookClient(
-        document,
-        timeout=nb.timeout,
-        kernel_name="python3",
-        resources={"metadata": {"path": str(nb.run_dir)}},
-        allow_errors=False,
-    )
-    client.execute()
+    run_notebook(nb.full_path, cwd=nb.run_dir, deadline=nb.timeout, cell_timeout=nb.timeout,
+                 startup_timeout=min(60, nb.timeout))
 
 
 def _git(*args: str) -> subprocess.CompletedProcess | None:
-    try:
-        return subprocess.run(
-            ["git", "-C", str(REPO_ROOT), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
+    git = shutil.which("git")
+    if git is None:
         return None
+    # An absolute path with close_fds off, so the call is posix_spawn, not a
+    # fork of this process (see notebook_runner).
+    return subprocess.run(
+        [os.path.abspath(git), "-C", str(REPO_ROOT), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        close_fds=False,
+    )
 
 
 @contextlib.contextmanager
@@ -140,26 +142,21 @@ def headless_matplotlib(monkeypatch):
     monkeypatch.setenv("MPLBACKEND", "module://matplotlib_inline.backend_inline")
 
 
-def test_notebook_kernel_imports_repo_under_test(repo_under_test):
+@pytest.mark.timeout(240)
+def test_notebook_kernel_imports_repo_under_test(repo_under_test, tmp_path):
     """A real kernel, started where notebooks start, must import this checkout.
 
     Asserted in a kernel rather than in-process because the discrepancy only
     appears in the subprocess: this process runs with the repository root as its
     working directory and resolves jaxonomy correctly regardless.
     """
-    from nbclient import NotebookClient
-
     probe = nbformat.v4.new_notebook(
         cells=[nbformat.v4.new_code_cell("import jaxonomy; print(jaxonomy.__file__)")]
     )
-    run_dir = REPO_ROOT / "docs" / "examples"
-    NotebookClient(
-        probe,
-        timeout=120,
-        kernel_name="python3",
-        resources={"metadata": {"path": str(run_dir)}},
-        allow_errors=False,
-    ).execute()
+    source, executed = tmp_path / "probe.ipynb", tmp_path / "probe.out.ipynb"
+    nbformat.write(probe, source)
+    run_notebook(source, cwd=REPO_ROOT / "docs" / "examples", deadline=180, cell_timeout=120, output=executed)
+    probe = nbformat.read(executed, as_version=4)
 
     printed = "".join(
         output.get("text", "")
