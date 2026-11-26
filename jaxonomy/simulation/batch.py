@@ -136,6 +136,11 @@ class BatchSimulationResults:
             replaying that row with ``simulate`` records (same
             ``config_hash``), so a row can be told apart from the others
             and matched to its replay.
+        record_stride: Each row's recording stride, an integer array of the
+            batch size: 1 where every accepted step is a row, N > 1 where
+            the row's recording buffer filled and was decimated (every Nth
+            sample kept, and the run's last one after them, at its end
+            time). ``None`` where a path does not record it.
     """
 
     time: Any
@@ -145,6 +150,7 @@ class BatchSimulationResults:
     parameters: dict[str, Any] | None = None
     seeds: list[int] | None = None
     manifests: list[ProvenanceManifest] | None = None
+    record_stride: Any = None
     # What ``simulate_batch`` ran, for :meth:`replay`.
     _run: dict | None = dataclasses.field(default=None, repr=False, compare=False)
 
@@ -208,6 +214,7 @@ class BatchSimulationResults:
                 time=again.time,
                 outputs={k: v[0] for k, v in again.outputs.items()},
                 provenance=None if self.manifests is None else self.manifests[idx],
+                record_stride=None if again.record_stride is None else int(again.record_stride[0]),
             )
         diagram = run["diagram"]
         member = diagram.with_parameters(
@@ -318,6 +325,7 @@ class BatchSimulationResults:
             outputs={k: v[idx] for k, v in self.outputs.items()},
             parameters=None,
             provenance=None if self.manifests is None else self.manifests[idx],
+            record_stride=None if self.record_stride is None else int(self.record_stride[idx]),
         )
 
 
@@ -1467,6 +1475,19 @@ def _simulate_batch_kernel(
         )
 
 
+def _record_strides(results_data, n=None):
+    """Each row's recording stride from a (batched) backend recorder, as an int array; ``None`` without one."""
+    inner = getattr(results_data, "_solution_data", results_data)
+    stride = getattr(inner, "record_stride", None)
+    if stride is None:
+        return None
+    try:
+        strides = np.asarray(stride).astype(int).reshape(-1)
+    except (TypeError, ValueError):  # traced
+        return None
+    return strides if n is None else strides[:n]
+
+
 def _scan_kernel_path(
     diagram, t_span, opts, recorded_signals, members, lazy=False,
 ):
@@ -1497,6 +1518,7 @@ def _scan_kernel_path(
     # kernel call; warn at most once per batch to avoid N repeats.
     _overflow_warned = False
 
+    strides = []
     if lazy:
         time_list = []
         out_lists = {k: [] for k in recorded_signals}
@@ -1507,13 +1529,15 @@ def _scan_kernel_path(
                 _overflow_warned = maybe_warn_recording_truncation(
                     sim_state.results_data, opts.buffer_length,
                 )
+            strides.append(_record_strides(sim_state.results_data))
             time_list.append(sim_state.results_data.time)
             for sig_name in recorded_signals:
                 out_lists[sig_name].append(sim_state.results_data.outputs[sig_name])
 
         stacked_time = jnp.stack(time_list, axis=0)
         stacked_out = {k: jnp.stack(vs, axis=0) for k, vs in out_lists.items()}
-        return BatchSimulationResults(time=stacked_time, outputs=stacked_out, used_vmap=False)
+        return BatchSimulationResults(time=stacked_time, outputs=stacked_out, used_vmap=False,
+                                      record_stride=_stacked_strides(strides))
 
     time_ref = None
     out_lists: dict[str, list] = {k: [] for k in recorded_signals}
@@ -1530,6 +1554,7 @@ def _scan_kernel_path(
             _overflow_warned = maybe_warn_recording_truncation(
                 results_data, opts.buffer_length,
             )
+        strides.append(_record_strides(results_data))
         time_i, outputs_i = results_data.finalize()
 
         if time_ref is None:
@@ -1559,7 +1584,15 @@ def _scan_kernel_path(
                     )
 
     stacked_out = {k: np.stack(vs, axis=0) for k, vs in out_lists.items()}
-    return BatchSimulationResults(time=time_ref, outputs=stacked_out, used_vmap=False)
+    return BatchSimulationResults(time=time_ref, outputs=stacked_out, used_vmap=False,
+                                  record_stride=_stacked_strides(strides))
+
+
+def _stacked_strides(strides):
+    """One stride per row, from each row's own (``None`` when a row has none)."""
+    if not strides or any(st is None for st in strides):
+        return None
+    return np.concatenate([np.asarray(st).reshape(-1) for st in strides]).astype(int)
 
 
 def _resolve_devices(devices):
@@ -1686,12 +1719,14 @@ def _vmap_path(
     # batched (N,) array here; any entry > 1 means that run's recording
     # buffer filled and was decimated (T-138) — warn once for the batch.
     maybe_warn_recording_truncation(results_data_batch, opts.buffer_length)
+    strides = _record_strides(results_data_batch, n)
 
     if lazy:
         return BatchSimulationResults(
             time=results_data_batch.time,
             outputs=results_data_batch.outputs,
             used_vmap=True,
+            record_stride=strides,
         )
 
     # T-019-followup-batched-vmap-finalize: the finalize is fully
@@ -1715,7 +1750,7 @@ def _vmap_path(
     if same_grid:
         stacked_out = {k: v[:, valid0] for k, v in np_outputs.items()}
         return BatchSimulationResults(
-            time=time_ref, outputs=stacked_out, used_vmap=True
+            time=time_ref, outputs=stacked_out, used_vmap=True, record_stride=strides
         )
 
     counts = valid.sum(axis=1)
@@ -1738,7 +1773,7 @@ def _vmap_path(
                     )
         stacked_out = {k: np.stack(vs, axis=0) for k, vs in out_lists.items()}
         return BatchSimulationResults(
-            time=time_ref, outputs=stacked_out, used_vmap=True
+            time=time_ref, outputs=stacked_out, used_vmap=True, record_stride=strides
         )
 
     # General (ragged) path: batched binary search + linear interpolation,
@@ -1750,7 +1785,7 @@ def _vmap_path(
         k: _batched_interp_rows(np_time, v, counts, time_ref)
         for k, v in np_outputs.items()
     }
-    return BatchSimulationResults(time=time_ref, outputs=stacked_out, used_vmap=True)
+    return BatchSimulationResults(time=time_ref, outputs=stacked_out, used_vmap=True, record_stride=strides)
 
 
 # ---------------------------------------------------------------------------
@@ -1764,6 +1799,7 @@ def _simulate_batch_loop(
     """Execute the batch using the safe Python loop (one simulate() call per element)."""
     time_ref = None
     out_lists: dict[str, list] = {k: [] for k in recorded_signals}
+    strides = []
 
     # T-110-followup-attach-on-batch: per-replica provenance gathering
     # would defeat the "one manifest per batch" contract and add wall-time
@@ -1793,6 +1829,7 @@ def _simulate_batch_loop(
         )
         if res.outputs is None:
             raise RuntimeError("simulate_batch: simulate returned no outputs")
+        strides.append(res.record_stride)
         if time_ref is None:
             time_ref = res.time
             for name in recorded_signals:
@@ -1821,4 +1858,5 @@ def _simulate_batch_loop(
                     )
 
     stacked = {k: np.stack(vs, axis=0) for k, vs in out_lists.items()}
-    return BatchSimulationResults(time=time_ref, outputs=stacked, used_vmap=False)
+    return BatchSimulationResults(time=time_ref, outputs=stacked, used_vmap=False,
+                                  record_stride=_stacked_strides(strides))

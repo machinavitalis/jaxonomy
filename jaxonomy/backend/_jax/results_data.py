@@ -501,7 +501,15 @@ class JaxResultsData(AbstractResultsData):
         # at legacy cost while stride == 1 (the pre-overflow common case).
         fired = (self.step_count % self.record_stride) == 0
 
-        write_idx = jnp.where(fired, index, self.buffer_length)
+        # The run's last sample is always its last row, whatever the stride
+        # (the solver-output norm: ``ode45`` and ``solve_ivp`` return the
+        # final time). A row the stride skips is written to the next free
+        # slot without taking it, so it ends the recording until the next
+        # kept row takes the slot over. A call whose stride is past its
+        # count (the batched loop's mask on a finished member: a count of
+        # 1, a stride of 2**30) writes nothing.
+        provisional = ~fired & (self.record_stride <= self.step_count)
+        write_idx = jnp.where(fired | provisional, index, self.buffer_length)
         outputs = {
             key: self.outputs[key].at[write_idx].set(y[key], mode="drop")
             for key in self.source_dict
@@ -533,10 +541,17 @@ class JaxResultsData(AbstractResultsData):
         buffer_full = buffer_index >= self.buffer_length
         half = (self.buffer_length + 1) // 2  # static: surviving-sample count
 
+        last = self.buffer_length - 1
+        dropped = last % 2 == 1  # static: whether t[::2] leaves out the newest row
+
         def _compact(operand):
             t, outs = operand
             new_t = jnp.full_like(t, jnp.inf).at[:half].set(t[::2])
             new_outs = {k: v.at[:half].set(v[::2]) for k, v in outs.items()}
+            if dropped:
+                # The newest row stays the last one, in the next free slot.
+                new_t = new_t.at[half].set(t[last])
+                new_outs = {k: v.at[half].set(outs[k][last]) for k, v in new_outs.items()}
             return new_t, new_outs
 
         if self.vmapped:

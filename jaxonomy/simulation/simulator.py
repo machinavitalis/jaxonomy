@@ -1689,10 +1689,10 @@ def simulate(
             f"jaxonomy.simulate: the recording buffer ({buf_str}) filled; "
             f"the trajectory was recorded at reduced resolution "
             f"({n_kept} of {_total_steps} samples, keeping every "
-            f"{_final_stride}th). The recorded time-series still starts at "
-            f"t0 and covers the whole trajectory (the head is no longer "
-            f"dropped; the last kept sample may precede tf by up to "
-            f"{_final_stride} steps). Set SimulatorOptions(buffer_length="
+            f"{_final_stride}th, and the run's last). The recorded "
+            f"time-series starts at t0 and ends at the run's last sample, "
+            f"at its end time; results.record_stride is "
+            f"{_final_stride}. Set SimulatorOptions(buffer_length="
             f"{max(int(_total_steps or 0) + 1, 4000)}) or larger to capture "
             f"every sample, loosen rtol/atol, or reduce the number of "
             f"recorded signals.",
@@ -1932,6 +1932,7 @@ def simulate(
         step_sizes=step_sizes,
         units=recorded_signal_units(options.recorded_signals) if outputs is not None else None,
         timings=clock.finish(),
+        record_stride=_final_stride,
     )
 
 

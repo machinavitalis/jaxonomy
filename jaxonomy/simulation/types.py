@@ -268,10 +268,12 @@ class SimulatorOptions:
     # as ``rtol`` / ``atol`` tighten. A tight-tolerance Dopri5 run can therefore
     # record far more samples than the major-step-derived auto size and fill
     # the buffer. On overflow (T-138) the buffer compacts by uniform
-    # decimation — every-other sample, doubling the keep-stride as needed — so
-    # ``results.time`` always starts at t0 and spans the whole trajectory, at
-    # reduced resolution; a loud ``UserWarning`` reports the kept fraction and
-    # recommends a concrete larger ``buffer_length``. To capture every sample:
+    # decimation — every-other sample, doubling the keep-stride as needed — and
+    # keeps the run's last sample as its last row, so ``results.time`` starts
+    # at t0 and ends at the run's end time, at reduced resolution in between;
+    # ``results.record_stride`` gives the stride, and a loud ``UserWarning``
+    # reports the kept fraction and recommends a concrete larger
+    # ``buffer_length``. To capture every sample:
     # set ``buffer_length`` explicitly for long fine-grained recordings, loosen
     # the tolerances, or use the fixed-step ``ode_solver_method="rk4"`` (whose
     # sample count is predictable from ``max_minor_step_size``). Set a small
@@ -923,6 +925,12 @@ class SimulationResults(NamedTuple):
     # context whose shapes or dtypes changed), False when it reused one.
     # ``None`` for results made otherwise.
     compiled: Optional[bool] = None
+
+    # The recording's stride: 1 when every accepted step is a row; N > 1 when
+    # the recording buffer filled and was decimated, every Nth sample kept and
+    # the run's last one after them, at its end time. ``None`` for results
+    # made otherwise (under a transform, or by hand).
+    record_stride: Optional[int] = None
 
     def time_for(self, signal: str):
         """Return the time vector associated with ``signal``.
