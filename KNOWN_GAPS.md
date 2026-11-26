@@ -710,7 +710,8 @@ Each entry has the same shape:
   (`test/units/test_units_on_results_and_parameters.py`)
 - **What doesn't**: other blocks (LTI systems, PIDs, transfer functions,
   lookup tables, MuJoCo, custom blocks) pass no unit unless their ports
-  declare one; a model document carries declared port and parameter units
+  declare one; a model document carries declared port and parameter units,
+  a group's Inport and Outport theirs
   (`test/serialization/test_units_in_a_model_document.py`) except the
   parameters of blocks whose document parameters are not their own (PIDs,
   transfer functions, plants, rate transitions); an exported FMU's

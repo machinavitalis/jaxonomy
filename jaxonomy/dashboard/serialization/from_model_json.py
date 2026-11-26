@@ -259,6 +259,15 @@ def _apply_units(block, block_spec) -> None:
         for spec, port in zip(specs or [], ports):
             if getattr(spec, "units", None):
                 port.units = parse_unit(spec.units)
+    if block_spec.type in ("core.Inport", "core.Outport"):
+        # The node shows one port (an Inport's output, an Outport's input),
+        # and the block is the identity: its unit is the other port's too,
+        # where the group exports it.
+        shown, other = block.output_ports, block.input_ports
+        if block_spec.type == "core.Outport":
+            shown, other = other, shown
+        if shown and other and shown[0].units is not None and other[0].units is None:
+            other[0].units = shown[0].units
     names = {v: k for k, v in _PARAM_NAME_MAP.get(type(block).__name__, {}).items()}
     declared = {
         **getattr(block, "static_parameters", {}),

@@ -809,17 +809,29 @@ def _jaxonomy_to_model_links(diagram: JaxonomyDiagram, nodes: dict) -> list[Link
     return links
 
 
-def _make_inport(name: str, uuid: str) -> Node:
+def _ioport_entry(name: str, units: str | None) -> dict:
+    entry = {"name": name, "kind": "static", "parameters": {}}
+    if units is not None:
+        entry["units"] = units
+    return entry
+
+
+def _ioport_units(node: IOPort, shown: int) -> str | None:
+    """An Inport's or Outport's unit, on the port its node shows (an
+    Inport's output, ``shown=1``; an Outport's input, ``shown=0``) or, if
+    only the other one has it, that one: the block is the identity."""
+    ports = (node.input_ports[0], node.output_ports[0])
+    unit = getattr(ports[shown], "units", None)
+    if unit is None:
+        unit = getattr(ports[1 - shown], "units", None)
+    return _unit_text(unit)
+
+
+def _make_inport(name: str, uuid: str, units: str | None = None) -> Node:
     return Node(
         name=name,
         type="core.Inport",
-        outputs=[
-            {
-                "name": "out_0",
-                "kind": "static",
-                "parameters": {},
-            }
-        ],
+        outputs=[_ioport_entry("out_0", units)],
         parameters={
             "description": Parameter(is_string=True, value=""),
             "port_id": Parameter(value="0"),
@@ -828,17 +840,11 @@ def _make_inport(name: str, uuid: str) -> Node:
     )
 
 
-def _make_outport(name: str, uuid: str) -> Node:
+def _make_outport(name: str, uuid: str, units: str | None = None) -> Node:
     return Node(
         name=name,
         type="core.Outport",
-        inputs=[
-            {
-                "name": "in_0",
-                "kind": "static",
-                "parameters": {},
-            }
-        ],
+        inputs=[_ioport_entry("in_0", units)],
         parameters={
             "description": Parameter(is_string=True, value=""),
             "port_id": Parameter(value="0"),
@@ -928,7 +934,9 @@ def _jaxonomy_to_model_diagram(
     for node, idx in diagram.exported_input_ports:
         if isinstance(node, IOPort):
             nodes[node] = _make_inport(
-                node.name, node.ui_id or _derive_uuid(*path, node.name)
+                node.name,
+                node.ui_id or _derive_uuid(*path, node.name),
+                _ioport_units(node, shown=1),
             )
             ioports.append(nodes[node])
         else:
@@ -942,7 +950,9 @@ def _jaxonomy_to_model_diagram(
     for node, idx in diagram.exported_output_ports:
         if isinstance(node, IOPort):
             nodes[node] = _make_outport(
-                node.name, node.ui_id or _derive_uuid(*path, node.name)
+                node.name,
+                node.ui_id or _derive_uuid(*path, node.name),
+                _ioport_units(node, shown=0),
             )
             ioports.append(nodes[node])
         else:

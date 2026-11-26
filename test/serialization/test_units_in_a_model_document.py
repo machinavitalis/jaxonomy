@@ -10,6 +10,7 @@ before, byte for byte.
 """
 
 import json
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -20,6 +21,7 @@ from jaxonomy.dashboard.serialization.to_model_json import convert
 from jaxonomy.framework import LeafSystem
 from jaxonomy.framework.parameter import Parameter
 from jaxonomy.framework.units import parse_unit
+from jaxonomy.library.fmu_export import model_description_xml
 
 pytestmark = pytest.mark.minimal
 
@@ -66,3 +68,51 @@ def test_a_model_without_units_is_written_without_them():
     for node in doc["diagram"]["nodes"]:
         assert all("units" not in p for p in node["inputs"] + node["outputs"])
         assert all("units" not in p for p in node["parameters"].values())
+
+
+def _group(with_units=True):
+    """A group drawn with an Inport and an Outport, each with the unit of
+    the signal it carries."""
+    inner = jaxonomy.DiagramBuilder()
+    force = inner.add(library.IOPort(name="force"))
+    k = inner.add(library.Gain(0.5, name="k"))
+    position = inner.add(library.IOPort(name="position"))
+    inner.connect(force.output_ports[0], k.input_ports[0])
+    inner.connect(k.output_ports[0], position.input_ports[0])
+    if with_units:
+        force.output_ports[0].units = parse_unit("N")
+        position.input_ports[0].units = parse_unit("m")
+    inner.export_input(force.input_ports[0], "force")
+    inner.export_output(position.output_ports[0], "position")
+    outer = jaxonomy.DiagramBuilder()
+    outer.add(inner.build(name="plant"))
+    return outer.build(name="root")
+
+
+def _port_nodes(doc):
+    group = next(iter(doc["submodels"]["diagrams"].values()))
+    return {n["name"]: n for n in group["nodes"] if n["type"] in ("core.Inport", "core.Outport")}
+
+
+@LOADERS
+def test_a_groups_inport_and_outport_carry_their_units(loader):
+    doc = _dumps(_group())
+    nodes = _port_nodes(json.loads(doc))
+    # on the one port each node shows: the Inport's output, the Outport's input
+    assert nodes["force"]["outputs"][0]["units"] == "N"
+    assert nodes["position"]["inputs"][0]["units"] == "m"
+    plant = loader(json.loads(doc)).diagram["plant"]
+    # an Inport or Outport is the identity: its unit is on both its ports,
+    # so the group's exported ports carry it
+    for name, unit in (("force", "N"), ("position", "m")):
+        io = plant[name]
+        assert io.input_ports[0].units == parse_unit(unit) == io.output_ports[0].units
+    xml = ET.fromstring(model_description_xml(plant, model_name="plant"))
+    reals = {sv.get("name"): sv.find("Real") for sv in xml.iter("ScalarVariable")}
+    assert reals["force"].get("unit") == "N" and reals["position"].get("unit") == "m"
+    assert _dumps(loader(json.loads(doc)).diagram) == doc
+
+
+def test_a_group_without_units_is_written_without_them():
+    for node in _port_nodes(json.loads(_dumps(_group(with_units=False)))).values():
+        assert all("units" not in p for p in node["inputs"] + node["outputs"])
