@@ -715,8 +715,8 @@ Each entry has the same shape:
   (`test/serialization/test_units_in_a_model_document.py`) except the
   parameters of blocks whose document parameters are not their own (PIDs,
   transfer functions, plants, rate transitions); an exported FMU's
-  `modelDescription.xml` carries its ports' units
-  (`test/library/test_fmu_export_units.py`), an imported FMU's ports carry
+  `modelDescription.xml`, written or built, carries its ports' units and
+  its Constant inputs' (`test/library/test_fmu_export_units.py`), an imported FMU's ports carry
   none; acausal sensor outputs carry none; an undeclared `Gain`
   off a feedback loop is taken as a pure number; `BatchSimulationResults`
   has no units; units set by hand after a diagram's first `simulate` need

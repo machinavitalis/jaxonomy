@@ -88,6 +88,7 @@ import contextlib
 import logging as _logging
 import os
 from typing import Callable, Iterable
+from xml.etree.ElementTree import Element, SubElement
 
 # Lazy: pythonfmu is only needed when actually running inside an FMU.
 # Import at class-definition time is fine because the slave script is
@@ -103,6 +104,8 @@ from pythonfmu import (
 )
 
 import numpy as np
+
+from .fmu_export import _port_unit, _unit_name
 
 
 class JaxonomyDiagramSlave(Fmi2Slave):
@@ -201,6 +204,9 @@ class JaxonomyDiagramSlave(Fmi2Slave):
         # and writes keep a Boolean a bool and an Integer an int
         # instead of collapsing everything onto float.
         self._value_types: dict[str, type] = {}
+        # FMI variable name -> its unit's name, for each Real with one;
+        # written into the modelDescription by ``to_xml``.
+        self._units: dict[str, str] = {}
         self._output_specs: list[tuple[object, tuple[int, ...]]] = []
         # T-025c: FMI-variable-name-keyed maps from Constant blocks to
         # context locations. Scalars map to ``(system_id, parameter)``;
@@ -237,12 +243,13 @@ class JaxonomyDiagramSlave(Fmi2Slave):
                 )
 
         for port in self._diagram.output_ports:
+            unit = _port_unit(self._diagram, port, "out")
             for varname, idx, dtype in _expand_port(port):
                 # Outputs default to initial=calculated; FMI forbids
                 # passing a start= value alongside that, so register
                 # without one.
                 self._register_variable(
-                    varname, None, Fmi2Causality.output, dtype=dtype
+                    varname, None, Fmi2Causality.output, dtype=dtype, unit=unit
                 )
                 self._values[varname] = self._value_types[varname](0)
                 self._output_specs.append((port, idx))
@@ -261,6 +268,14 @@ class JaxonomyDiagramSlave(Fmi2Slave):
 
         if self.EXPOSE_STRINGS:
             self._register_string_params(existing_names)
+
+    def to_xml(self, model_options: dict[str, str] | None = None) -> Element:
+        """pythonfmu's modelDescription, with each Real's unit named on
+        its ``Real`` and defined in ``UnitDefinitions``."""
+        root = super().to_xml({} if model_options is None else model_options)
+        if self._units:
+            _name_units(root, self._units)
+        return root
 
     def _register_string_params(self, existing_names: set[str]):
         """Register EXPOSE_STRINGS entries as FMI ``String`` parameters.
@@ -294,7 +309,7 @@ class JaxonomyDiagramSlave(Fmi2Slave):
             existing_names.add(name)
 
     def _register_variable(
-        self, name: str, start, causality, variability=None, dtype=None
+        self, name: str, start, causality, variability=None, dtype=None, unit=None
     ):
         """Register one FMI scalar variable with a closure-based
         getter/setter that targets ``self._values[name]``.
@@ -303,6 +318,7 @@ class JaxonomyDiagramSlave(Fmi2Slave):
         become ``Boolean``, integer ports ``Integer``, everything else
         ``Real``. ``start`` may be ``None`` (omits the start attribute,
         required when ``initial=calculated``, the default for outputs).
+        A Real's ``unit`` (its name) is written by :meth:`to_xml`.
 
         FMI 2.0 §2.2.7 allows ``continuous`` variability only for Real,
         so a non-Real variable that would otherwise inherit the default
@@ -325,6 +341,8 @@ class JaxonomyDiagramSlave(Fmi2Slave):
             variability = Fmi2Variability.discrete
         if variability is not None:
             kwargs["variability"] = variability
+        if unit is not None and vclass is Real:
+            self._units[name] = unit
         self.register_variable(vclass(name, **kwargs))
 
     def _register_constant_input(self, leaf, existing_names: set[str]) -> bool:
@@ -338,6 +356,7 @@ class JaxonomyDiagramSlave(Fmi2Slave):
         if not block_name:
             return False
         value = np.asarray(self._ctx[leaf.system_id].parameters["value"])
+        unit = _unit_name(getattr(leaf.output_ports[0], "units", None))
         all_registered = True
         if value.ndim == 0:
             entries = [(block_name, ())]
@@ -353,7 +372,7 @@ class JaxonomyDiagramSlave(Fmi2Slave):
                 continue
             initial = value[idx] if idx else value[()]
             self._register_variable(
-                varname, initial, Fmi2Causality.input, dtype=value.dtype
+                varname, initial, Fmi2Causality.input, dtype=value.dtype, unit=unit
             )
             self._values[varname] = self._value_types[varname](initial)
             if idx:
@@ -666,12 +685,30 @@ def _wrap_exported_inputs(diagram):
         name = port.name or f"port_{getattr(port, 'index', 0)}"
         default = getattr(port, "default_value", None)
         value = np.asarray(default, dtype=float) if default is not None else 0.0
-        constant = bld.add(Constant(value, name=name))
+        unit = _port_unit(diagram, port, "in")
+        constant = bld.add(Constant(value, name=name, units=unit))
         bld.connect(constant.output_ports[0], port)
         injected.append(constant)
     for port in output_ports:
         bld.export_output(port, name=port.name)
     return bld.build(), injected
+
+
+def _name_units(root: Element, units: dict[str, str]) -> None:
+    """Name each variable's unit on its ``Real`` and define the units in
+    ``UnitDefinitions``, which FMI 2.0 places after ``CoSimulation`` and
+    before ``ModelVariables``."""
+    for variable in root.iter("ScalarVariable"):
+        real = variable.find("Real")
+        unit = units.get(variable.get("name"))
+        if real is not None and unit is not None:
+            real.set("unit", unit)
+    definitions = Element("UnitDefinitions")
+    for name in sorted(set(units.values())):
+        SubElement(definitions, "Unit", {"name": name})
+    children = list(root)
+    kinds = [i for i, child in enumerate(children) if child.tag in ("ModelExchange", "CoSimulation")]
+    root.insert(kinds[-1] + 1 if kinds else 0, definitions)
 
 
 def _iter_constants(diagram) -> Iterable[object]:

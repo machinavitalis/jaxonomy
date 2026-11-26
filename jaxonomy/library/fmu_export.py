@@ -345,21 +345,27 @@ def _flatten_port_name_shape(port):
     return flat
 
 
-def _port_unit(diagram, port, direction):
-    """The unit a diagram port carries, its own or the block port's it
-    exports, as text (``parse_unit``'s name), or None."""
-    unit = getattr(port, "units", None)
-    if unit is None:
-        mapping = diagram._input_port_map if direction == "in" else diagram._output_port_map
-        for (system, index), exported in mapping.items():
-            if exported == port.index:
-                inner = (system.input_ports if direction == "in" else system.output_ports)[index]
-                unit = getattr(inner, "units", None)
-                if unit is not None:
-                    break
+def _unit_name(unit):
+    """A unit as text (``parse_unit``'s name), or None."""
     if unit is None:
         return None
     return unit if isinstance(unit, str) else (unit.name or repr(unit)[len("Unit("):-1])
+
+
+def _port_unit(diagram, port, direction):
+    """The unit a diagram port carries, its own or that of the port it
+    exports (through nested diagrams), as text (``parse_unit``'s name), or
+    None."""
+    unit = getattr(port, "units", None)
+    if unit is None:
+        name = "_input_port_map" if direction == "in" else "_output_port_map"
+        for (system, index), exported in (getattr(diagram, name, None) or {}).items():
+            if exported == port.index:
+                inner = (system.input_ports if direction == "in" else system.output_ports)[index]
+                unit = _port_unit(system, inner, direction)
+                if unit is not None:
+                    break
+    return _unit_name(unit)
 
 
 def model_description_xml(
