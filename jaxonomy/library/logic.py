@@ -56,6 +56,27 @@ __all__ = [
 ]
 
 
+def _read_between_samples(port: OutputPort) -> bool:
+    """Whether an output is read between samples: by an ODE, or by a
+    continuous-time signal derived from it that no block reads (it is
+    recorded or exported). A sample-and-hold port stops the search."""
+    stack, seen = [port.tracker], set()
+    while stack:
+        tracker = stack.pop()
+        if id(tracker) in seen:
+            continue
+        seen.add(id(tracker))
+        if tracker.ticket == DependencyTicket.xcdot:
+            return True
+        source = tracker.cache_source
+        if isinstance(source, OutputPort):
+            if source.event is not None:  # sample-and-hold
+                continue
+            if not tracker.subscribers:
+                return True
+        stack.extend(tracker.subscribers)
+    return False
+
 
 class Comparator(LeafSystem):
     """Compare two signals using typical relational operators.
@@ -154,25 +175,7 @@ class Comparator(LeafSystem):
         return inputs[0] - inputs[1]
 
     def _read_between_samples(self):
-        """Whether the comparison is read between samples: by an ODE, or by a
-        continuous-time signal derived from it that no block reads (it is
-        recorded or exported). A sample-and-hold port stops the search."""
-        stack, seen = [self.output_ports[0].tracker], set()
-        while stack:
-            tracker = stack.pop()
-            if id(tracker) in seen:
-                continue
-            seen.add(id(tracker))
-            if tracker.ticket == DependencyTicket.xcdot:
-                return True
-            source = tracker.cache_source
-            if isinstance(source, OutputPort):
-                if source.event is not None:  # sample-and-hold
-                    continue
-                if not tracker.subscribers:
-                    return True
-            stack.extend(tracker.subscribers)
-        return False
+        return _read_between_samples(self.output_ports[0])
 
     def initialize_static_data(self, context):
         # The event the class promises, at every change of the output, when

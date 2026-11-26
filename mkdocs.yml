@@ -116,6 +116,9 @@ plugins:
         API reference:
           - framework.md: DiagramBuilder, LeafSystem, ports, Context, dependency tickets.
           - library.md: The standard block library.
+          - expression.md: >-
+              The expression block: a formula over a block's inputs and
+              parameters, its grammar, gradients and events.
           - simulation.md: simulate, solvers, SimulatorOptions, results handling.
           - optimization.md: Training and optimization helpers.
           - analysis.md: Linearization, frequency response, influence graphs.
@@ -140,6 +143,7 @@ nav:
   - API Reference:
       - framework.md
       - library.md
+      - expression.md
       - simulation.md
       - optimization.md
       - analysis.md

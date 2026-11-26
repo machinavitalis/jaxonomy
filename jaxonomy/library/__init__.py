@@ -142,6 +142,7 @@ from .custom import (
     CustomJaxBlock,
     CustomPythonBlock,
 )
+from .expression import Expression, ExpressionError
 from .wrappers import (
     ode_block,
     feedthrough_block,
@@ -501,6 +502,8 @@ __all__ = [
     "DerivativeDiscrete",
     "DiscreteInitializer",
     "DotProduct",
+    "Expression",
+    "ExpressionError",
     "DiscreteClock",
     "DiscreteGust",
     "DrydenTurbulence",

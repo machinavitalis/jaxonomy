@@ -469,25 +469,52 @@ Each entry has the same shape:
 - **Workaround**: record on a grid at least as fine as the chart's
   shortest dwell
 
+### Expression block — one formula, a fixed grammar
+
+- **Area**: `jaxonomy.library.Expression`
+- **Status**: partial
+- **What works**: one formula over the block's inputs and named
+  parameters: numbers, names, `+ - * / **`, comparisons, `and` / `or` /
+  `not`, a conditional expression and 17 math functions, parsed with `ast`
+  and evaluated by walking the checked tree, never compiled or run; a
+  vector input element by element; `jit`, `vmap` and `grad`; a zero-crossing
+  event at each comparison when the output is read between samples, the
+  switching instant located to 1e-9; anything outside the grammar refused
+  when the block is built, naming the node and its column; both loaders
+  (`test/library/test_expression.py`,
+  `test/serialization/test_expression_kind.py`)
+- **What doesn't**: one output, and no state: no statements, local
+  variables, loops, indexing, time `t` or persistent values (a
+  `CustomJaxBlock` or a `StateMachine` holds those, and the strict loader
+  refuses the first); no units on the formula's values (the output port
+  carries none); both branches of a conditional are computed, so a branch
+  that is not finite where it is not selected makes the gradient NaN
+  there; `==` and `!=` are exact, without a `Comparator`'s tolerance; the
+  kinks of `abs`, `min` and `max` are not events, and a number read as true
+  or false is located by the residual's sign change, as `!=` is
+- **Workaround**: a `Comparator` with `atol` / `rtol` for a toleranced
+  equality; `TruthTable` for a table written as rows
+
 ### JSON model documents — what does not round-trip or load strictly
 
 - **Area**: `jaxonomy.dashboard.serialization` (`to_model_json.convert`,
   `from_model_json.load_model`, `from_model_json.load_model_strict`)
 - **Status**: partial
 - **What works**: the exporter and the loader share one block-kind
-  registry, and 160 of the 166 registered kinds round-trip through
+  registry, and 161 of the 167 registered kinds round-trip through
   export and load with their class and parameter values
   (`test/serialization/test_registry_conformance.py` lists the rest with
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 151 kinds (a `StateMachine` whose guards and
+  deterministic; the strict loader accepts 152 kinds (a `StateMachine` whose guards and
   actions fit the literal-only grammar among them) and refuses the 15
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`), and builds kinds its caller
   supplies in code (`kinds=`) from literal parameters; an acausal component
   written as data (`acausal.Component`) loads on both paths, its equations
-  read by a literal-only grammar (DEC-036)
+  read by a literal-only grammar (DEC-036), and a `core.Expression` node
+  loads on both paths, its formula read by the block's own grammar
 - **What doesn't**:
   - an `acausal.Component` has acausal ports only (no causal input or
     output ports, no fluid ports); its equations name only its own

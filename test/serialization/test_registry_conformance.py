@@ -663,6 +663,12 @@ FACTORIES = _single_kinds({
         )
     ),
     "core.Exponent": (lambda: library.Exponent(base="exp", name="blk")),
+    "core.Expression": (
+        lambda: library.Expression(
+            "k * a if a > b else max(a, b) - sqrt(abs(b))",
+            input_names=("a", "b"), parameters={"k": 2.5}, name="blk",
+        )
+    ),
     "core.ExtendedKalmanFilter": (
         lambda: _pendulum_filter(
             library.ExtendedKalmanFilter, discretization_method="zoh"

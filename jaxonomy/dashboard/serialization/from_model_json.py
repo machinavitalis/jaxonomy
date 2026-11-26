@@ -41,7 +41,7 @@ from jaxonomy.framework.error import (
 )
 from jaxonomy.framework.parameter import resolve_parameters
 from jaxonomy.lazy_loader import LazyLoader
-from jaxonomy.library import ReferenceSubdiagram
+from jaxonomy.library import ExpressionError, ReferenceSubdiagram
 from jaxonomy.simulation import ResultsMode, ResultsOptions, SimulatorOptions
 
 from . import block_interface, model_json
@@ -260,6 +260,12 @@ def load_model_strict(
       names, ``der()`` and a few functions); anything else is refused naming
       the equation, its line and column. The permissive loader reads the
       kind the same way, never evaluating it.
+    - a ``core.Expression`` node loads when its formula is inside the
+      grammar of ``jaxonomy.library.expression`` (numbers, the block's
+      input and parameter names, arithmetic, comparisons, ``and`` / ``or``
+      / ``not``, a conditional expression and a fixed list of math
+      functions); anything else is refused naming the node, then the
+      syntax and its column. Both loaders read it so, never evaluating it.
     - a node carrying a ``file_path``, ``class_name``, ``source_code``,
       ``init_script``, ``user_statements`` or ``finalize_script`` field is
       refused whatever its kind.
@@ -1385,6 +1391,30 @@ def make_subdiagram(
                         **common_kwargs,
                         **parameters,
                     )
+                elif block_spec.type == block_interface.EXPRESSION_KIND:
+                    # The formula is read by the block's own grammar on both
+                    # paths, never evaluated; a refusal names the node, then
+                    # the syntax and its column.
+                    try:
+                        block = block_fcn(
+                            block_spec=block_spec,
+                            discrete_interval=global_discrete_interval,
+                            **common_kwargs,
+                            **parameters,
+                        )
+                    except ExpressionError as error:
+                        message = (
+                            f"block {'.'.join(block_name_path)!r} "
+                            f"({block_spec.type}): {error.message}"
+                        )
+                        fields = dict(
+                            name_path=block_name_path,
+                            ui_id_path=block_ui_id_path,
+                            parameter_name=error.parameter_name,
+                        )
+                        if strict:
+                            raise StrictLoadError(message, **fields) from None
+                        raise BlockParameterError(message=message, **fields) from None
                 else:
                     block = block_fcn(
                         block_spec=block_spec,

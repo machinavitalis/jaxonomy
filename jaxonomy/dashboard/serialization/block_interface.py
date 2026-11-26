@@ -1317,6 +1317,31 @@ def TruthTableBlock(block_spec: model_json.Node, rows, default_output, **kwargs)
     )
 
 
+EXPRESSION_KIND = "core.Expression"
+
+
+@_loads(library.Expression)
+def ExpressionBlock(
+    block_spec: model_json.Node,
+    expression="",
+    discrete_interval=None,
+    name=None,
+    ui_id=None,
+    **parameters,
+):
+    """A core.Expression node: its formula is a string parameter, read by the
+    block's own grammar and never evaluated, so both loaders read it the same
+    way. The node's other parameters are the formula's, and its input ports
+    the formula's inputs, in order."""
+    return library.Expression(
+        expression,
+        input_names=[port.name for port in block_spec.inputs],
+        parameters=parameters,
+        name=name,
+        ui_id=ui_id,
+    )
+
+
 # A component written as data, and its node's parameters: each a string
 # holding a JSON list, which the loader hands over unevaluated (DEC-036).
 ACAUSAL_COMPONENT_KIND = "acausal.Component"
@@ -1546,6 +1571,7 @@ _fcn_map = MappingProxyType(
         "core.EdgeDetection": _wrap_discrete(library.EdgeDetection),
         "core.EnabledSubsystem": _wrap_container(library.EnabledSubsystem),
         "core.Exponent": _wrap(library.Exponent),
+        "core.Expression": ExpressionBlock,
         "core.Fault": _wrap(library.Fault),
         "core.FilterDiscrete": FilterDiscreteBlock,
         "core.Gain": _wrap(library.Gain),
