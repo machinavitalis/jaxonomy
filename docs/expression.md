@@ -61,7 +61,9 @@ parameter, a call to any other function (`eval`, `open`, `__import__`), a
 keyword argument, a string or `True`/`False` literal, the operators
 `% // @ << >> | ^ & ~`, `is` and `in`, more than 1000 characters, nesting deeper
 than 32 levels, non-ASCII text, and a part made of numbers only whose value is
-not finite (`log(0)`). An input or parameter name is a letter followed by
+not finite (`log(0)`). Another language's operators, `&&`, `||`, `!`, `?` and
+`~=`, are refused at their own column with what a formula writes instead:
+`and`, `or`, `not`, `a if condition else b`, `!=`. An input or parameter name is a letter followed by
 letters, digits or `_`; Python's keywords, the function names and the block's
 own keywords are refused as names.
 

@@ -225,6 +225,12 @@ _REFUSED = {
     "y = u": ("Assign", 1, 1, "a statement"),
     "u\n+ v": ("Expr", 2, 1, "a statement"),
     "u +": ("SyntaxError", 1, 4, "not valid syntax"),
+    # another language's operators, named at their own column with what a formula writes instead
+    "3 if u > 0.5 && v > 0.5 else 0": ("operator", 1, 14, "write and"),
+    "u || v": ("operator", 1, 3, "write or"),
+    "!u": ("operator", 1, 1, "write not"),
+    "u ? 1 : 0": ("operator", 1, 3, "write a if condition else b"),
+    "u ~= v": ("operator", 1, 3, "write !="),
     "sin": ("Name", 1, 1, "'sin' is a function"),
     "u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u ** u": (
         "BinOp", 1, 1, "nested more than",

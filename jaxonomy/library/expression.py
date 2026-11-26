@@ -33,7 +33,9 @@ parameter, a function not in :data:`FUNCTIONS`, a keyword argument, a string or
 true/false literal, an operator outside the list, an expression longer than
 :data:`MAX_SOURCE_LENGTH` characters or nested deeper than :data:`MAX_DEPTH`,
 non-ASCII text, and a part made of numbers only whose value is not a finite
-number (``log(0)``).
+number (``log(0)``). Another language's operators (``&&``, ``||``, ``!``,
+``?``, ``~=``) are refused at their own column, saying what a formula writes
+instead (``and``, ``or``, ``not``, ``a if c else b``, ``!=``).
 
 A comparison, and a number read as true or false, is a place where the output
 can jump. As a :class:`~jaxonomy.library.Comparator` does, the block declares a
@@ -46,10 +48,12 @@ from __future__ import annotations
 
 import ast
 import bisect
+import io
 import keyword
 import math
 import operator
 import re
+import tokenize
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -452,6 +456,35 @@ def _position(source: str):
     return at
 
 
+# Another language's operators, which Python does not parse, each with what a formula writes instead.
+_STRAY = {
+    "&&": "'&&' is not an operator of a formula: write and",
+    "||": "'||' is not an operator of a formula: write or",
+    "!": "'!' is not an operator of a formula: write not",
+    "?": "'?' is not an operator of a formula: write a if condition else b",
+    "~=": "'~=' is not an operator of a formula: write !=",
+}
+
+
+def _stray_operator(source: str) -> tuple[int, int, str] | None:
+    """The first of another language's operators in a formula that does not
+    parse, as ``(line, column, reason)``, so the refusal is at it rather than
+    where Python's parser gave up."""
+    try:
+        tokens = [t for t in tokenize.generate_tokens(io.StringIO(source).readline) if t.type in (tokenize.OP, tokenize.ERRORTOKEN)]
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    for k, token in enumerate(tokens):
+        after = tokens[k + 1] if k + 1 < len(tokens) else None
+        joined = after is not None and after.start == (token.end[0], token.end[1])
+        pair = token.string + after.string if joined else None
+        if pair in ("&&", "||", "~="):
+            return token.start[0], token.start[1] + 1, _STRAY[pair]
+        if token.string in ("!", "?"):
+            return token.start[0], token.start[1] + 1, _STRAY[token.string]
+    return None
+
+
 def _parse(source: Any, inputs: Sequence[str], params: Sequence[str], system=None):
     """The checked expression's evaluator and relations; raises
     :class:`ExpressionError` naming the offending node, line and column."""
@@ -471,6 +504,9 @@ def _parse(source: Any, inputs: Sequence[str], params: Sequence[str], system=Non
     try:
         tree = ast.parse(source, mode="eval").body
     except SyntaxError:
+        stray = _stray_operator(source)
+        if stray is not None:
+            refuse("operator", *stray)
         # The statement form tells an import or an assignment from a typo, and
         # puts a syntax error at its column.
         try:
