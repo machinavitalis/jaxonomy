@@ -8,7 +8,10 @@ import copy
 import dataclasses
 import json
 import math
+import os
+import sys
 import traceback
+import warnings
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
@@ -100,6 +103,48 @@ class StrictLoadError(JaxonomyError):
     The message names the offending node (by name path) or field, so a service
     can relay it to the author of the document.
     """
+
+
+# Kinds whose inputs were once unnamed and took the default names ``in_0``,
+# ``in_1``, ... A document that still writes those names loads with the
+# block's names and a DeprecationWarning until the release given here
+# (DEC-037).
+_OLD_INPUT_NAMES_UNTIL = {"core.PIDController2DOF": "3.8.0"}
+
+
+def _input_port_names(block_spec, block, name_path) -> list[str]:
+    """The names the document gives the block's inputs, an old default name read as the block's own."""
+    names = [port.name for port in block_spec.inputs]
+    until = _OLD_INPUT_NAMES_UNTIL.get(block_spec.type)
+    if until is None:
+        return names
+    renamed = []
+    for k, (name, port) in enumerate(zip(names, block.input_ports)):
+        if name == f"in_{k}" and port.name != name:
+            names[k] = port.name
+            renamed.append(f"'{name}' is now '{port.name}'")
+    if renamed:
+        warnings.warn(
+            f"{'.'.join(name_path)} ({block_spec.type}): the document writes the "
+            f"block's old input names; {', '.join(renamed)}. The old names load "
+            f"until jaxonomy {until}; save the document again to write the new ones.",
+            DeprecationWarning,
+            stacklevel=_caller_stacklevel(),
+        )
+    return names
+
+
+def _caller_stacklevel() -> int:
+    """The ``stacklevel`` of the first frame outside jaxonomy, for the function calling ``warnings.warn``.
+
+    The default filters show a DeprecationWarning only when it is attributed to
+    the caller's code, so the warning is attributed to whoever called the loader.
+    """
+    root = os.path.dirname(os.path.abspath(jaxonomy.__file__)) + os.sep
+    frame, level = sys._getframe(1), 1
+    while frame is not None and os.path.abspath(frame.f_code.co_filename).startswith(root):
+        frame, level = frame.f_back, level + 1
+    return level
 
 
 def loads_model(
@@ -1557,7 +1602,7 @@ def make_subdiagram(
                     )
 
                 if block_spec.inputs and not is_phealf_block:
-                    input_port_names = [port.name for port in block_spec.inputs]
+                    input_port_names = _input_port_names(block_spec, block, block_name_path)
                     for port_name, port in zip(input_port_names, block.input_ports):
                         port.name = port_name
 

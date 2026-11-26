@@ -23,6 +23,47 @@ format.
 
 <!-- Newest first. When adding, insert above existing entries. -->
 
+## DEC-037: A renamed port's old name loads with a DeprecationWarning for two minor releases
+
+**Status**: Accepted
+
+### Context
+
+`PIDController2DOF`'s inputs took the default names `in_0`, `in_1`, ...
+through 3.5.0; they are now named as its documentation names them (`r`,
+`y`, `b`, `c`, `kp`, `ki`, `kd`, `kff`, `u_ext`, `mode_flag`, those its
+flags declare). The loaders name a block's ports from the document's port
+list, so a document saved before the rename would put the old names back
+on the block, with no word, and a lookup by the new name would fail.
+
+### Decision
+
+The rename ships in the next release (3.6.0). In both loaders, a node of
+a kind in `from_model_json._OLD_INPUT_NAMES_UNTIL` whose document writes
+an input's old default name `in_<k>` gets the block's own name for it, and
+one `DeprecationWarning` per node names the node and each old and new
+name, attributed to the loader's caller so the default filters show it.
+The exporter writes the new names. The old names load through 3.7.x; the
+shim is removed in 3.8.0, two minor releases after the rename, and a
+document with the old names is then refused, naming the new ones. A later
+port rename takes the same path: its kind is added to the table with the
+release that removes it.
+
+### Rationale
+
+- NumPy (NEP 23) and SciPy keep a deprecated name working, with a
+  `DeprecationWarning`, for at least two minor releases before removing
+  it; a saved document deserves the same notice as code.
+- Reading the old name as the block's own keeps the document's links (by
+  index) and its meaning; only the names change.
+
+### Alternatives considered
+
+- A schema migration (`migrations.py`): rejected, a migration runs
+  silently and by schema version, while these documents carry the current
+  version; the warning is the point.
+- Keeping the document's names: rejected, that is the silent failure.
+
 ## DEC-036: An acausal component written as data has its equations read through a grammar
 
 **Status**: Accepted
