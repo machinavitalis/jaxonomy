@@ -13,7 +13,8 @@ formula can say no more than the grammar allows.
 
 The grammar, in full:
 
-* a **number**: an ``int`` or ``float`` literal, finite and of at most 63 bits;
+* a **number**: an ``int`` or ``float`` literal, finite and of at most 63 bits,
+  read as a float;
 * a **name**: one of the block's inputs or parameters;
 * **arithmetic**: ``+`` and ``-`` of one operand, ``+ - * /`` and ``**`` between
   two;
@@ -294,7 +295,9 @@ class _Builder:
         if type(value) is int:
             if abs(value) > _MAX_INT:
                 raise _Refused(node, "Constant", f"the integer {value} does not fit in 63 bits")
-            return value
+            # A float, as every value the formula computes is (Simulink's Fcn computes in doubles): a power of numbers
+            # only overflows at once and is refused, where Python's exact integer power would never end (9**9**9).
+            return float(value)
         if type(value) is float:
             if not math.isfinite(value):
                 raise _Refused(node, "Constant", "a float literal that is not finite is not allowed")

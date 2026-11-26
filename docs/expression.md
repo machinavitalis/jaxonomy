@@ -40,7 +40,7 @@ print(results.outputs["y"][-1])   # 10.0 to 1e-6, -2.5 + 5 * 2.5
 
 | Allowed | Written |
 |---|---|
-| numbers | `int` and `float` literals, finite, at most 63 bits |
+| numbers | `int` and `float` literals, finite, at most 63 bits, read as floats |
 | names | the block's inputs (`input_names`) and parameters (`parameters`) |
 | arithmetic | `-u`, `+u`, `a + b`, `a - b`, `a * b`, `a / b`, `a ** b` |
 | comparisons | `<  <=  >  >=  ==  !=`, chained as in Python (`0 < u < 1`); `==` and `!=` are exact |
@@ -61,7 +61,8 @@ parameter, a call to any other function (`eval`, `open`, `__import__`), a
 keyword argument, a string or `True`/`False` literal, the operators
 `% // @ << >> | ^ & ~`, `is` and `in`, more than 1000 characters, nesting deeper
 than 32 levels, non-ASCII text, and a part made of numbers only whose value is
-not finite (`log(0)`). Another language's operators, `&&`, `||`, `!`, `?` and
+not finite (`log(0)`, `9**9**9`: a part made of numbers only is computed in
+floating point, so a tower of powers overflows at once). Another language's operators, `&&`, `||`, `!`, `?` and
 `~=`, are refused at their own column with what a formula writes instead:
 `and`, `or`, `not`, `a if condition else b`, `!=`. An input or parameter name is a letter followed by
 letters, digits or `_`; Python's keywords, the function names and the block's

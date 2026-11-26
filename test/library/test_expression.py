@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import time
 
 import jax
 import jax.numpy as jnp
@@ -262,6 +263,27 @@ def test_a_refusal_names_the_node_and_its_column(text):
     message = str(error)
     assert "'code'" in message and f"column {column}" in message and node in message, message
     assert error.parameter_name == "expression"
+
+
+@pytest.mark.timeout(20)
+@pytest.mark.parametrize(
+    "text, column",
+    [("9**9**9", 1), ("2**10**10", 1), ("u ** (9**9**9)", 7), ("999999999**999999", 1)],
+)
+def test_a_power_tower_is_refused_at_once_at_its_node(text, column):
+    """A constant part is computed in floating point: a tower overflows at once and is refused as not finite, where
+    Python's exact integer power would have taken forever."""
+    started = time.perf_counter()
+    with pytest.raises(ExpressionError) as exc:
+        Expression(text, input_names=("u",), name="code")
+    assert time.perf_counter() - started < 5.0
+    assert (exc.value.node, exc.value.column) == ("BinOp", column), str(exc.value)
+    assert "is not a finite number" in exc.value.reason
+
+
+def test_a_power_whose_value_fits_is_built():
+    _, ctx, sources, block = _wired("u ** 9**9 + 2 ** 10", {"u": 0.0})
+    assert float(_output(ctx, sources, block, u=1.0)) == 1.0 + 1024.0
 
 
 def test_a_long_expression_is_refused_before_it_is_parsed():
