@@ -16,7 +16,7 @@ distinguishing two flavours:
 * ``"feedback-through-discrete"`` — the cycle's edge set includes a
   block with a sample-and-hold output (a periodic event with finite
   period). The text / markdown renderers explain that the simulator
-  handles this fine.
+  handles this fine, and give the order with that output as a source.
 * ``"algebraic"`` — no discrete-state break in the loop. The
   renderers warn explicitly that the simulator will raise
   :class:`AlgebraicLoopError`.
@@ -125,7 +125,9 @@ class TestFeedbackThroughDiscrete:
         d = _build_pid_closed_loop()
         out = rate_summary(d, format="json")
         payload = json.loads(out)
-        assert payload["execution_order"] is None
+        # Ordered with the PID's held output as a source, as the simulator reads it.
+        order = payload["execution_order"]
+        assert [n for n in order if n != "ref"] == ["pid", "sat", "plant", "err"]
         assert payload["cycle_kind"] == "feedback-through-discrete"
         assert "pid" in payload["cycle_discrete_blocks"]
 

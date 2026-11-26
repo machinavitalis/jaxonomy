@@ -1204,6 +1204,22 @@ def infer_block_priority(system: "SystemBase") -> int | None:
     return raw
 
 
+def _leaf_wires(diagram: "Diagram") -> list[tuple[object, object, int]]:
+    """``(source id, destination id, destination input index)`` per wire between two leaves."""
+    leaf_ids = {leaf.system_id for leaf in diagram.leaf_systems}
+    wires = []
+    cmap = getattr(diagram, "connection_map", None) or {}
+    for in_locator, out_locator in cmap.items():
+        dst_sys, dst_index = in_locator
+        src_sys, _ = out_locator
+        if dst_sys.system_id not in leaf_ids or src_sys.system_id not in leaf_ids:
+            continue
+        if src_sys.system_id == dst_sys.system_id:
+            continue
+        wires.append((src_sys.system_id, dst_sys.system_id, dst_index))
+    return wires
+
+
 def _build_leaf_dependency_graph(
     diagram: "Diagram",
 ) -> dict[object, set[object]]:
@@ -1217,22 +1233,108 @@ def _build_leaf_dependency_graph(
     input-port wire from B → A always forces A to run after B, even
     when A's user-declared priority is lower than B's.
     """
-    leaf_ids = {leaf.system_id for leaf in diagram.leaf_systems}
     graph: dict[object, set[object]] = {
         leaf.system_id: set() for leaf in diagram.leaf_systems
     }
-    cmap = getattr(diagram, "connection_map", None) or {}
-    for in_locator, out_locator in cmap.items():
-        dst_sys, _ = in_locator
-        src_sys, _ = out_locator
-        if dst_sys.system_id not in leaf_ids:
-            continue
-        if src_sys.system_id not in leaf_ids:
-            continue
-        if src_sys.system_id == dst_sys.system_id:
-            continue
-        graph[dst_sys.system_id].add(src_sys.system_id)
+    for src, dst, _ in _leaf_wires(diagram):
+        graph[dst].add(src)
     return graph
+
+
+def _loops(graph: Mapping[object, set[object]]) -> dict[object, int]:
+    """The strongly connected components of ``graph`` of two nodes or more, as ``{node: component}``.
+
+    ``graph[a]`` holds the nodes ``a`` depends on. Iterative Tarjan.
+    """
+    index: dict[object, int] = {}
+    low: dict[object, int] = {}
+    on_stack: set[object] = set()
+    stack: list[object] = []
+    component: dict[object, int] = {}
+    count = 0
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(graph.get(root, ())))]
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            node, edges = work[-1]
+            for nxt in edges:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = len(index)
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(graph.get(nxt, ()))))
+                    break
+                if nxt in on_stack:
+                    low[node] = min(low[node], index[nxt])
+            else:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[node])
+                if low[node] == index[node]:
+                    members = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        members.append(member)
+                        if member == node:
+                            break
+                    if len(members) > 1:
+                        for member in members:
+                            component[member] = count
+                        count += 1
+    return component
+
+
+def _fed_through_inputs(leaf: "LeafSystem") -> set[int] | None:
+    """The input indices of ``leaf`` that feed an output directly; None when unknown (read as all)."""
+    try:
+        if leaf.dependency_graph is None:
+            leaf.context_factory.create_node_context()
+        return {u for u, _ in leaf.get_feedthrough()}
+    except Exception:  # noqa: BLE001 - a leaf whose feedthrough cannot be read is taken to feed through
+        return None
+
+
+def _order_with_states_as_sources(
+    diagram: "Diagram",
+) -> tuple[list["LeafSystem"] | None, list["LeafSystem"], list[str]]:
+    """The leaves' order, the leaves whose state breaks a loop of wires, and the leaves on a loop left.
+
+    A wire is an edge "source before destination". When the wires make a
+    loop, the wires of the loop into an input with no direct feedthrough
+    (an integrator's, a discrete block's with a held output) are dropped,
+    as the simulator reads that block's outputs from its state. The order
+    is None when a loop remains (an algebraic loop), and the third item
+    names that loop's leaves.
+    """
+    leaves_by_id: dict[object, "LeafSystem"] = {
+        leaf.system_id: leaf for leaf in diagram.leaf_systems
+    }
+    graph = _build_leaf_dependency_graph(diagram)
+    order = _kahn_order(leaves_by_id, graph)
+    if order is not None:
+        return order, [], []
+
+    component = _loops(graph)
+    fed: dict[object, set[int] | None] = {}
+    breakers: set[object] = set()
+    graph = {sid: set() for sid in leaves_by_id}
+    for src, dst, index in _leaf_wires(diagram):
+        if src in component and component.get(dst) == component[src]:
+            if dst not in fed:
+                fed[dst] = _fed_through_inputs(leaves_by_id[dst])
+            if fed[dst] is not None and index not in fed[dst]:
+                breakers.add(dst)
+                continue
+        graph[dst].add(src)
+    order = _kahn_order(leaves_by_id, graph)
+    if order is None:
+        return None, [], sorted(leaves_by_id[sid].name for sid in _loops(graph))
+    return order, sorted((leaves_by_id[sid] for sid in breakers), key=lambda leaf: leaf.name), []
 
 
 def executed_order(diagram: "Diagram") -> list["LeafSystem"]:
@@ -1270,7 +1372,11 @@ def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
     Read-only inspection helper for T-105-followup-tasking-priority.
     The order is built by Kahn's algorithm over the leaf-dependency
     graph (every connected wire B → A imposes "B before A"), with a
-    deterministic tiebreaker among the currently-ready set:
+    deterministic tiebreaker among the currently-ready set. Where the
+    wires make a loop, the states are sources, as in the simulator: a
+    wire of the loop into an input of A with no direct feedthrough (an
+    integrator's, a discrete block's whose output is held) imposes
+    nothing, since A's outputs are read from its state. The tiebreaker:
 
       1. **Rate-group key.**  Discrete leaves first (smallest period
          wins), then continuous, then constant, then inherited.  This
@@ -1288,27 +1394,39 @@ def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
     Topological edges always win.  If B's output feeds A's input,
     A appears after B in the returned list regardless of priorities.
 
-    The function is purely advisory: it does not mutate the diagram
-    and the simulator does not (yet) consult it.  The order the
-    simulator updates the discrete blocks in at a tick is
-    :func:`executed_order`.
+    The function is purely advisory: it changes nothing the diagram
+    computes (a loop's blocks get the dependency graph their feedthrough
+    is read from, as ``create_context`` gives them) and the simulator
+    does not (yet) consult it.  The order the simulator updates the
+    discrete blocks in at a tick is :func:`executed_order`.
 
     Raises:
         DependencyCycleError: if the leaf-connection graph contains a
-            cycle (an algebraic loop in the input-port wiring).  The
-            existing :func:`detect_rate_mismatches` /
+            cycle that no state breaks (an algebraic loop in the
+            input-port wiring).  The existing
+            :func:`detect_rate_mismatches` /
             :func:`assert_no_rate_mismatches` pipeline does not
             normally flag such cycles, so this is the first place a
             user would see them.
     """
-    leaves_by_id: dict[object, "LeafSystem"] = {
-        leaf.system_id: leaf for leaf in diagram.leaf_systems
-    }
+    order, _, on_loop = _order_with_states_as_sources(diagram)
+    if order is None:
+        # Lazy import to keep module-level imports cycle-free.
+        from ..framework.discrete_dependencies import DependencyCycleError
+        raise DependencyCycleError(
+            "compute_execution_order: leaf-connection graph has a cycle "
+            f"that no state breaks; unsortable leaves: {on_loop}"
+        )
+    return order
+
+
+def _kahn_order(
+    leaves_by_id: Mapping[object, "LeafSystem"],
+    graph: Mapping[object, set[object]],
+) -> list["LeafSystem"] | None:
+    """Kahn's algorithm over ``graph`` with the documented tiebreak; None on a cycle."""
     if not leaves_by_id:
         return []
-
-    graph = _build_leaf_dependency_graph(diagram)
-
     # Reverse adjacency for Kahn.
     reverse: dict[object, set[object]] = {sid: set() for sid in leaves_by_id}
     for sid, deps in graph.items():
@@ -1352,19 +1470,7 @@ def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
                 ready.append(nxt)
         ready.sort(key=_sort_key)
 
-    if len(out) != len(leaves_by_id):
-        # Lazy import to keep module-level imports cycle-free.
-        from ..framework.discrete_dependencies import DependencyCycleError
-        missing = [
-            leaves_by_id[sid].name
-            for sid in leaves_by_id
-            if leaves_by_id[sid] not in out
-        ]
-        raise DependencyCycleError(
-            "compute_execution_order: leaf-connection graph has a cycle; "
-            f"unsortable leaves: {sorted(missing)}"
-        )
-    return out
+    return out if len(out) == len(leaves_by_id) else None
 
 
 # ---------------------------------------------------------------------
@@ -1393,9 +1499,14 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
       collected with ``on_mismatch="collect"`` so callers never see a
       warning or exception from a diagnostic helper.
     * ``execution_order``: list of leaf names from
-      :func:`compute_execution_order`, or ``None`` if the graph has a
-      cycle (we degrade gracefully — a cycle should not poison the rest
-      of the report).
+      :func:`compute_execution_order` (a loop a state breaks is ordered
+      with the states as sources), or ``None`` if a loop no state breaks
+      is left (we degrade gracefully — a cycle should not poison the
+      rest of the report).
+    * ``cycle_kind``: ``None`` (no loop of wires),
+      ``"feedback-through-discrete"``, ``"feedback-through-state"`` or
+      ``"algebraic"``; ``cycle_state_blocks`` the blocks whose state
+      breaks a loop, and ``cycle_discrete_blocks`` the discrete ones.
     """
     groups_payload: list[dict] = []
     for st, leaves in iter_rate_groups(diagram):
@@ -1425,39 +1536,39 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
         for mm in mismatches
     ]
 
-    # T-105-followup-print-schedule-feedback-cycle: when execution-
-    # order computation hits a cycle, distinguish a *real* algebraic
-    # loop (which the simulator will reject as ``AlgebraicLoopError``)
-    # from a feedback path closed through discrete state (which the
-    # simulator runs fine because the discrete sample-and-hold breaks
-    # the loop). Report the cycle-flavour in a new ``cycle_kind`` slot
-    # consumed by the text / markdown / json renderers.
+    # T-105-followup-print-schedule-feedback-cycle: a loop of wires is
+    # ordered with the states as sources, as the simulator evaluates it.
+    # ``cycle_kind`` says what closes the diagram's loops:
+    # "feedback-through-discrete" when every block whose state breaks one
+    # is discrete (a sample-and-hold output), "feedback-through-state"
+    # when one is not (an integrator), and "algebraic" when a loop is left
+    # that no state breaks (the simulator rejects it with
+    # ``AlgebraicLoopError``); there is then no order.
     order = None
     cycle_kind = None
     cycle_blocks: list[str] | None = None
+    state_blocks: list[str] | None = None
     try:
-        order = [leaf.name for leaf in compute_execution_order(diagram)]
-    except Exception:
-        # T-105-followup-print-schedule-feedback-cycle: classify the
-        # cycle. First make sure every leaf has had its
-        # ``initialize()`` hook run so blocks whose periodic events
-        # are registered there (PIDDiscrete, Decimator, UnitDelay,
-        # ZeroOrderHold) are visible to the periodic-event probe. The
-        # call is wrapped in try/except so an unbuildable diagram
-        # falls back to the pre-init check; consumers that already
-        # call ``print_schedule`` get a no-op on the second init since
-        # the first was already done at the print_schedule entry point.
+        ordered, breakers, _ = _order_with_states_as_sources(diagram)
+    except Exception:  # noqa: BLE001 - a diagram the order cannot read has none
+        ordered, breakers = None, None
+    if ordered is not None:
+        order = [leaf.name for leaf in ordered]
+    if breakers or (ordered is None and breakers is not None):
+        # Run every leaf's ``initialize()`` first, so a block whose
+        # periodic event is registered there (PIDDiscrete, Decimator,
+        # UnitDelay, ZeroOrderHold) is seen as discrete. An unbuildable
+        # diagram (an algebraic loop) falls back to the pre-init check.
         try:
             diagram.create_context()
         except Exception:  # noqa: BLE001
             pass
-
-        # Do any of the leaves carry a sample-and-hold output (i.e. a
-        # periodic event with a finite positive period)? If yes, the
-        # cycle is closed through discrete state and the simulator
-        # runs fine. If no, the cycle is purely algebraic.
-        discrete_leaves = [
-            leaf for leaf in diagram.leaf_systems
+    if ordered is None and breakers is not None:
+        cycle_kind = "algebraic"
+    elif breakers:
+        state_blocks = [leaf.name for leaf in breakers]
+        cycle_blocks = [
+            leaf.name for leaf in breakers
             if any(
                 ev.period is not None
                 and math.isfinite(ev.period)
@@ -1465,12 +1576,10 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
                 for ev in _collect_periodic_event_data(leaf)
             )
         ]
-        if discrete_leaves:
-            cycle_kind = "feedback-through-discrete"
-            cycle_blocks = sorted(leaf.name for leaf in discrete_leaves)
-        else:
-            cycle_kind = "algebraic"
-            cycle_blocks = None
+        cycle_kind = (
+            "feedback-through-discrete" if len(cycle_blocks) == len(state_blocks)
+            else "feedback-through-state"
+        )
 
     try:
         update_order = [leaf.name for leaf in executed_order(diagram)]
@@ -1484,6 +1593,7 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
         "update_order": update_order,
         "cycle_kind": cycle_kind,
         "cycle_discrete_blocks": cycle_blocks,
+        "cycle_state_blocks": state_blocks,
     }
 
 
@@ -1518,20 +1628,21 @@ def _render_rate_summary_text(payload: dict) -> str:
 
     lines.append("  execution order:")
     order = payload["execution_order"]
+    ck = payload.get("cycle_kind")
+    if ck == "feedback-through-discrete":
+        blocks = ", ".join(payload.get("cycle_discrete_blocks") or [])
+        lines.append(
+            f"    <feedback cycle through discrete state in [{blocks}]: "
+            "the held output breaks the loop, and the order reads it as a source>"
+        )
+    elif ck == "feedback-through-state":
+        blocks = ", ".join(payload.get("cycle_state_blocks") or [])
+        lines.append(
+            f"    <feedback through the state of [{blocks}]: no algebraic "
+            "loop; the order reads each state as a source>"
+        )
     if order is None:
-        # T-105-followup-print-schedule-feedback-cycle: render a
-        # specific message for feedback-through-discrete vs algebraic.
-        ck = payload.get("cycle_kind")
-        cb = payload.get("cycle_discrete_blocks") or []
-        if ck == "feedback-through-discrete":
-            blk_list = ", ".join(cb) if cb else "<none>"
-            lines.append(
-                f"    <feedback cycle through discrete state in "
-                f"[{blk_list}] — the simulator runs this fine because "
-                "the sample-and-hold output breaks the loop; "
-                "topological execution order is not well-defined>"
-            )
-        elif ck == "algebraic":
+        if ck == "algebraic":
             lines.append(
                 "    <algebraic cycle detected — the simulator will "
                 "raise AlgebraicLoopError; insert a UnitDelay or other "
@@ -1593,19 +1704,23 @@ def _render_rate_summary_markdown(payload: dict) -> str:
     lines.append("## Execution Order")
     lines.append("")
     order = payload["execution_order"]
+    ck = payload.get("cycle_kind")
+    if ck == "feedback-through-discrete":
+        blocks = ", ".join(f"`{b}`" for b in payload.get("cycle_discrete_blocks") or [])
+        lines.append(
+            f"_feedback cycle through discrete state in {blocks}: the held "
+            "output breaks the loop, and the order reads it as a source._"
+        )
+        lines.append("")
+    elif ck == "feedback-through-state":
+        blocks = ", ".join(f"`{b}`" for b in payload.get("cycle_state_blocks") or [])
+        lines.append(
+            f"_feedback through the state of {blocks}: no algebraic loop; "
+            "the order reads each state as a source._"
+        )
+        lines.append("")
     if order is None:
-        # T-105-followup-print-schedule-feedback-cycle.
-        ck = payload.get("cycle_kind")
-        cb = payload.get("cycle_discrete_blocks") or []
-        if ck == "feedback-through-discrete":
-            blk_list = ", ".join(f"`{b}`" for b in cb) if cb else "_none_"
-            lines.append(
-                f"_feedback cycle through discrete state in "
-                f"{blk_list} — the simulator runs this fine because "
-                "the sample-and-hold output breaks the loop; "
-                "topological execution order is not well-defined._"
-            )
-        elif ck == "algebraic":
+        if ck == "algebraic":
             lines.append(
                 "_algebraic cycle detected — the simulator will raise "
                 "`AlgebraicLoopError`; insert a `UnitDelay` or other "
