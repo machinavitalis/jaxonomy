@@ -585,7 +585,9 @@ class Expression(LeafSystem):
     node, its line and column.
 
     The output is a feedthrough of every input, computed element by element
-    (inputs and parameters broadcast as arrays do), and is traceable: it works
+    (inputs and parameters broadcast as arrays do), a real number (an integer
+    or true/false result is given as a float, as Simulink's Fcn gives a
+    double; a float input keeps its precision), and is traceable: it works
     under ``jit``, ``vmap`` and ``grad``. A comparison passes no gradient; a
     conditional passes the gradient of the branch it selects. Both branches are
     computed, so a branch that is not finite where it is not selected
@@ -650,7 +652,9 @@ class Expression(LeafSystem):
         names = self.input_names
 
         def _compute_output(_time, _state, *inputs, **parameters):
-            return npa.asarray(evaluate(_environment(names, inputs, parameters)))
+            value = npa.asarray(evaluate(_environment(names, inputs, parameters)))
+            # A real number, as Simulink's Fcn gives a double: an integer or true/false result feeds an integrator.
+            return value if npa.issubdtype(value.dtype, npa.floating) else value.astype(float)
 
         self.configure_output_port(
             self._output_port_idx,

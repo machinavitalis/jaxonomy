@@ -92,6 +92,18 @@ def test_the_truth_table_holds_under_jit(expression):
     assert got == [float(v) for v in _TABLE[expression]]
 
 
+@pytest.mark.parametrize("expression", ["5 if u > 2.5 else -1", "u > 0.5 and u < 2", "2 * 3", "u"])
+def test_the_output_is_a_real_number(expression):
+    """As Simulink's Fcn gives a double: an integer or true/false result is given as a float, so it feeds an
+    integrator; a float input keeps its precision."""
+    _, ctx, sources, block = _wired(expression, {"u": 1.0})
+    y = _output(ctx, sources, block, u=jnp.float64(3.0))
+    assert jnp.issubdtype(y.dtype, jnp.floating), y.dtype
+    _, ctx32, sources32, block32 = _wired("u * 2", {"u": 1.0})
+    y32 = _output(ctx32, sources32, block32, u=jnp.float32(3.0))
+    assert y32.dtype == jnp.float32
+
+
 def test_functions_and_arithmetic_match_numpy():
     expression = "k * u ** 2 - sqrt(abs(u)) / 2 + atan2(u, k) + max(u, 0) * min(u, k) + log10(k) * exp(-u)"
     _, ctx, sources, block = _wired(expression, {"u": 0.0}, parameters={"k": 3.0})

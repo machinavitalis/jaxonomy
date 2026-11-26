@@ -71,6 +71,9 @@ own keywords are refused as names.
 
 - **Element by element.** Inputs and parameters broadcast as arrays do, so a
   vector input gives a vector output of the same shape.
+- **A real number.** An integer or true/false result is given as a float, as
+  Simulink's Fcn gives a double, so `5 if u > 2.5 else -1` or `a and b` feeds
+  an integrator; a float input keeps its precision.
 - **Traceable.** The output works under `jax.jit`, `jax.vmap` and `jax.grad`.
   The parameters are dynamic: they are tuned or differentiated without
   rebuilding the block. A comparison passes no gradient; a conditional passes
