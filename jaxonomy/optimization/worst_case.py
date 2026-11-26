@@ -133,6 +133,37 @@ def _stand_in(requirement):
     return (lambda run: sign * smooth(run)), text
 
 
+def _check_delays(diagram, context, names, box):
+    """Check on the host every ``TransportDelay`` delay the search's runs read, at its largest.
+
+    A delay in the box is checked at the box's top, any other at the context's
+    value: one past its buffer is refused here, before the search, with the
+    block's own error. The blocks checked are the ones whose runs then trace no
+    host callback (``SimulatorOptions.checked_delays``), so the search's programs are kept by a
+    compilation cache. Returns their system ids.
+    """
+    from jaxonomy.simulation.batch import resolve_parameter_path
+
+    boxed = {}
+    for name in names:
+        owner, param = resolve_parameter_path(diagram, name)
+        if param == "delay_seconds" and hasattr(owner, "check_delay_in_run"):
+            boxed[owner.system_id] = max(float(box[name][0]), float(box[name][1]))
+    checked = []
+    for leaf in getattr(diagram, "leaf_systems", None) or [diagram]:
+        check = getattr(leaf, "check_delay_in_run", None)
+        if check is None:
+            continue
+        value = boxed.get(leaf.system_id, context[leaf.system_id].parameters["delay_seconds"])
+        try:
+            value = float(value)
+        except (TypeError, ValueError):  # a traced context the caller gave: its runs check it themselves
+            continue
+        check(value)
+        checked.append(leaf.system_id)
+    return tuple(checked)
+
+
 def worst_case_search(
     requirement,
     box: Mapping[str, tuple],
@@ -207,16 +238,22 @@ def worst_case_search(
         from jaxonomy.simulation.trajectory import make_trajectory_recorder
 
         sim_opts = options if options is not None else SimulatorOptions(enable_autodiff=True)
-        sim_opts = dataclasses.replace(sim_opts, enable_autodiff=True)
         # The context first: a diagram's events are known once it has one.
         base = diagram.create_context() if context is None else context
+        # Every delay its runs read checked here, at its largest: the runs then trace no host callback for them, an
+        # option that keys their programs apart from any run's that checks its delays itself.
+        checked = _check_delays(diagram, base, names, box)
+        sim_opts = dataclasses.replace(sim_opts, enable_autodiff=True, checked_delays=checked)
         record = make_trajectory_recorder(
             diagram, recorded_signals, t_span, record_interval, sim_opts
         )
         smooth_fn, stand_in = _stand_in(requirement)
 
-        def evaluate(u):
-            run = record(_pure_patch_context(base, to_params(u)))
+        # The context is the programs' argument, not a constant in them: its parameters are inputs, so another version
+        # of the same model (its gains changed by a commit) runs the same programs, loaded from a compilation cache
+        # rather than compiled again.
+        def evaluate(u, ctx):
+            run = record(_pure_patch_context(ctx, to_params(u)))
             if is_req:
                 true = -requirement.margin(requirement.value(run))
                 grad_obj = -requirement.constraint(run) if smooth_fn is None else smooth_fn(run)
@@ -226,21 +263,22 @@ def worst_case_search(
             return grad_obj, true
     else:
         stand_in = None
+        base = None
         if is_req:
             raise TypeError(
                 "a Requirement scores a run: pass the diagram (and t_span, "
                 "recorded_signals, record_interval), or a callable of the parameters"
             )
 
-        def evaluate(u):
+        def evaluate(u, ctx):
             v = requirement(to_params(u))
             return v, v
 
-    value_and_grad = jax.jit(jax.value_and_grad(lambda u: evaluate(u)[0]))
+    value_and_grad = jax.jit(jax.value_and_grad(lambda u, ctx: evaluate(u, ctx)[0]))
     both = jax.jit(evaluate)
 
     def score(u):
-        return float(both(jnp.asarray(u))[1])
+        return float(both(jnp.asarray(u), base)[1])
 
     # 1. Space-filling start in the unit cube.
     from jaxonomy.uq import Uniform, latin_hypercube_sample, quasi_monte_carlo
@@ -255,7 +293,7 @@ def worst_case_search(
     U = np.stack([np.asarray(s[k], dtype=float) for k in names], axis=1)
     Z = llo + (lhi - llo) * U
     V = np.where(logs, np.exp(Z), Z)
-    start_values = np.asarray(jax.vmap(lambda u: both(u)[1])(jnp.asarray(U)), dtype=float)
+    start_values = np.asarray(jax.vmap(lambda u: both(u, base)[1])(jnp.asarray(U)), dtype=float)
     sims, grads = len(U), 0
 
     # 2. Projected, normalised gradient ascent from the worst starts, each
@@ -267,7 +305,7 @@ def worst_case_search(
         path = [f]
         alpha = 0.25
         for _ in range(int(steps)):
-            _, g = value_and_grad(jnp.asarray(u))
+            _, g = value_and_grad(jnp.asarray(u), base)
             grads += 1
             sims += 1
             g = np.asarray(g, dtype=float)

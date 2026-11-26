@@ -859,14 +859,16 @@ def estimate_max_major_steps(
 
 
 def check_run_delays(
-    system: SystemBase, context: ContextBase, concrete_only: bool = False
+    system: SystemBase, context: ContextBase, concrete_only: bool = False, checked: tuple = ()
 ) -> None:
     """Check each delay a run reads from its context against its buffer.
 
     A ``TransportDelay``'s buffer is sized when the block is initialized; a
     delay set in a context, or traced, is checked here, where a run reads it
     (``TransportDelay.check_delay_in_run``). ``concrete_only`` leaves a traced
-    delay to the run's own check.
+    delay to the run's own check; ``checked`` names the blocks whose traced
+    delays the caller checked on the host (``SimulatorOptions.checked_delays``),
+    left unchecked here so the run carries no host callback for them.
     """
     leaves = getattr(system, "leaf_systems", None)
     for leaf in leaves if leaves is not None else [system]:
@@ -874,7 +876,7 @@ def check_run_delays(
         if check is None:
             continue
         delay = context[leaf.system_id].parameters["delay_seconds"]
-        if concrete_only and isinstance(delay, jax.core.Tracer):
+        if isinstance(delay, jax.core.Tracer) and (concrete_only or leaf.system_id in checked):
             continue
         check(delay)
 
@@ -2157,6 +2159,7 @@ class Simulator:
         # Should the simulation be run with autodiff enabled?  This will override
         # the `advance_to` method with a custom autodiff rule.
         self.enable_autodiff = options.enable_autodiff
+        self.checked_delays = tuple(options.checked_delays or ())
         # Set when the simulation runs under jax.vmap (see simulate()): the
         # major- and minor-step loops then use _recording_while_loop.
         self.batched = False
@@ -2577,7 +2580,7 @@ class Simulator:
     def initialize(self, context: ContextBase) -> SimulatorState:
         """Perform initial setup for the simulation."""
         logger.debug("Initializing simulator")
-        check_run_delays(self.system, context)
+        check_run_delays(self.system, context, checked=self.checked_delays)
         # context.state.pprint(logger.debug)
 
         # Initial simulation time as integer (picoseconds)

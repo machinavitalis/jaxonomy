@@ -143,3 +143,41 @@ def test_a_gradient_in_a_delay_within_the_buffer_is_unchanged():
     _, end = _integrated_delay(0.5)
     # dx(1)/d(delay) = -(1 - delay) = -0.8.
     assert abs(float(jax.jacfwd(end)(0.2)) + 0.8) < 1e-3
+
+
+def test_a_traced_delay_its_caller_checked_traces_no_host_callback():
+    # A traced delay is checked by the run through a host callback, and JAX never keeps a program with one in its
+    # persistent compilation cache. A caller that checked the delay on the host names it in the options: the run
+    # carries no callback and is the same run, and a run without the option still checks the delay itself.
+    import jax
+
+    def end(checked):
+        # Its own diagram for each transformation, as the tests above build one each.
+        diagram, _ = _integrated_delay(0.05)
+        d, x = diagram["delay"], diagram["x"]
+        ids = (d.system_id,) if checked else ()
+
+        def run(value):
+            ctx = _with_context_delay(diagram, value)
+            res = jaxonomy.simulate(diagram, ctx, (0.0, 1.0), options=jaxonomy.SimulatorOptions(checked_delays=ids))
+            return res.context[x.system_id].continuous_state
+
+        return run
+
+    assert "debug_callback" in str(jax.make_jaxpr(end(False))(0.03))
+    assert "debug_callback" not in str(jax.make_jaxpr(end(True))(0.03))
+    assert float(jax.jit(end(True))(0.03)) == float(jax.jit(end(False))(0.03))
+    with pytest.raises(Exception, match=r"delay_seconds=0\.5.*history_length=51"):
+        jax.block_until_ready(jax.jit(end(False))(0.5))
+
+
+def test_a_search_over_a_delay_past_its_buffer_is_refused_before_it_runs():
+    from jaxonomy.optimization import worst_case_search
+
+    diagram, d = _delayed_ramp(0.05, history_length=6)  # reaches back 0.05 s
+    with pytest.raises(BlockParameterError, match=r"delay_seconds=0\.08"):
+        worst_case_search(
+            lambda run: run.outputs["y"][-1], {"delay.delay_seconds": (0.01, 0.08)},
+            diagram=diagram, t_span=(0.0, 1.0), recorded_signals={"y": d.output_ports[0]},
+            record_interval=0.01, n_starts=4, n_refine=1, steps=2,
+        )

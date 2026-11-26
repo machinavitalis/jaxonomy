@@ -656,6 +656,16 @@ class SimulatorOptions:
     # fields ``None``; it is not part of the run's ``config_hash``.
     provenance_git: bool = True
 
+    # The system ids of ``TransportDelay`` blocks whose delays the caller has
+    # checked on the host, at their largest (``worst_case_search`` checks a
+    # delay in its box at the box's top). A traced delay is otherwise checked
+    # by the run through a host callback, and JAX never keeps a program with a
+    # host callback in its persistent compilation cache: every such program is
+    # compiled again in every process. A delay named here is not checked again
+    # by the run, so name only delays checked; the option keys the program
+    # apart from every run that checks its delays itself.
+    checked_delays: tuple = ()
+
     # T-012a: opt-in higher-order interpolant for ``SimulationResults.query``.
     # When ``False`` (default) ``query`` uses ``jnp.interp`` linear
     # interpolation — preserves legacy behaviour exactly.  When ``True`` the
