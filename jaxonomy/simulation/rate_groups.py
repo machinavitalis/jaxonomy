@@ -1204,20 +1204,113 @@ def infer_block_priority(system: "SystemBase") -> int | None:
     return raw
 
 
+def _is_diagram(system) -> bool:
+    return hasattr(system, "_inv_output_port_map") and hasattr(system, "nodes")
+
+
+def _leaf_output(system, index: int):
+    """The leaf output port an output port is: a sub-diagram's, followed to the leaf it exports."""
+    while _is_diagram(system):
+        system, index = system._inv_output_port_map[index]
+    return system, index
+
+
+def _leaf_inputs(system, index: int) -> list:
+    """The leaf input ports an input port feeds: a sub-diagram's, followed to every leaf it exports."""
+    if not _is_diagram(system):
+        return [(system, index)]
+    out = []
+    for (inner, inner_index), exported in system._input_port_map.items():
+        if exported == index:
+            out.extend(_leaf_inputs(inner, inner_index))
+    return out
+
+
+def _tree_wires(diagram: "Diagram") -> list[tuple[object, int, object, int]]:
+    """``(source leaf, output index, destination leaf, input index)`` per wire of the whole tree, each
+    end followed through the sub-diagrams' ports to a leaf."""
+    wires = []
+    pending = [diagram]
+    while pending:
+        d = pending.pop()
+        for (dst_sys, dst_index), (src_sys, src_index) in (getattr(d, "connection_map", None) or {}).items():
+            src, j = _leaf_output(src_sys, src_index)
+            for dst, i in _leaf_inputs(dst_sys, dst_index):
+                wires.append((src, j, dst, i))
+        pending.extend(n for n in getattr(d, "nodes", ()) if _is_diagram(n))
+    return wires
+
+
 def _leaf_wires(diagram: "Diagram") -> list[tuple[object, object, int]]:
-    """``(source id, destination id, destination input index)`` per wire between two leaves."""
+    """``(source id, destination id, destination input index)`` per wire between two leaves of the tree."""
     leaf_ids = {leaf.system_id for leaf in diagram.leaf_systems}
     wires = []
-    cmap = getattr(diagram, "connection_map", None) or {}
-    for in_locator, out_locator in cmap.items():
-        dst_sys, dst_index = in_locator
-        src_sys, _ = out_locator
-        if dst_sys.system_id not in leaf_ids or src_sys.system_id not in leaf_ids:
+    for src, _, dst, index in _tree_wires(diagram):
+        if src.system_id not in leaf_ids or dst.system_id not in leaf_ids:
             continue
-        if src_sys.system_id == dst_sys.system_id:
+        if src.system_id == dst.system_id:
             continue
-        wires.append((src_sys.system_id, dst_sys.system_id, dst_index))
+        wires.append((src.system_id, dst.system_id, index))
     return wires
+
+
+def _port_order(diagram: "Diagram") -> tuple[list[str] | None, list[str]]:
+    """The leaves' ports in an order their values can be computed in, across the whole tree, and the
+    leaves on a loop of ports left (an algebraic loop).
+
+    An input port depends on the output port wired to it; an output port on
+    the inputs of its leaf that feed it directly (``get_feedthrough``). A
+    loop left in that graph is algebraic; the order is then None.
+    """
+    leaves_by_id = {leaf.system_id: leaf for leaf in diagram.leaf_systems}
+    graph: dict[tuple, set[tuple]] = {}
+    for leaf in leaves_by_id.values():
+        for j in range(len(leaf.output_ports)):
+            graph[("out", leaf.system_id, j)] = set()
+        for i in range(len(leaf.input_ports)):
+            graph[("in", leaf.system_id, i)] = set()
+        try:
+            if leaf.dependency_graph is None:
+                leaf.context_factory.create_node_context()
+            pairs = leaf.get_feedthrough()
+        except Exception:  # noqa: BLE001 - a leaf whose feedthrough cannot be read is taken to feed through
+            pairs = [(i, j) for i in range(len(leaf.input_ports)) for j in range(len(leaf.output_ports))]
+        for i, j in pairs:
+            graph[("out", leaf.system_id, j)].add(("in", leaf.system_id, i))
+    for src, j, dst, i in _tree_wires(diagram):
+        if src.system_id in leaves_by_id and dst.system_id in leaves_by_id:
+            graph[("in", dst.system_id, i)].add(("out", src.system_id, j))
+    loops = _loops(graph)
+    if loops:
+        return None, sorted({leaves_by_id[node[1]].name for node in loops})
+    keys = _leaf_sort_keys(leaves_by_id)
+
+    def name(node):
+        kind, sid, k = node
+        leaf = leaves_by_id[sid]
+        ports = leaf.output_ports if kind == "out" else leaf.input_ports
+        port = getattr(ports[k], "name", None) or f"{kind}_{k}"
+        return f"{leaf.name_path_str}.{port}"
+
+    def key(node):
+        return (keys[node[1]], 0 if node[0] == "out" else 1, node[2])
+
+    reverse: dict[tuple, set[tuple]] = {n: set() for n in graph}
+    for n, deps in graph.items():
+        for d in deps:
+            reverse[d].add(n)
+    waiting = {n: len(deps) for n, deps in graph.items()}
+    ready = sorted((n for n, c in waiting.items() if c == 0), key=key)
+    order = []
+    while ready:
+        n = ready.pop(0)
+        order.append(name(n))
+        for m in reverse[n]:
+            waiting[m] -= 1
+            if waiting[m] == 0:
+                ready.append(m)
+        ready.sort(key=key)
+    return order, []
 
 
 def _build_leaf_dependency_graph(
@@ -1409,15 +1502,41 @@ def compute_execution_order(diagram: "Diagram") -> list["LeafSystem"]:
             normally flag such cycles, so this is the first place a
             user would see them.
     """
+    # Lazy import to keep module-level imports cycle-free.
+    from ..framework.discrete_dependencies import DependencyCycleError
+
     order, _, on_loop = _order_with_states_as_sources(diagram)
-    if order is None:
-        # Lazy import to keep module-level imports cycle-free.
-        from ..framework.discrete_dependencies import DependencyCycleError
+    by_port, port_loop = _port_order(diagram)
+    if port_loop or (order is None and by_port is None):
         raise DependencyCycleError(
             "compute_execution_order: leaf-connection graph has a cycle "
-            f"that no state breaks; unsortable leaves: {on_loop}"
+            f"that no state breaks; unsortable leaves: {port_loop or on_loop}"
+        )
+    if order is None:
+        raise DependencyCycleError(
+            f"compute_execution_order: no order of blocks: the loop through {on_loop} closes through an "
+            "output that does not depend on the input the loop comes back into, so it is no algebraic loop; "
+            "rate_summary gives the order over ports (execution_order_ports)"
         )
     return order
+
+
+def _leaf_sort_keys(leaves_by_id: Mapping[object, "LeafSystem"]) -> dict[object, tuple]:
+    """The documented tiebreak of each leaf: rate group, explicit priority, name."""
+    rate_order = {
+        "discrete": 0,
+        "continuous": 1,
+        "event_driven": 2,
+        "constant": 3,
+        "inherited": 4,
+    }
+    keys = {}
+    for sid, leaf in leaves_by_id.items():
+        st = infer_block_sample_time(leaf)
+        p = infer_block_priority(leaf)
+        # Unset priorities sort after explicit ones.
+        keys[sid] = ((rate_order[st.kind], st.period or 0.0), (0, p) if p is not None else (1, 0), leaf.name)
+    return keys
 
 
 def _kahn_order(
@@ -1435,27 +1554,10 @@ def _kahn_order(
 
     in_count = {sid: len(graph.get(sid, ())) for sid in leaves_by_id}
 
-    # Pre-cache rate-group + priority keys so we only resolve each leaf
-    # once even when it bounces in and out of the ready set.
-    rate_key: dict[object, tuple[int, float]] = {}
-    prio_key: dict[object, tuple[int, int]] = {}
-    rate_order = {
-        "discrete": 0,
-        "continuous": 1,
-        "event_driven": 2,
-        "constant": 3,
-        "inherited": 4,
-    }
-    for sid, leaf in leaves_by_id.items():
-        st = infer_block_sample_time(leaf)
-        rate_key[sid] = (rate_order[st.kind], st.period or 0.0)
-        p = infer_block_priority(leaf)
-        # Two-tuple: (0, value) for explicit priorities, (1, 0) for
-        # ``None`` so unset blocks sort *after* explicit ones.
-        prio_key[sid] = (0, p) if p is not None else (1, 0)
+    keys = _leaf_sort_keys(leaves_by_id)
 
     def _sort_key(sid: object) -> tuple:
-        return (rate_key[sid], prio_key[sid], leaves_by_id[sid].name)
+        return keys[sid]
 
     ready = sorted(
         [sid for sid, c in in_count.items() if c == 0], key=_sort_key
@@ -1504,9 +1606,17 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
       is left (we degrade gracefully — a cycle should not poison the
       rest of the report).
     * ``cycle_kind``: ``None`` (no loop of wires),
-      ``"feedback-through-discrete"``, ``"feedback-through-state"`` or
-      ``"algebraic"``; ``cycle_state_blocks`` the blocks whose state
-      breaks a loop, and ``cycle_discrete_blocks`` the discrete ones.
+      ``"feedback-through-discrete"``, ``"feedback-through-state"``,
+      ``"feedback-through-ports"`` or ``"algebraic"``;
+      ``cycle_state_blocks`` the blocks whose state breaks a loop, and
+      ``cycle_discrete_blocks`` the discrete ones. Wires are read across
+      the whole tree, through every sub-diagram's ports.
+    * ``execution_order_ports``: for ``"feedback-through-ports"`` (a loop
+      of blocks closed through an output that does not depend on the
+      input the loop comes back into, so no order of blocks, though the
+      loop check passes), the ports in an order their values can be
+      computed in, as ``block.port``; ``cycle_port_blocks`` the blocks on
+      that loop. ``None`` otherwise.
     """
     groups_payload: list[dict] = []
     for st, leaves in iter_rate_groups(diagram):
@@ -1541,17 +1651,28 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
     # ``cycle_kind`` says what closes the diagram's loops:
     # "feedback-through-discrete" when every block whose state breaks one
     # is discrete (a sample-and-hold output), "feedback-through-state"
-    # when one is not (an integrator), and "algebraic" when a loop is left
-    # that no state breaks (the simulator rejects it with
-    # ``AlgebraicLoopError``); there is then no order.
+    # when one is not (an integrator), "feedback-through-ports" when a loop
+    # of blocks closes through an output that does not depend on the input
+    # the loop comes back into (no block order, but one over ports), and
+    # "algebraic" when a loop of ports is left that no state breaks (the
+    # simulator rejects it with ``AlgebraicLoopError``); there is then no
+    # order. Wires are read across the whole tree, through sub-diagrams.
     order = None
     cycle_kind = None
     cycle_blocks: list[str] | None = None
     state_blocks: list[str] | None = None
+    port_order: list[str] | None = None
+    port_blocks: list[str] | None = None
     try:
-        ordered, breakers, _ = _order_with_states_as_sources(diagram)
+        ordered, breakers, on_loop = _order_with_states_as_sources(diagram)
     except Exception:  # noqa: BLE001 - a diagram the order cannot read has none
-        ordered, breakers = None, None
+        ordered, breakers, on_loop = None, None, []
+    try:
+        by_port, port_loop = _port_order(diagram)
+    except Exception:  # noqa: BLE001 - read as the block order alone
+        by_port, port_loop = None, []
+    if port_loop:
+        ordered = None
     if ordered is not None:
         order = [leaf.name for leaf in ordered]
     if breakers or (ordered is None and breakers is not None):
@@ -1563,7 +1684,10 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
             diagram.create_context()
         except Exception:  # noqa: BLE001
             pass
-    if ordered is None and breakers is not None:
+    if ordered is None and breakers is not None and not port_loop and by_port is not None:
+        cycle_kind = "feedback-through-ports"
+        port_order, port_blocks = by_port, sorted(on_loop)
+    elif ordered is None and breakers is not None:
         cycle_kind = "algebraic"
     elif breakers:
         state_blocks = [leaf.name for leaf in breakers]
@@ -1594,6 +1718,8 @@ def _collect_rate_summary_payload(diagram: "Diagram") -> dict:
         "cycle_kind": cycle_kind,
         "cycle_discrete_blocks": cycle_blocks,
         "cycle_state_blocks": state_blocks,
+        "cycle_port_blocks": port_blocks,
+        "execution_order_ports": port_order,
     }
 
 
@@ -1641,8 +1767,17 @@ def _render_rate_summary_text(payload: dict) -> str:
             f"    <feedback through the state of [{blocks}]: no algebraic "
             "loop; the order reads each state as a source>"
         )
+    elif ck == "feedback-through-ports":
+        blocks = ", ".join(payload.get("cycle_port_blocks") or [])
+        lines.append(
+            f"    <feedback through the ports of [{blocks}]: no algebraic loop; "
+            "no order of blocks, so the order is over ports>"
+        )
+        lines.append("    " + " -> ".join(payload.get("execution_order_ports") or []))
     if order is None:
-        if ck == "algebraic":
+        if ck == "feedback-through-ports":
+            pass
+        elif ck == "algebraic":
             lines.append(
                 "    <algebraic cycle detected — the simulator will "
                 "raise AlgebraicLoopError; insert a UnitDelay or other "
@@ -1719,8 +1854,18 @@ def _render_rate_summary_markdown(payload: dict) -> str:
             "the order reads each state as a source._"
         )
         lines.append("")
+    elif ck == "feedback-through-ports":
+        blocks = ", ".join(f"`{b}`" for b in payload.get("cycle_port_blocks") or [])
+        lines.append(
+            f"_feedback through the ports of {blocks}: no algebraic loop; no order "
+            "of blocks, so the order is over ports._"
+        )
+        lines.append("")
+        lines.append(" -> ".join(f"`{p}`" for p in payload.get("execution_order_ports") or []))
     if order is None:
-        if ck == "algebraic":
+        if ck == "feedback-through-ports":
+            pass
+        elif ck == "algebraic":
             lines.append(
                 "_algebraic cycle detected — the simulator will raise "
                 "`AlgebraicLoopError`; insert a `UnitDelay` or other "

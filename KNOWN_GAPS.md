@@ -764,24 +764,6 @@ Each entry has the same shape:
   boundary or where a first-order hold is wanted, and a `ZeroOrderHold`
   where a discrete block reads a continuous signal
 
-### Rate report's execution order — scope
-
-- **Area**: `rate_summary`, `Diagram.print_schedule`,
-  `compute_execution_order`
-- **Status**: partial
-- **What works**: the order of a diagram's leaves over the wires between
-  them; a loop that a state breaks (an integrator, a discrete block's held
-  output) is ordered with the states as sources and named by what breaks
-  it, and a loop of direct feedthrough is called algebraic
-  (`test/simulation/test_rate_report_orders_a_loop_a_state_breaks.py`)
-- **What doesn't**: a wire into or out of a sub-diagram is not read, so a
-  loop through one is not seen (an algebraic loop through a sub-diagram
-  gets an order and no cycle word); the order is one per block, so a loop
-  closed through one output of a block whose input feeds another of its
-  outputs directly is called algebraic, though the loop check passes
-- **Workaround**: `Diagram.check_no_algebraic_loops()`, which
-  `create_context` runs, is the check of record for an algebraic loop
-
 ### Validation scoring — scope
 
 - **Area**: `jaxonomy.optimization.free_run`, `whiteness_test`,
