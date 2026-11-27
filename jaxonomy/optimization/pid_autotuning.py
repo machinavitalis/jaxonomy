@@ -388,6 +388,27 @@ _LIGHT_DAMPING = 0.1
 _NOTCH_POLE_DAMPING = 0.7
 
 
+# The constraints' frequency grid is padded to a multiple of this many points by repeating its last frequency: the peaks
+# over it, and their gradients, are the grid's own, and grids of nearby sizes (another version of the plant, a grid
+# refined between solves) share one shape, so one program.
+_GRID_BUCKET = 256
+
+
+def _padded_grid(omega_grid):
+    if isinstance(omega_grid, jax.core.Tracer):  # inside a caller's trace: padded there
+        grid = jnp.ravel(omega_grid)
+        size = int(grid.shape[0])
+        target = max(_GRID_BUCKET, -(-size // _GRID_BUCKET) * _GRID_BUCKET)
+        return grid if target == size else jnp.concatenate([grid, jnp.full(target - size, grid[-1])])
+    # On the host, so a grid of a new size compiles no program of its own.
+    grid = np.asarray(omega_grid, dtype=float).ravel()
+    size = int(grid.shape[0])
+    target = max(_GRID_BUCKET, -(-size // _GRID_BUCKET) * _GRID_BUCKET)
+    if target != size:
+        grid = np.concatenate([grid, np.full(target - size, grid[-1])])
+    return jnp.asarray(grid)
+
+
 def _pristine(system):
     """A copy of ``system``, which belongs to no diagram yet, for a loop of
     its own later (the tuner's step loop takes the system itself)."""
@@ -719,7 +740,7 @@ class AutoTuner:
         self._refine_grid = omega_grid is None
         if omega_grid is None:
             omega_grid = self._default_omega_grid()
-        self.omega_grid = jnp.sort(jnp.asarray(omega_grid, dtype=float).ravel())
+        self.omega_grid = jnp.asarray(np.sort(np.asarray(omega_grid, dtype=float).ravel()))
         self.options = SimulatorOptions(
             enable_autodiff=True,
             max_major_step_length=0.01,  # rtol=1e-08, atol=1e-10
@@ -1413,13 +1434,30 @@ class AutoTuner:
         x = np.asarray(x, dtype=float).ravel()
         return x if self._nvar == 3 else np.concatenate([x[:2], [0.0]])
 
-    @partial(jax.jit, static_argnums=(0,))
+    def _values(self):
+        """The numbers the tuner's programs read as arguments rather than constants: the loop's context (the plant's
+        matrices are its parameters), the plant's A, B, C, D, the filter ``n`` and the peaks asked for. Another
+        version of the same model, its numbers changed, then runs the same programs, loaded from a compilation cache
+        (``enable_persistent_jit_cache``) rather than compiled again."""
+        return {
+            "context": self.base_context,
+            "A": jnp.asarray(self.A, dtype=float), "B": jnp.asarray(self.B, dtype=float),
+            "C": jnp.asarray(self.C, dtype=float), "D": jnp.asarray(self.D, dtype=float),
+            "n": jnp.asarray(float(self.n)), "Ms": jnp.asarray(float(self.Ms)), "Mt": jnp.asarray(float(self.Mt)),
+        }
+
     def objective(self, pid_params):
+        """The metric of the closed loop's unit step at ``pid_params`` (``[kp, ki, kd]``), over its time."""
+        return self._objective_at(pid_params, self._values())
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _objective_at(self, pid_params, values):
         kp, ki, kd = pid_params
-        pid_subcontext = self.base_context[self.pid.system_id].with_parameters(
+        base = values["context"]
+        pid_subcontext = base[self.pid.system_id].with_parameters(
             {"kp": kp, "ki": ki, "kd": kd}
         )
-        context = self.base_context.with_subcontext(self.pid.system_id, pid_subcontext)
+        context = base.with_subcontext(self.pid.system_id, pid_subcontext)
         sol = jaxonomy.simulate(
             self.diagram, context, (0.0, self.sim_time), options=self.options
         )
@@ -1464,14 +1502,24 @@ class AutoTuner:
         """[Ms - max|S|, Mt - max|T|] over `self.omega_grid`; >= 0 when met."""
         return self._constraints_on_grid(pid_params, self.omega_grid)
 
-    @partial(jax.jit, static_argnums=(0,))
     def _constraints_on_grid(self, pid_params, omega_grid):
+        return self._constraints_at(pid_params, _padded_grid(omega_grid), self._values())
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _constraints_at(self, pid_params, omega_grid, values):
         kp, ki, kd = pid_params
-        S_grid = 1.0 / (
-            1.0
-            + self.Ps_vectorized(omega_grid * 1.0j)
-            * self.Cs_vectorized(kp, ki, kd, omega_grid * 1.0j)
-        )
+        A, B, C, D, n = values["A"], values["B"], values["C"], values["D"], values["n"]
+        eye = jnp.eye(A.shape[0])
+
+        def plant(s):
+            return (C @ jnp.linalg.inv(s * eye - A) @ B + D)[0, 0]
+
+        def pid(s):
+            # The PID block's own transfer function, derivative filter included.
+            return kp + ki / s + kd * n * s / (s + n)
+
+        s_grid = omega_grid * 1.0j
+        S_grid = 1.0 / (1.0 + jax.vmap(plant)(s_grid) * jax.vmap(pid)(s_grid))
         T_grid = 1.0 - S_grid
 
         S_grid = self.vec_absolute(S_grid)
@@ -1479,8 +1527,8 @@ class AutoTuner:
 
         return jnp.array(
             [
-                self.Ms * (1.0 - _PEAK_MARGIN) - jnp.max(S_grid),
-                self.Mt * (1.0 - _PEAK_MARGIN) - jnp.max(T_grid),
+                values["Ms"] * (1.0 - _PEAK_MARGIN) - jnp.max(S_grid),
+                values["Mt"] * (1.0 - _PEAK_MARGIN) - jnp.max(T_grid),
             ]
         )
 
@@ -1677,6 +1725,40 @@ class AutoTuner:
             warnings.warn(floor, stacklevel=2)
         return res.x, res
 
+    def _solve_programs(self):
+        """The solve's programs, made once a tuner: the scale, the numbers (``_values``) and the frequency grid are
+        their arguments, so the next solve on a grid of the same size, and another version of the model, run them
+        again rather than compile them."""
+        programs = self.__dict__.get("_programs")
+        if programs is not None:
+            return programs
+        nvar = self._nvar
+
+        def full(z, s):
+            g = z * s
+            return g if nvar == 3 else jnp.concatenate([g, jnp.zeros(1)])
+
+        if self.step is None:
+            def objective(z, s, values):
+                return self._objective_at(full(z, s), values)
+        else:
+            def objective(z, s, values):
+                return self.step_objective(full(z, s))
+
+        def constraints(z, s, values, omega_grid):
+            return self._constraints_at(full(z, s), omega_grid, values)
+
+        programs = {
+            "objective": objective,
+            "objective_jit": jax.jit(objective),
+            "objective_hessian": jax.jit(jax.hessian(objective)),
+            "constraints": constraints,
+            "constraints_jit": jax.jit(constraints),
+            "constraints_jacobian": jax.jit(jax.jacfwd(constraints)),
+        }
+        self.__dict__["_programs"] = programs
+        return programs
+
     def _solve(self, x0, omega_grid):
         # The solve runs in gains scaled by the start (a zero gain by 1), so
         # that SLSQP's first step, the objective's gradient, is in proportion
@@ -1686,29 +1768,34 @@ class AutoTuner:
         scale = np.where(start != 0.0, np.abs(start), 1.0)
         s = jnp.asarray(scale)
 
+        bounds = [(lo / k, hi / k) for (lo, hi), k in zip(list(zip(self.lb, self.ub))[:nvar], scale)]
+        x0 = jnp.asarray(start / scale)
+        programs, values = self._solve_programs(), self._values()
+        omega_grid = _padded_grid(omega_grid)
+
         def full(z):
             g = z * s
             return g if nvar == 3 else jnp.concatenate([g, jnp.zeros(1)])
 
-        base_objective = self.objective if self.step is None else self.step_objective
-
         def objective(z):
-            return base_objective(full(z))
+            return programs["objective"](z, s, values)
 
-        bounds = [(lo / k, hi / k) for (lo, hi), k in zip(list(zip(self.lb, self.ub))[:nvar], scale)]
-        x0 = jnp.asarray(start / scale)
-
-        obj = jax.jit(objective)
+        def obj(z):
+            return programs["objective_jit"](z, s, values)
 
         def constraints(z):
-            return self._constraints_on_grid(full(z), omega_grid)
+            return programs["constraints"](z, s, values, omega_grid)
 
-        cons = jax.jit(constraints)
+        def cons(z):
+            return programs["constraints_jit"](z, s, values, omega_grid)
 
         obj_grad = jax.grad(objective)
-        obj_hess = jax.jit(jax.hessian(objective))
 
-        cons_jac = jax.jit(jax.jacfwd(constraints))
+        def obj_hess(z):
+            return programs["objective_hessian"](z, s, values)
+
+        def cons_jac(z):
+            return programs["constraints_jacobian"](z, s, values, omega_grid)
 
         if self.method in SCIPY_METHODS:
             constraints_scipy = NonlinearConstraint(cons, 0.0, jnp.inf, jac=cons_jac)
