@@ -1148,32 +1148,41 @@ class StateMachine(LeafSystem):
     def _exec_actions_jax(self, action_ids, inputs, outputs):
         """Execute actions in a JAX-compatible way."""
 
+        # A switch's branches return one structure, and each action assigns only
+        # the outputs it writes: each branch returns every output, the ones its
+        # action does not write unchanged (Stateflow's data semantics: data an
+        # action does not write keeps its value), and which of them its action
+        # wrote (a write of another dtype than the output's still fails the
+        # switch, as before), so an exit's actions, each
+        # computed from the outputs before it, keep the last write of each.
+        keys = list(outputs)
+
+        def _whole(action):
+            def run(*args):
+                written = action(*args)
+                values = {k: written[k] if k in written else outputs[k] for k in keys}
+                return values, {k: npa.asarray(k in written) for k in keys}
+
+            return run
+
+        branches = [_whole(a) for a in self._sm.registry.actions]
+        none_written = {k: npa.asarray(False) for k in keys}
+
         def _exec_action(action_id):
             input_args = [inputs[k] for k in self._input_names]
             output_args = [outputs[k] for k in self._output_names]
             return npa.cond(
                 action_id == -1,  # padded actions are -1
-                lambda: ({k: v for k, v in outputs.items()}, True),
-                lambda: (
-                    npa.switch(
-                        action_id,
-                        self._sm.registry.actions,
-                        *input_args,
-                        *output_args,
-                    ),
-                    False,
-                ),
+                lambda: ({k: v for k, v in outputs.items()}, none_written),
+                lambda: npa.switch(action_id, branches, *input_args, *output_args),
             )
 
         # TODO: npa.vmap (implement numpy version)
         action_outputs = jax.vmap(_exec_action)(action_ids)
 
-        def _accumulate_outputs(carry, outputs):
-            output, is_pad = outputs
-            update = npa.cond(
-                is_pad, lambda: carry, lambda: {k: v for k, v in output.items()}
-            )
-            carry.update(update)
+        def _accumulate_outputs(carry, step):
+            values, wrote = step
+            carry = {k: npa.where(wrote[k], values[k], carry[k]) for k in carry}
             return carry, carry
 
         init = {**outputs}
