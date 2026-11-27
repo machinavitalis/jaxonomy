@@ -65,16 +65,66 @@ def _solve_by_blocks(eqs, x_dot):
     for i in range(len(eqs)):
         blocks.setdefault(root(i), []).append(i)
     solved = {}
+    # A string of cells poses the same block once a cell, its names changed: a
+    # block is solved once by its shape (its unknowns, derivatives and symbols
+    # renamed in the order they first appear), and each copy takes that
+    # solution under its own names.
+    by_shape = {}
     for members in blocks.values():
         unknowns = [d for d in x_dot if any(d in holds[i] for i in members)]
-        solutions = sp.solve([eqs[i] for i in members], unknowns, dict=True)
+        block = [eqs[i] for i in members]
+        shape, names = _block_shape(block, unknowns)
+        known = by_shape.get(shape)
+        if known is not None:
+            first_names, solution = known
+            rename = {first_names[k]: names[k] for k in range(len(names))}
+            solved.update({k.xreplace(rename): v.xreplace(rename) for k, v in solution.items()})
+            continue
+        solutions = sp.solve(block, unknowns, dict=True)
         if len(solutions) != 1:
             # Which combination of the blocks' solutions one solve takes
             # first is its own choice: let it make it.
             return sp.solve(eqs, x_dot, dict=True)[0]
+        by_shape[shape] = (names, solutions[0])
         solved.update(solutions[0])
     solved = {k: solved[k] for k in sp.ordered(solved)}
     return solved
+
+
+def _block_shape(block, unknowns):
+    """A block's shape and its leaves: the equations and unknowns with every
+    derivative, unknown function and symbol replaced by a placeholder in the
+    order it first appears, and those leaves in that order. Two blocks of one
+    shape are one system under other names."""
+    from sympy.core.function import AppliedUndef
+
+    leaves = []
+    seen = set()
+
+    def visit(expr):
+        stack = [expr]
+        while stack:
+            e = stack.pop()
+            if isinstance(e, (sp.Derivative, AppliedUndef)) or e.is_Symbol:
+                if e not in seen:
+                    seen.add(e)
+                    leaves.append(e)
+                continue
+            stack.extend(reversed(e.args))
+
+    for u in unknowns:
+        visit(u)
+    for eq in block:
+        visit(eq)
+    placeholders = sp.symbols(f"_b0:{len(leaves)}")
+    if len(leaves) == 1:
+        placeholders = (placeholders,) if not isinstance(placeholders, tuple) else placeholders
+    to_shape = dict(zip(leaves, placeholders))
+    shape = (
+        tuple(sp.srepr(u.xreplace(to_shape)) for u in unknowns),
+        tuple(sp.srepr(eq.xreplace(to_shape)) for eq in block),
+    )
+    return shape, tuple(leaves)
 
 
 class _White(dict):
@@ -690,9 +740,14 @@ class IndexReduction:
 
         # Create association list
         A = [None] * len(self.X)
+        # Each variable's first place, as X.index gives it, in one pass rather than a scan per variable.
+        first = {}
+        for i, v in enumerate(self.X):
+            first.setdefault(v, i)
         for idx, x in enumerate(self.X):
-            if sp.diff(x, self.t) in self.X:
-                A[idx] = self.X.index(sp.diff(x, self.t))
+            dx = sp.diff(x, self.t)
+            if dx in first:
+                A[idx] = first[dx]
         self.A = A
 
         self.assign = [None] * len(self.X)
@@ -1076,7 +1131,8 @@ class IndexReduction:
 
         # Find maximum matching
         _mm = maximum_matching(G, top_nodes=self.v_nodes)
-        mm = {k: v for k, v in _mm.items() if k in e_nodes}
+        e_set = set(e_nodes)  # a list's membership test per matched node was quadratic in the model's size
+        mm = {k: v for k, v in _mm.items() if k in e_set}
 
         if len(mm) != len(self.X):
             raise ValueError(
@@ -1867,6 +1923,9 @@ class IndexReduction:
         alg_eqs = []
         diff_eqs = []
         diff_eqs_indices = []
+        first_of = {}  # each equation's first place, as eqs.index gives it
+        for i, e in enumerate(eqs):
+            first_of.setdefault(e, i)
         for eq in eqs:
             d_vars, a_vars = extract_vars(eq, self.known_vars)
             da_vars = d_vars.union(a_vars)
@@ -1875,7 +1934,7 @@ class IndexReduction:
                 alg_eqs.append(eq)
             else:
                 diff_eqs.append(eq)
-                diff_eqs_indices.append(eqs.index(eq))
+                diff_eqs_indices.append(first_of[eq])
 
         # Create a bipartite graph
         G = nx.Graph()

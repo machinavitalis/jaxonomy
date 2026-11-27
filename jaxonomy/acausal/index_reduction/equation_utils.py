@@ -733,12 +733,54 @@ def _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False):
     return jac_F
 
 
+def _symbolic_jacobian_at_t0(t, eqs, ics, ics_weak, knowns):
+    """``dF/dy`` at ``t = 0``, ``y`` the weak initial conditions' variables, built
+    symbolically: each equation differentiated by the few of them it holds, and
+    evaluated at the initial values on the host, so nothing is traced or
+    compiled. None when a derivative does not evaluate to a finite number (a
+    function sympy cannot differentiate): the caller differentiates numerically.
+    """
+    from sympy.core.function import AppliedUndef
+
+    y = list(ics_weak)
+    column = {v: j for j, v in enumerate(y)}
+    values = {t: sp.Float(0.0)}
+    for source in (knowns, ics, ics_weak):
+        for k, v in source.items():
+            if np.ndim(v) == 0:  # a table (an array) stays a symbol: a derivative reading it falls back
+                values[k] = sp.Float(float(v))
+    jac = np.zeros((len(eqs), len(y)))
+    for i, eq in enumerate(eqs):
+        held = [a for a in eq.atoms(AppliedUndef, sp.Derivative, sp.Symbol) if a in column]
+        for v in held:
+            d = sp.diff(eq, v)
+            try:
+                value = float(d.xreplace(values))
+            except (TypeError, ValueError):
+                return None
+            if not np.isfinite(value):
+                return None
+            jac[i, column[v]] = value
+    return jac
+
+
 def compute_condition_number(t, eqs, X, ics, ics_weak, knowns):
     """
     For a set of symbolic equations representing `F(t, X, knowns)=0`, if the numerical
     `X_0` is the union of ics and ics_weak, compute the condition number of the Jacobian
     matrix `dF/dX` at `X_0`.
+
+    The Jacobian is built symbolically and evaluated on the host where every
+    derivative evaluates; otherwise by forward-mode autodiff of the lambdified
+    equations, compiled.
     """
+    if ics_weak and len(eqs) == len(ics_weak):
+        try:
+            jac = _symbolic_jacobian_at_t0(t, eqs, ics, ics_weak, knowns)
+        except Exception:  # noqa: BLE001 - any symbolic trouble: the numerical Jacobian below
+            jac = None
+        if jac is not None:
+            return np.linalg.cond(jac)
 
     jac_F = _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False)
 

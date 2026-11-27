@@ -79,8 +79,10 @@ def stacked_calls():
     return calls
 
 
-def test_the_check_and_the_solve_both_stack_their_equations(stacked_calls):
-    assert len(stacked_calls) >= 2
+def test_the_solve_stacks_its_equations_and_the_check_builds_no_program(stacked_calls):
+    # The check's Jacobian at t0 is built symbolically and evaluated on the host (no program); the solve stacks its
+    # equations over the cells.
+    assert len(stacked_calls) >= 1
 
 
 def test_every_initial_condition_equation_has_a_shape(stacked_calls):
