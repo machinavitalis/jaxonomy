@@ -155,3 +155,52 @@ def test_a_baseline_saved_to_parquet_and_read_back_compares_as_the_run():
         c = compare_results(saved, _simulate(1.0), tolerances={"x": 1e-12, "rate": 1e-12})
         assert c.passed and len(c) == 2
         assert not compare_results(saved, _simulate(1.1), tolerances={"x": 0.02, "rate": 1.0}).passed
+
+
+def test_a_comparison_says_where_it_read_a_run_between_its_samples():
+    fine = np.linspace(0.0, 1.0, 101)
+    coarse = fine[::10]  # the same instants, every tenth
+    same = compare_results(_run(fine, y=fine), _run(fine, y=fine))
+    assert same.read_between == [] and same["y"].alignment["baseline"] == {"samples": 101, "read_between": 0, "how": "linear"}
+    c = compare_results(_run(coarse, y=coarse), _run(fine, y=fine), tolerances=1e-12)
+    a = c["y"].alignment
+    assert c.read_between == ["y"] and a["compared"]["read_between"] == 0
+    assert a["baseline"]["samples"] == 11 and a["baseline"]["read_between"] == len(c["y"].time) - 11
+    assert "the baseline read between its 11 samples" in c.table() and "on one grid" in c.table()
+    assert c.to_dict()["signals"]["y"]["alignment"] == a
+
+
+def _msd_like(rtol, grid=None):
+    from jaxonomy.simulation import ResultsMode, ResultsOptions
+
+    d, x = _decay(1.0)
+    opts = SimulatorOptions(rtol=rtol, atol=rtol * 1e-2)
+    results = None if grid is None else ResultsOptions(mode=ResultsMode.fixed_interval, fixed_results_interval=grid)
+    return jaxonomy.simulate(d, d.create_context(), (0.0, 3.0), options=opts, recorded_signals={"x": x.output_ports[0]},
+                             results_options=results)
+
+
+def test_runs_at_other_tolerances_are_read_between_steps_and_on_one_grid_are_not():
+    # A baseline at the default tolerance, against the same model run tighter: its steps are read between.
+    loose, tight = _msd_like(1e-6), _msd_like(1e-10)
+    c = compare_results(loose, tight)
+    assert c.read_between == ["x"] and c["x"].alignment["baseline"]["read_between"] > 0
+    # Both on one grid: every instant is each run's own sample, and the difference is the runs' own.
+    on_grid = compare_results(_msd_like(1e-6, grid=0.01), _msd_like(1e-10, grid=0.01), tolerances={"x": 1e-3})
+    assert on_grid.read_between == [] and on_grid.passed
+    assert on_grid["x"].max_difference < c["x"].max_difference
+
+
+def test_the_docstrings_example_runs():
+    from jaxonomy.simulation import ResultsMode, ResultsOptions, Tolerance, simulate
+
+    d, x = _decay(1.0)
+    edited, _ = _decay(1.05)
+    signals = {"x": x.output_ports[0]}
+    grid = ResultsOptions(mode=ResultsMode.fixed_interval, fixed_results_interval=0.01)
+    base = simulate(d, d.create_context(), (0.0, 3.0), recorded_signals=signals, results_options=grid)
+    new = simulate(edited, edited.create_context(), (0.0, 3.0), recorded_signals={"x": edited["x"].output_ports[0]},
+                   results_options=grid)
+    c = compare_results(base, new, tolerances={"x": Tolerance(abs=1e-3, rel=1e-3)})
+    assert not c.read_between
+    assert "x" in str(c) and c.first_divergence[0] == "x"

@@ -19,6 +19,13 @@ what was allowed there, and the first time the tolerance is broken.
   between the lowest and the highest of ``baseline -+ tolerance`` over the
   window, so a signal shifted in time by at most ``tau`` passes.
 * **Signals in one run only** are listed, not judged.
+* **How each signal was aligned** is kept (``SignalComparison.alignment``):
+  a run recorded at its solver's steps is read between those steps where the
+  other run has a sample, and its interpolation error is then in the
+  difference. ``RunComparison.read_between`` names those signals. Compare
+  runs made with the same solver options (their steps fall together), or
+  both recorded on one grid (``ResultsOptions(mode=ResultsMode.fixed_interval,
+  fixed_results_interval=...)``), so a difference is the runs' own.
 """
 
 from __future__ import annotations
@@ -78,6 +85,11 @@ class SignalComparison:
         time: The time base, ``(T,)``.
         baseline, compared: Both signals on it, ``(T, ...)``.
         lower, upper: The allowed band, ``(T, ...)``.
+        alignment: How each run was put on the time base: ``{"baseline": {...},
+            "compared": {...}}``, each with its ``samples`` (its own, distinct
+            instants in the span), ``read_between`` (the instants of the time
+            base that fall between its samples, where it was interpolated or
+            held) and ``how`` (``"linear"`` or ``"zoh"``).
     """
 
     name: str
@@ -93,6 +105,12 @@ class SignalComparison:
     compared: np.ndarray = dataclasses.field(repr=False)
     lower: np.ndarray = dataclasses.field(repr=False)
     upper: np.ndarray = dataclasses.field(repr=False)
+    alignment: dict = dataclasses.field(default_factory=dict)
+
+    @property
+    def read_between(self) -> bool:
+        """Whether either run was read between its own samples."""
+        return any(side.get("read_between", 0) > 0 for side in self.alignment.values())
 
     @property
     def difference(self) -> np.ndarray:
@@ -136,6 +154,12 @@ class RunComparison:
         return self.signals[name]
 
     @property
+    def read_between(self) -> list:
+        """The signals either run was read between its own samples for: their
+        differences hold that reading's error too (see :func:`compare_results`)."""
+        return [s.name for s in self.signals.values() if s.read_between]
+
+    @property
     def failed(self) -> list:
         """The names of the signals that failed, in order of first failure."""
         bad = [s for s in self.signals.values() if not s.passed]
@@ -151,6 +175,13 @@ class RunComparison:
                 f"{s.name:16s} {'pass' if s.passed else 'FAIL':7s} {s.max_difference:12.4g} "
                 f"{s.time_of_max_difference:10.6g} {s.allowed_at_max_difference:12.4g} {first:>14s}"
             )
+        for s in self.signals.values():
+            for side, a in s.alignment.items():
+                if a.get("read_between"):
+                    rows.append(
+                        f"{s.name:16s} the {side} read between its {a['samples']} samples at {a['read_between']} of "
+                        f"{len(s.time)} instants ({a['how']}): compare runs made with the same options, or on one grid"
+                    )
         for name in self.only_in_baseline:
             rows.append(f"{name:16s} only in the baseline: not judged")
         for name in self.only_in_compared:
@@ -181,6 +212,7 @@ class RunComparison:
                     "allowed_at_max_difference": s.allowed_at_max_difference,
                     "max_excess": s.max_excess,
                     "first_failure": s.first_failure,
+                    "alignment": s.alignment,
                 }
                 for s in self.signals.values()
             },
@@ -314,6 +346,22 @@ def compare_results(
     Raises:
         ValueError: when the runs share no span of time, or ``tolerances``
             or ``signals`` name a signal one of the runs does not hold.
+
+    A run recorded at its solver's steps is read between them where the
+    other has a sample, and that reading's error is in the difference: a
+    baseline made at the default tolerances, against the same model run at
+    tighter ones, can fail a tight tolerance from it alone. Compare runs made
+    with the same options, or record both on one grid; ``read_between`` says
+    when a signal was read between its samples.
+
+    Example::
+
+        grid = ResultsOptions(mode=ResultsMode.fixed_interval, fixed_results_interval=0.01)
+        base = simulate(diagram, context, (0.0, 10.0), recorded_signals=signals, results_options=grid)
+        new = simulate(edited, edited_context, (0.0, 10.0), recorded_signals=signals, results_options=grid)
+        c = compare_results(base, new, tolerances={"x": 1e-3, "v": Tolerance(abs=1e-3, rel=1e-3)})
+        assert not c.read_between  # one grid: every instant is each run's own sample
+        print(c)  # each signal's verdict, largest difference and first failure
     """
     if interpolation not in ("linear", "zoh"):
         raise ValueError(f"compare_results: interpolation is 'linear' or 'zoh', got {interpolation!r}")
@@ -379,6 +427,8 @@ def compare_results(
             compared=comp,
             lower=lower,
             upper=upper,
+            alignment={side: {"samples": int(t.shape[0]), "read_between": int(np.count_nonzero(~np.isin(grid, t))), "how": interpolation}
+                       for side, t in (("baseline", ta[(ta >= t0) & (ta <= t1)]), ("compared", tb[(tb >= t0) & (tb <= t1)]))},
         )
     failures = [(s.first_failure, i, s.name) for i, s in enumerate(results.values()) if not s.passed]
     first = None if not failures else (min(failures)[2], min(failures)[0])
