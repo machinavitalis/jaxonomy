@@ -131,6 +131,6 @@ def test_a_second_tuning_of_one_structure_compiles_nothing(tmp_path, step):
     assert seen["solve_compiled"] == [], seen
     if not step:
         assert seen["compiled"] == [], seen
-    # A step tuning's plant, a diagram, is linearised (``linearize`` bakes its context) and its design checked on a
-    # simulation of the step whose auto method estimates the plant's stiffness; those compile outside the solve.
+    # A step tuning's design is checked on a simulation of the step whose auto method estimates the plant's
+    # stiffness and picks its solver by it, at the new numbers another: those compile, outside the solve.
     assert {"jit(_step_objective_at)" if step else "jit(_objective_at)", "jit(constraints)"} <= set(seen["loaded"]), seen

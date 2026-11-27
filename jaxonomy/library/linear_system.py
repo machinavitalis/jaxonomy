@@ -1151,12 +1151,14 @@ def _linearize(
         q0 = tuple(jnp.zeros(eq.Ac.shape[0], dtype=eq.Ac.dtype) for _, eq in converted)
         xc0 = (xc0, z0, q0)
 
-    # Map from (state, inputs) to (state derivatives, outputs)
+    # Map from (state, inputs) to (state derivatives, outputs). The context is
+    # an argument, not a constant, so another version of the same model (its
+    # numbers changed) runs the same programs.
     @jax.jit
-    def f(xc, u):
+    def f(ctx, xc, u):
         if extra:
             xc, z, q = xc
-        context = base_context.with_continuous_state(xc)
+        context = ctx.with_continuous_state(xc)
         with input_port.fixed(u), _pass_through(
             passed, pade, z if pade else None
         ) as zdot, _discrete_equivalents(converted, q if extra else ()) as qdot:
@@ -1171,7 +1173,7 @@ def _linearize(
         return xdot, y
 
     # --- equilibrium check: warn if ẋ(x0, u0) is not near zero ---
-    xdot0, _ = f(xc0, u0)
+    xdot0, _ = f(base_context, xc0, u0)
     xdot0_flat, _ = ravel_pytree(xdot0)
     if not _is_traced(xdot0_flat):
         residual = float(jnp.max(jnp.abs(xdot0_flat)))
@@ -1187,11 +1189,11 @@ def _linearize(
             )
 
     @jax.jit
-    def jac(xc, u):
-        primals, tangents = jax.jvp(f, (xc0, u0), (xc, u))
+    def jac(ctx, x0, v0, xc, u):
+        primals, tangents = jax.jvp(lambda x, v: f(ctx, x, v), (x0, v0), (xc, u))
         return tangents
 
-    A, B, C, D = _jvp_to_ss(jac, xc0, u0)
+    A, B, C, D = _jvp_to_ss(jac, xc0, u0, base_context)
     operating_point = {"x": xc0[0] if extra else xc0, "u": u0}
 
     delay = 0.0
@@ -1558,11 +1560,15 @@ def derivative_filter(N, dt, filter_type="forward"):
 
 
 @partial(jax.jit, static_argnums=(0,))
-def _jvp_to_ss(J, xc0, u0):
-    """Create a state-space realization from a function that evaluates the jacobian-vector product of a system.
+def _jvp_to_ss(jvp, xc0, u0, context):
+    """Create a state-space realization from a function that evaluates the jacobian-vector product of a system,
+    ``jvp(context, xc0, u0, xc, u)`` at the operating point ``(xc0, u0)`` of ``context``.
 
     The ordering is not unique, but is deterministically chosen by the order of the flattened state vector produced
     by `ravel_pytree`."""
+    def J(xc, u):
+        return jvp(context, xc0, u0, xc, u)
+
     from jax.flatten_util import ravel_pytree
 
     vec, unflatten = ravel_pytree(xc0)
