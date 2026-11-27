@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 from .bake_off import BakeOff, bake_off
+from .compare import RunComparison, SignalComparison, Tolerance, compare_results
 from .convergence import ToleranceConvergence, tolerance_convergence
 from .batch import (
     attach_provenance_to_batch,
@@ -94,6 +95,10 @@ __all__ = [
     "bundle_results",
     "clear_simulate_cache",
     "compare_manifests",
+    "compare_results",
+    "RunComparison",
+    "SignalComparison",
+    "Tolerance",
     "diff_models",
     "ModelDiff",
     "ParameterChange",
