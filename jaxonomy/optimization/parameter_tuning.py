@@ -565,6 +565,8 @@ class CoDesignResult:
         joint_objective: The objective at the joint optimum.
         sequential_objective: The objective at the sequential optimum, the
             hardware at its sized values.
+        stopped: Whether a ``callback`` stopped the two designs; each is then
+            where its optimizer was when it did.
     """
 
     joint: TuningResult
@@ -572,6 +574,7 @@ class CoDesignResult:
     sized: Dict[str, Any]
     joint_objective: float
     sequential_objective: float
+    stopped: bool = False
 
     @property
     def improvement(self) -> float:
@@ -595,6 +598,21 @@ class CoDesignResult:
         return "\n".join(rows)
 
 
+@dataclass(frozen=True)
+class CoDesignStep:
+    """What :func:`co_design` passes its ``callback`` after each iteration.
+
+    Attributes:
+        design: ``"sequential"`` (size-then-tune) or ``"joint"``.
+        iteration: The iteration of that design's optimizer (from 1).
+        objective: Its objective there.
+    """
+
+    design: str
+    iteration: int
+    objective: float
+
+
 def co_design(
     diagram,
     base_context,
@@ -606,6 +624,8 @@ def co_design(
     *,
     hardware_cost: Optional[Callable[[Dict[str, jax.Array]], jax.Array]] = None,
     bounds: Optional[Dict[str, Tuple[float, float]]] = None,
+    callback: Optional[Callable[[CoDesignStep], Any]] = None,
+    side_by_side: bool = True,
     **tune_options,
 ) -> CoDesignResult:
     """Design the hardware and its control together, and against size-then-tune.
@@ -621,6 +641,10 @@ def co_design(
     function. A joint optimum never loses to a sequential one it starts
     from, unless the optimizer stops at a worse local minimum.
 
+    The two designs are independent, so they run side by side, each in a
+    thread of its own (the simulation releases the interpreter while it
+    runs), as a study's members do; each gives what it gives alone.
+
     Args:
         diagram, base_context, sim_t_span, objective_fn: As for
             :func:`tune_parameters`.
@@ -632,6 +656,13 @@ def co_design(
             objective (the mass or price of the hardware), with ``params``
             as for ``set_params``.
         bounds: ``{name: (low, high)}`` for any of the variables.
+        callback: ``callback(step)``, called after each iteration of either
+            design with a :class:`CoDesignStep`, one call at a time, to report
+            progress while the designs run; it stops both where they are by
+            raising ``StopIteration`` (``scipy.optimize``'s norm), and the
+            result says so (``stopped``).
+        side_by_side: Run the two designs at once (default), or size-then-tune
+            first and the joint design after it.
         **tune_options: Further keyword arguments of
             :func:`tune_parameters` (``optimizer``, ``n_iter``,
             ``sim_options``, ``recorded_signals``, ``record_interval``,
@@ -640,26 +671,58 @@ def co_design(
     Returns:
         :class:`CoDesignResult`.
     """
+    import concurrent.futures
+    import threading
+
     overlap = set(hardware) & set(control)
     if overlap:
         raise ValueError(f"co_design: {sorted(overlap)} are both hardware and control variables")
     bounds = dict(bounds or {})
     tune_options.setdefault("verbose", False)
     sized = {k: jnp.asarray(v) for k, v in hardware.items()}
+    one_at_a_time, stop = threading.Lock(), threading.Event()
+
+    def reporter(design):
+        if callback is None:
+            return None
+
+        def report(iteration, objective):
+            if stop.is_set():
+                raise StopIteration
+            with one_at_a_time:
+                try:
+                    callback(CoDesignStep(design, int(iteration), float(objective)))
+                except StopIteration:
+                    stop.set()
+                    raise
+
+        return report
 
     def held(ctx, p):
         return set_params(ctx, {**sized, **p})
 
-    sequential = tune_parameters(
-        diagram, base_context, sim_t_span, dict(control), held, objective_fn,
-        bounds={k: v for k, v in bounds.items() if k in control} or None,
-        params_cost=None if hardware_cost is None else (lambda p: hardware_cost({**sized, **p})),
-        **tune_options,
-    )
-    joint = tune_parameters(
-        diagram, base_context, sim_t_span, {**hardware, **control}, set_params, objective_fn,
-        bounds=bounds or None, params_cost=hardware_cost, **tune_options,
-    )
+    def size_then_tune():
+        return tune_parameters(
+            diagram, base_context, sim_t_span, dict(control), held, objective_fn,
+            bounds={k: v for k, v in bounds.items() if k in control} or None,
+            params_cost=None if hardware_cost is None else (lambda p: hardware_cost({**sized, **p})),
+            callback=reporter("sequential"), **tune_options,
+        )
+
+    def together():
+        return tune_parameters(
+            diagram, base_context, sim_t_span, {**hardware, **control}, set_params, objective_fn,
+            bounds=bounds or None, params_cost=hardware_cost, callback=reporter("joint"), **tune_options,
+        )
+
+    if side_by_side:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="co_design") as pool:
+            running = [pool.submit(size_then_tune), pool.submit(together)]
+            sequential, joint = (f.result() for f in running)
+    else:
+        # After a stop, the joint design stops at its first iteration.
+        sequential = size_then_tune()
+        joint = together()
 
     options = tune_options.get("sim_options") or SimulatorOptions(enable_autodiff=True)
     if options.max_major_steps is None:
@@ -683,6 +746,7 @@ def co_design(
         sized=dict(hardware),
         joint_objective=value(joint.params),
         sequential_objective=value({**sized, **sequential.params}),
+        stopped=stop.is_set(),
     )
 
 

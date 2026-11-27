@@ -57,9 +57,9 @@ from .pid_autotuning import (
     tune_gain_schedule,
 )
 from .training import Trainer
-from .parameter_tuning import tune_parameters, TuningResult, co_design, CoDesignResult
+from .parameter_tuning import tune_parameters, TuningResult, co_design, CoDesignResult, CoDesignStep
 from .worst_case import WorstCase, worst_case_search
-from .pareto import ParetoFront, non_dominated, pareto_front
+from .pareto import ParetoFront, ParetoStep, non_dominated, pareto_front
 from .implicit import implicit_solver
 
 # The RL environment is built on flax and Brax, and importing Brax imports
@@ -111,11 +111,13 @@ __all__ = [
     "TuningResult",
     "co_design",
     "CoDesignResult",
+    "CoDesignStep",
     "WorstCase",
     "worst_case_search",
     "ParetoFront",
     "non_dominated",
     "pareto_front",
+    "ParetoStep",
     "implicit_solver",
     "MultiStart",
     "MultiStartResult",

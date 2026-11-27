@@ -278,14 +278,24 @@ class PolicyTraining:
     Attributes:
         params: The trained parameters.
         losses: The loss before each update, one per iteration.
+        stopped_at: The iteration an early stop ended the training at
+            (``patience``), or ``None`` when it ran every iteration.
     """
 
     params: object
     losses: object
+    stopped_at: object = flax.struct.field(pytree_node=False, default=None)
 
 
 def train_policy(
-    loss, params, *, iterations: int, learning_rate: float = 1e-3, callback=None
+    loss,
+    params,
+    *,
+    iterations: int,
+    learning_rate: float = 1e-3,
+    callback=None,
+    patience: int | None = None,
+    min_delta: float = 0.0,
 ) -> PolicyTraining:
     """Train policy parameters by gradient descent on ``loss(params)``: Adam,
     ``iterations`` updates of ``learning_rate``, the gradient by reverse-mode
@@ -293,20 +303,47 @@ def train_policy(
     analytic policy gradient through the simulation). Deterministic given
     ``params``: seed the policy (:func:`mlp_policy`) and the episodes.
 
+    Each iteration is one compiled step: the loss, its gradient and the Adam
+    update together.
+
     ``callback(iteration, loss)``, when given, is called after each update
     with its number (from 1) and the loss before it (its entry of
     ``losses``), to report progress while the training runs.
+
+    ``patience``, when given, stops the training early, as Keras'
+    ``EarlyStopping`` does: once the loss has gone ``patience`` iterations
+    without falling more than ``min_delta`` below its best, the training
+    ends after that iteration's update (``stopped_at``). By default it runs
+    every iteration.
     """
     import optax
 
+    if patience is not None and int(patience) < 1:
+        raise ValueError(f"train_policy: patience must be at least 1, got {patience}")
+    if float(min_delta) < 0.0:
+        raise ValueError(f"train_policy: min_delta must be >= 0, got {min_delta}")
     optimiser = optax.adam(learning_rate)
-    value_and_grad = jax.jit(jax.value_and_grad(loss))
-    opt_state, losses = optimiser.init(params), []
-    for i in range(int(iterations)):
+    value_and_grad = jax.value_and_grad(loss)
+
+    @jax.jit
+    def step(params, opt_state):
         value, grads = value_and_grad(params)
         updates, opt_state = optimiser.update(grads, opt_state)
-        params = optax.apply_updates(params, updates)
+        return optax.apply_updates(params, updates), opt_state, value
+
+    opt_state, losses = optimiser.init(params), []
+    best, waited, stopped_at = np.inf, 0, None
+    for i in range(int(iterations)):
+        params, opt_state, value = step(params, opt_state)
         losses.append(float(value))
         if callback is not None:
             callback(i + 1, losses[-1])
-    return PolicyTraining(params=params, losses=np.asarray(losses))
+        if patience is not None:
+            if losses[-1] < best - float(min_delta):
+                best, waited = losses[-1], 0
+            else:
+                waited += 1
+            if waited >= int(patience):
+                stopped_at = i + 1
+                break
+    return PolicyTraining(params=params, losses=np.asarray(losses), stopped_at=stopped_at)

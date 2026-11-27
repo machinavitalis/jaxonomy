@@ -22,7 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-__all__ = ["ParetoFront", "non_dominated", "pareto_front"]
+__all__ = ["ParetoFront", "ParetoStep", "non_dominated", "pareto_front"]
 
 
 def non_dominated(values, senses: Sequence[str] | None = None) -> np.ndarray:
@@ -64,6 +64,11 @@ class ParetoFront:
         levels: The constraint level of each point (``nan`` for an end point).
         batch: The batch the points ran in.
         dominated: How many of the optimizers' designs the filter removed.
+        stopped: Whether a ``callback`` stopped the trace; the front is then
+            of the designs found until it did.
+        evaluations: How many times the objectives ran, and
+        gradients: how many times their jacobian did, over the trace (the
+            batch aside).
     """
 
     objectives: list
@@ -73,11 +78,38 @@ class ParetoFront:
     levels: np.ndarray
     batch: Any
     dominated: int
+    stopped: bool = False
+    evaluations: int = 0
+    gradients: int = 0
 
     def pick(self, rule: Callable[[dict], Any]) -> Any:
         """The point for which ``rule({objective: value})`` is smallest."""
         scores = [rule(dict(zip(self.objectives, row))) for row in self.values]
         return self.points[int(np.argmin(scores))]
+
+
+@dataclasses.dataclass(frozen=True)
+class ParetoStep:
+    """What :func:`pareto_front` passes its ``callback`` after each optimizer
+    iteration.
+
+    Attributes:
+        point: Which optimization of the trace (from 0): the objectives' own
+            optima first, one per objective, then one per constraint level.
+        of: The objective that optimization minimizes.
+        levels: ``{objective: level}`` the others are held below (empty for
+            an objective's own optimum).
+        iteration: The iteration within that optimization (from 1).
+        objective: The minimized objective at the iterate.
+        params: ``{dot path: value}``, the iterate.
+    """
+
+    point: int
+    of: str
+    levels: dict
+    iteration: int
+    objective: float
+    params: dict
 
 
 def pareto_front(
@@ -93,6 +125,7 @@ def pareto_front(
     n_points: int = 11,
     start: Mapping[str, float] | None = None,
     maxiter: int = 100,
+    callback: Callable[[ParetoStep], Any] | None = None,
 ) -> ParetoFront:
     """Trace the trade-off between objectives over a box of parameters.
 
@@ -107,6 +140,11 @@ def pareto_front(
             ``n_points ** (M - 1)`` points before filtering).
         start: Where each optimization starts (default: the box's centre).
         maxiter: SLSQP iterations per point.
+        callback: ``callback(step)``, called after each iteration of each
+            point's optimization with a :class:`ParetoStep`, to report
+            progress while the front is traced; it stops the trace by raising
+            ``StopIteration`` (``scipy.optimize``'s norm), and the front is
+            then made of the designs found until it did (``stopped``).
 
     Returns:
         A :class:`ParetoFront` whose points are mutually non-dominated batch
@@ -143,7 +181,29 @@ def pareto_front(
         return jnp.stack([jnp.asarray(objectives[n](run), dtype=float) for n in names])
 
     f_jit = jax.jit(f)
-    jac = jax.jit(jax.jacrev(f))
+    jac_jit = jax.jit(jax.jacrev(f))
+    # SLSQP asks for the objective's value and the constraints' at the same
+    # point, then for both rows of the same jacobian: one entry each, kept
+    # until the point moves, so each is computed once a point.
+    counts = {"f": 0, "jac": 0}
+    last = {"f": (None, None), "jac": (None, None)}
+
+    def _cached(kind, fn, u):
+        u = np.asarray(u, dtype=float)
+        at, value = last[kind]
+        if at is None or at.shape != u.shape or not np.array_equal(at, u):
+            value = np.asarray(fn(u))
+            last[kind] = (u.copy(), value)
+            counts[kind] += 1
+        return value
+
+    def values_at(u):
+        return _cached("f", f_jit, u)
+
+    def jac(u):
+        return _cached("jac", jac_jit, u)
+
+    stop = {"asked": False}
     u0 = (
         np.full(len(var), 0.5)
         if start is None
@@ -151,7 +211,7 @@ def pareto_front(
     )
     bounds = [(0.0, 1.0)] * len(var)
 
-    def solve(j, levels, x0):
+    def solve(j, levels, x0, point):
         """Minimize objective j with the others below their levels."""
         others = [m for m in range(len(names)) if m != j]
         cons = []
@@ -160,34 +220,61 @@ def pareto_front(
             cons = [
                 {
                     "type": "ineq",
-                    "fun": lambda u: lv - np.asarray(f_jit(u))[others],
-                    "jac": lambda u: -np.asarray(jac(u))[others],
+                    "fun": lambda u: lv - values_at(u)[others],
+                    "jac": lambda u: -jac(u)[others],
                 }
             ]
+        report = None
+        if callback is not None:
+            held = {} if levels is None else {names[m]: float(v) for m, v in zip(others, levels)}
+            iteration = [0]
+
+            def report(intermediate_result):
+                iteration[0] += 1
+                u = np.clip(np.asarray(intermediate_result.x, dtype=float), 0.0, 1.0)
+                step = ParetoStep(
+                    point=point, of=names[j], levels=held, iteration=iteration[0],
+                    objective=float(intermediate_result.fun),
+                    params={k: float(lo[i] + (hi[i] - lo[i]) * u[i]) for i, k in enumerate(var)},
+                )
+                try:
+                    callback(step)
+                except StopIteration:
+                    stop["asked"] = True
+                    raise
+
         res = sciopt.minimize(
-            lambda u: float(f_jit(u)[j]),
+            lambda u: float(values_at(u)[j]),
             x0,
-            jac=lambda u: np.asarray(jac(u))[j],
+            jac=lambda u: np.array(jac(u)[j]),
             method="SLSQP",
             bounds=bounds,
             constraints=cons,
             options={"maxiter": int(maxiter), "ftol": 1e-12},
+            callback=report,
         )
         return np.clip(res.x, 0.0, 1.0)
 
     # The objectives' own best points fix the range of each level.
-    anchors = [solve(m, None, u0) for m in range(len(names))]
-    anchor_vals = np.array([np.asarray(f_jit(a)) for a in anchors])
+    anchors = []
+    for m in range(len(names)):
+        anchors.append(solve(m, None, u0, point=m))
+        if stop["asked"]:
+            break
     designs_u, levels_used = list(anchors), [np.full(len(names) - 1, np.nan)] * len(anchors)
-    ranges = []
-    for m in range(1, len(names)):
-        best, worst = anchor_vals[m, m], np.max(anchor_vals[:, m])
-        ranges.append(np.linspace(worst, best, int(n_points))[1:-1])
-    x0 = anchors[0]
-    for levels in itertools.product(*ranges):
-        x0 = solve(0, levels, x0)
-        designs_u.append(x0)
-        levels_used.append(np.asarray(levels))
+    if not stop["asked"]:
+        anchor_vals = np.array([values_at(a) for a in anchors])
+        ranges = []
+        for m in range(1, len(names)):
+            best, worst = anchor_vals[m, m], np.max(anchor_vals[:, m])
+            ranges.append(np.linspace(worst, best, int(n_points))[1:-1])
+        x0 = anchors[0]
+        for levels in itertools.product(*ranges):
+            x0 = solve(0, levels, x0, point=len(designs_u))
+            designs_u.append(x0)
+            levels_used.append(np.asarray(levels))
+            if stop["asked"]:
+                break
 
     U = np.array(designs_u)
     params = {k: lo[i] + (hi[i] - lo[i]) * U[:, i] for i, k in enumerate(var)}
@@ -225,4 +312,7 @@ def pareto_front(
         levels=np.array([levels_used[i] for i in order]),
         batch=batch,
         dominated=int(len(values) - keep.sum()),
+        stopped=stop["asked"],
+        evaluations=counts["f"],
+        gradients=counts["jac"],
     )
