@@ -924,25 +924,37 @@ class AutoTuner:
         )
 
     def _step_context(self, pid_params):
+        return self._step_context_from(pid_params, self._step_base_context, self.anti_windup_gain)
+
+    def _step_context_from(self, pid_params, base, tt):
         kp, ki, kd = pid_params[0], pid_params[1], pid_params[2]
         values = {"kp": kp, "ki": ki, "kd": kd}
         if self.anti_windup_method != "none":
-            tt = self.anti_windup_gain
             # Ti = kp / ki, finite at kp = ki = 0
             values["anti_windup_gain"] = (kp + 1e-12) / (ki + 1e-12) if tt is None else tt
-        sub = self._step_base_context[self._step_pid.system_id].with_parameters(values)
-        return self._step_base_context.with_subcontext(self._step_pid.system_id, sub)
+        sub = base[self._step_pid.system_id].with_parameters(values)
+        return base.with_subcontext(self._step_pid.system_id, sub)
 
-    @partial(jax.jit, static_argnums=(0,))
+    def _step_values(self):
+        """The step's numbers its objective reads as arguments (``_values``' pattern): the step loop's context, the
+        step's size and a given anti-windup gain."""
+        values = {"context": self._step_base_context, "size": jnp.asarray(abs(self._step_to - self._step_from))}
+        if self.anti_windup_gain is not None:
+            values["tt"] = jnp.asarray(float(self.anti_windup_gain))
+        return values
+
     def step_objective(self, pid_params):
         """The step's integrated absolute error per second, per unit of step,
         on the plant with the PID's limits and anti-windup."""
+        return self._step_objective_at(pid_params, self._step_values())
+
+    @partial(jax.jit, static_argnums=(0,))
+    def _step_objective_at(self, pid_params, values):
         sol = jaxonomy.simulate(
-            self.step_diagram, self._step_context(pid_params),
+            self.step_diagram, self._step_context_from(pid_params, values["context"], values.get("tt")),
             (0.0, self._step_duration), options=self._step_ad_options,
         )
-        size = abs(self._step_to - self._step_from)
-        return self._step_iae.output_ports[0].eval(sol.context) / (self._step_duration * size)
+        return self._step_iae.output_ports[0].eval(sol.context) / (self._step_duration * values["size"])
 
     def step_response(self, pid_params):
         """The step on the plant with the PID's limits and anti-windup:
@@ -1444,6 +1456,7 @@ class AutoTuner:
             "A": jnp.asarray(self.A, dtype=float), "B": jnp.asarray(self.B, dtype=float),
             "C": jnp.asarray(self.C, dtype=float), "D": jnp.asarray(self.D, dtype=float),
             "n": jnp.asarray(float(self.n)), "Ms": jnp.asarray(float(self.Ms)), "Mt": jnp.asarray(float(self.Mt)),
+            **({"step": self._step_values()} if self.step is not None else {}),
         }
 
     def objective(self, pid_params):
@@ -1743,7 +1756,7 @@ class AutoTuner:
                 return self._objective_at(full(z, s), values)
         else:
             def objective(z, s, values):
-                return self.step_objective(full(z, s))
+                return self._step_objective_at(full(z, s), values["step"])
 
         def constraints(z, s, values, omega_grid):
             return self._constraints_at(full(z, s), omega_grid, values)
