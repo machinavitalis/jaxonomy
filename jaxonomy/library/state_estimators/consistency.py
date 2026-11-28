@@ -5,7 +5,6 @@
 from typing import NamedTuple
 
 import numpy as np
-from scipy import stats
 
 __all__ = ["InnovationConsistency", "innovation_consistency"]
 
@@ -86,6 +85,8 @@ def innovation_consistency(
     Returns:
         An :class:`InnovationConsistency`.
     """
+    from scipy import stats  # here, not at import: scipy.stats loads most of SciPy
+
     nu = np.asarray(innovation, dtype=float)
     if nu.ndim == 1:
         nu = nu[:, None]
