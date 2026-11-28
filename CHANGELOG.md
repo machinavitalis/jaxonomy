@@ -15,6 +15,8 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-11-28
+
 ### Added
 
 - **Studies that report each step and stop when asked** (`co_design(callback=)`, `pareto_front(callback=)`, `CoDesignStep`, `ParetoStep`; `train_policy(patience=, min_delta=)`): after each optimizer iteration the callback gets the step (which design or point, its iteration, its objective), and raising `StopIteration` stops the study where it is, as `scipy.optimize`'s callback does (`stopped`). A training stops early on a loss plateau when given a patience, by Keras' `EarlyStopping` rule (`stopped_at`); by default it runs every iteration.
