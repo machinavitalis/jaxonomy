@@ -50,6 +50,7 @@ def _dumps(diagram):
 
 @LOADERS
 def test_port_and_parameter_units_round_trip(loader):
+    pytest.importorskip("pint")  # a unit's canonical name comes from pint
     doc = _dumps(_model())
     node = next(n for n in json.loads(doc)["diagram"]["nodes"] if n["name"] == "r")
     assert node["inputs"][0]["units"] == "A" and node["outputs"][0]["units"] == "V"

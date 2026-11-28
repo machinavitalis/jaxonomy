@@ -132,6 +132,7 @@ _UNITS_SLAVE = dedent(
 
 
 def test_a_built_fmu_with_units_is_valid_fmi(tmp_path):
+    pytest.importorskip("pythonfmu")
     fmpy = pytest.importorskip("fmpy")
     from fmpy.validation import validate_fmu
 

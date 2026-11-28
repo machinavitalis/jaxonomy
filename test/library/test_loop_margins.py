@@ -220,6 +220,9 @@ def test_every_frequency_data_form_gives_the_same_margins():
         m = loop_margins(data)
         for f in dataclasses.fields(m):
             a, b = getattr(m, f.name), getattr(ref, f.name)
+            if b is None:
+                assert a is None, f.name
+                continue
             assert a == pytest.approx(b, rel=1e-9, nan_ok=True), f.name
 
 

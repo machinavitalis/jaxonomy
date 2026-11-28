@@ -454,6 +454,7 @@ def test_a_stated_unit_names_a_mapped_signal_and_parses(ds):
         ds.with_signal_map(SIGNAL_MAP, units={"pos_y": "m"})
     with pytest.raises(ValueError, match="pos_x.*blorp"):
         ds.with_signal_map(SIGNAL_MAP, units={"pos_x": "blorp"})
+    pytest.importorskip("pint")  # "us" is outside the curated unit set
     t_map = {"t": ("actuator_input", "timestamp")}
     with pytest.raises(ValueError, match="'t'.*us"):
         ds.with_signal_map(t_map, units={"t": "s"})

@@ -1101,6 +1101,11 @@ def test_round_trip_share():
     unverified = len(_UNVERIFIED)
     passed = sum(_RESULTS.values())
     failed = sorted(k for k, ok in _RESULTS.items() if not ok)
+    seen = len(_RESULTS) + excused + unverified
+    if os.environ.get("PYTEST_XDIST_WORKER") and seen < total:
+        assert not failed, f"kinds that failed to round-trip: {failed}"
+        pytest.skip("the share is counted in one process; this pytest-xdist "
+                    f"worker saw {seen} of {total} kinds")
     share = passed / total
     print(
         f"\nround-trip share: {passed}/{total} registered kinds "

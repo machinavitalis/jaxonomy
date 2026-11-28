@@ -456,6 +456,8 @@ def test_library_blocks_with_a_period_are_all_covered():
 @pytest.mark.parametrize("direction", ["from_block", "into_block"])
 def test_library_block_with_a_period_is_bridged_to_another_rate(name, direction):
     """The block at 10 ms against a ``UnitDelay`` at 1 ms, either way."""
+    if name == "LinearDiscreteTimeMPC":
+        pytest.importorskip("osqp")
     builder = jaxonomy.DiagramBuilder(auto_insert_rate_transitions=True)
     block = builder.add(_BUILDERS[name](SLOW))
     other = builder.add(UnitDelay(dt=FAST, initial_state=0.0, name="other"))

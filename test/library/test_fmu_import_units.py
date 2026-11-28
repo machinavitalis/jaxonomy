@@ -45,6 +45,8 @@ requires_cc = pytest.mark.skipif(
     ],
 )
 def test_an_fmi_unit_is_read_in_the_modelica_grammar(text, spelled):
+    if "(" in spelled:  # the curated parser has no parentheses; pint does
+        pytest.importorskip("pint")
     assert fmi_unit(text) == parse_unit(spelled)
 
 

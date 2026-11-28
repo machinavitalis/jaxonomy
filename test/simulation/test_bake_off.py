@@ -82,6 +82,7 @@ def _lqr():
 
 
 def _mpc():
+    pytest.importorskip("osqp")
     b = jaxonomy.DiagramBuilder()
     plant = _plant(b)
     pick = _angle(b, plant)

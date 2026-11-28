@@ -32,6 +32,7 @@ def model(k=4.0, extra=False):
 
 
 def test_a_changed_value_shows_in_the_diff_by_block_path():
+    pytest.importorskip("pint")  # units are spelled by name only with pint
     diff = diff_models(model(4.0), model(2.5))
     assert not diff.added and not diff.removed and not diff.retyped
     (change,) = diff.changed
