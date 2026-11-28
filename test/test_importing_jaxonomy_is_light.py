@@ -64,3 +64,66 @@ def test_bdfs_coefficients_are_the_bits_jaxs_ops_give_in_each_dtype(x64):
             got = _coefficient(name)
             assert got.dtype == want.dtype, name
             assert np.asarray(got).tobytes() == np.asarray(want).tobytes(), name
+
+
+def _fresh(code):
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), p] if (p := os.environ.get("PYTHONPATH")) else [str(ROOT)]))
+    out = subprocess.run([sys.executable, "-c", textwrap.dedent(code)], env=env, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_every_public_name_is_listed_and_seen_by_static_tools():
+    import ast
+
+    import jaxonomy
+
+    lazy = set(jaxonomy._LAZY)
+    assert lazy <= set(jaxonomy.__all__) and set(jaxonomy.__all__) <= set(dir(jaxonomy))
+    # Each name loaded on use is imported under ``if TYPE_CHECKING:``, so a type checker and an editor see it.
+    tree = ast.parse((ROOT / "jaxonomy" / "__init__.py").read_text())
+    guarded = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and isinstance(node.test, ast.Name) and node.test.id == "TYPE_CHECKING":
+            for stmt in node.body:
+                guarded |= {a.asname or a.name for a in getattr(stmt, "names", [])}
+    assert lazy | {"acausal", "library"} <= guarded, sorted(lazy | {"acausal", "library"} - guarded)
+
+
+def test_star_import_and_the_librarys_import_forms_all_work_in_a_fresh_process():
+    seen = _fresh("""
+        import json
+        ns = {}
+        exec("from jaxonomy import *", ns)
+        import jaxonomy
+        star = sorted(set(jaxonomy.__all__) - set(ns))
+        import jaxonomy.library as lib
+        from jaxonomy.library import Gain
+        print(json.dumps({"star_missing": star, "lib": lib.Integrator.__name__, "from": Gain.__name__}))
+    """)
+    assert seen == {"star_missing": [], "lib": "Integrator", "from": "Gain"}
+    touched = _fresh("""
+        import json, sys, jaxonomy
+        before = "jaxonomy.library" in sys.modules
+        block = jaxonomy.library.Gain(2.0)       # the first touch loads it
+        print(json.dumps({"before": before, "after": "jaxonomy.library" in sys.modules, "block": type(block).__name__}))
+    """)
+    assert touched == {"before": False, "after": True, "block": "Gain"}
+
+
+def test_a_library_block_round_trips_through_cloudpickle_by_reference(tmp_path):
+    pytest.importorskip("cloudpickle")
+    blob = tmp_path / "block.pkl"
+    _fresh(f"""
+        import json, cloudpickle, jaxonomy
+        block = jaxonomy.library.Gain(2.5, name="g")
+        open({str(blob)!r}, "wb").write(cloudpickle.dumps(block))
+        print(json.dumps({{}}))
+    """)
+    back = _fresh(f"""
+        import json, sys, pickle
+        block = pickle.loads(open({str(blob)!r}, "rb").read())   # by reference: the class is imported by its module's name
+        print(json.dumps({{"type": type(block).__module__ + "." + type(block).__qualname__, "name": block.name,
+                           "gain": float(block.dynamic_parameters["gain"].get())}}))
+    """)
+    assert back == {"type": "jaxonomy.library.math_ops.Gain", "name": "g", "gain": 2.5}

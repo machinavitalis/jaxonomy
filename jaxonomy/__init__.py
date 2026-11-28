@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 
+from typing import TYPE_CHECKING
+
 from . import _init  # noqa: F401
 from .framework import (
     LeafSystem,
@@ -52,6 +54,13 @@ from .precision import (
 )
 from .jit_cache import enable_persistent_jit_cache
 from .version import __version__
+
+if TYPE_CHECKING:  # what ``_LAZY`` loads on use, for static tools
+    from . import acausal, library
+    from .cli import load_model, load_model_from_dir
+    from .library.linear_system import LinearizedSystem, linearize
+    from .library.linearization_workflow import discretize, with_observer
+    from .library.nmpc import trajopt
 
 # Loaded on first use (PEP 562): the block library, the trajectory optimiser,
 # the model loader and the acausal compiler (``jaxonomy.acausal``, a submodule
