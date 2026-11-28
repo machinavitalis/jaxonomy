@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import itertools
 import warnings
 from typing import TYPE_CHECKING, Optional
@@ -184,6 +184,10 @@ class SemiExplicitDAE:
     Ss: Array  # the array of scaling factors
     vars_to_scaled_vars: dict
     scaled_vars_to_vars: dict
+
+    # the starts the index reduction chose, the network's own fixed ones being
+    # too few (``handle_underdetermined_ics``): ``{variable: value}``
+    ics_chosen: dict = field(default_factory=dict)
 
 
 # Below it, an initial-condition set counts as well conditioned.
@@ -418,6 +422,7 @@ class IndexReduction:
                 Ss=self.Ss,
                 vars_to_scaled_vars=self.ses_vars_to_scaled_vars,
                 scaled_vars_to_vars=self.ses_scaled_vars_to_vars,
+                ics_chosen=dict(getattr(self, "ics_new", None) or {}),
             )
         else:
             sed = SemiExplicitDAE(
@@ -439,6 +444,7 @@ class IndexReduction:
                 Ss=npa.ones(len(self.se_x) + len(self.se_y)),
                 vars_to_scaled_vars={},
                 scaled_vars_to_vars={},
+                ics_chosen=dict(getattr(self, "ics_new", None) or {}),
             )
 
         # T-017b-followup: store the SED for future cache hits.  Distinct

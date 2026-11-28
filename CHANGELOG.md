@@ -15,6 +15,10 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Added
+
+- **A compiled network names the starts it chose** (`AcausalSystem.chosen_starts`, `jaxonomy.acausal.ChosenStart`): where a physical network fixes fewer starting values than its states need, the index reduction gives the rest their declared or default starts, and the compiled system names each one, as Modelica's tools name an under-determined initialisation's: its part, the part's kind, the variable (perhaps a derivative, as a capacitor's `dV`) and the value.
+
 ### Changed
 
 - **Importing jaxonomy compiles nothing and leaves its heavy parts for first use**: the module-level constants are NumPy (BDF's coefficients computed in each float dtype, the same bits as before, and the rotations' and models' defaults), and `trajopt`, `linearize`, `LinearizedSystem`, `discretize`, `with_observer`, `load_model`, `load_model_from_dir`, `jaxonomy.library` and `jaxonomy.acausal` load on first use (PEP 562's module `__getattr__`), their names unchanged. `import jaxonomy` after JAX takes about 0.2 s, from 1.0 to 1.5 s, and compiles no program (was 29). `Battery`'s `soc_points` defaults to `None`, 11 points from 0 to 1 as before.

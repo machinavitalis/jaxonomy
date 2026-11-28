@@ -91,7 +91,7 @@ References:
   equations using dummy derivatives. *SIAM J. Sci. Comput.*, 14(3), 677–692.
 """
 
-from .acausal_compiler import AcausalCompiler, AcausalSystem
+from .acausal_compiler import AcausalCompiler, AcausalSystem, ChosenStart
 from .acausal_diagram import AcausalDiagram
 from .component_library.base import EqnEnv
 from .component_library import (
@@ -110,6 +110,7 @@ from ..library.neural_dae import NeuralDAEBlock, add_neural_correction
 
 __all__ = [
     "AcausalSystem",
+    "ChosenStart",
     "AcausalCompiler",
     "AcausalDiagram",
     "EqnEnv",

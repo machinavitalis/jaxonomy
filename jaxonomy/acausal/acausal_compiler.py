@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 import logging as _logging
 import numpy as np
 
@@ -52,6 +52,19 @@ def _lambdify_with_diagnostics(sym_args, expr, modules, context: str, dp: Diagra
             ),
             dpd=dp.dpd,
         ) from err
+
+
+class ChosenStart(NamedTuple):
+    """A start the index reduction chose (Modelica's under-determined
+    initialisation): the network's own fixed starts were too few, so it gave
+    ``variable`` of ``part`` (a ``kind``) its declared or default start,
+    ``value``, at t0. The variable may be a derivative (a capacitor's ``dV`` is
+    the derivative of its ``V``)."""
+
+    part: str
+    kind: str
+    variable: str
+    value: object  # a number, or the expression the part gave
 
 
 class AcausalSystem(LeafSystem):
@@ -379,6 +392,29 @@ class AcausalSystem(LeafSystem):
                 continue
             if not bool(sym.validator(val)):
                 raise BlockParameterError(sym.invalid_msg, system=self)
+
+    @property
+    def chosen_starts(self) -> tuple[ChosenStart, ...]:
+        """The variables the index reduction gave a start to, its order kept:
+        where the network fixes fewer starts than its states need, it picks
+        the best-conditioned set of the rest and starts them at their declared
+        or default values. Empty when the network's own starts are enough."""
+        sym_to_cmp = getattr(self.dp.diagram, "sym_to_cmp", {}) or {}
+        out = []
+        for var, value in self.sed.ics_chosen.items():
+            sym = self.dp.syms_map.get(var)
+            cmp = sym_to_cmp.get(sym) if sym is not None else None
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = str(value)
+            out.append(ChosenStart(
+                part=cmp.name if cmp is not None else "<diagram>",
+                kind=type(cmp).__name__ if cmp is not None else "",
+                variable=sym.name if sym is not None else str(var),
+                value=value,
+            ))
+        return tuple(out)
 
     def initialize_static_data(self, context):
         self._validate_parameters(context)
