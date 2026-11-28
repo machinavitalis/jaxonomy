@@ -15,6 +15,10 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A step target on a bare `LTISystem` plant** (`AutoTuner(LTISystem(...), step=StepTarget(...))`): the tuner builds its step loop on a copy of the plant, its states laid out on that copy, and tunes as it does with the same plant inside a diagram.
+
 ## [3.6.0] - 2026-11-28
 
 ### Added

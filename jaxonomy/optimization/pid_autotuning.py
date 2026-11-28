@@ -755,10 +755,13 @@ class AutoTuner:
         self.vec_absolute = jax.vmap(jnp.absolute)
 
         if step is not None:
-            step_plant = (
-                LTISystem(self.A, self.B, self.C, self.D, name="plant")
-                if isinstance(plant, LTISystem) else plant
-            )
+            step_plant = plant
+            if isinstance(plant, LTISystem):
+                # The plant itself is in the frequency loop: the step runs on
+                # a copy, its states laid out on that copy.
+                step_plant = LTISystem(self.A, self.B, self.C, self.D, name="plant")
+                layout, x0 = self._step_plant_states
+                self._step_plant_states = (_PlantStates(step_plant, layout.u), x0)
             self._build_step_loop(step_plant)
 
     def _behind_filter(self, plant, x_op, u_op, step):
