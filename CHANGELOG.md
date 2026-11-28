@@ -15,6 +15,10 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Changed
+
+- **Importing jaxonomy compiles nothing and leaves its heavy parts for first use**: the module-level constants are NumPy (BDF's coefficients computed in each float dtype, the same bits as before, and the rotations' and models' defaults), and `trajopt`, `linearize`, `LinearizedSystem`, `discretize`, `with_observer`, `load_model`, `load_model_from_dir`, `jaxonomy.library` and `jaxonomy.acausal` load on first use (PEP 562's module `__getattr__`), their names unchanged. `import jaxonomy` after JAX takes about 0.2 s, from 1.0 to 1.5 s, and compiles no program (was 29). `Battery`'s `soc_points` defaults to `None`, 11 points from 0 to 1 as before.
+
 ### Fixed
 
 - **A step target on a bare `LTISystem` plant** (`AutoTuner(LTISystem(...), step=StepTarget(...))`): the tuner builds its step loop on a copy of the plant, its states laid out on that copy, and tunes as it does with the same plant inside a diagram.

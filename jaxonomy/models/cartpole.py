@@ -2,6 +2,7 @@
 
 import warnings
 import jax.numpy as jnp
+import numpy as np
 
 from jaxonomy.framework import LeafSystem
 
@@ -10,7 +11,7 @@ class CartPole(LeafSystem):
     def __init__(
         self,
         *args,
-        x0=jnp.zeros(4),
+        x0=np.zeros(4),
         m_c=5.0,
         m_p=1.0,
         L=2.0,

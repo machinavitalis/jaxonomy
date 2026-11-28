@@ -2,6 +2,7 @@
 
 import warnings
 import jax.numpy as jnp
+import numpy as np
 
 from jaxonomy.framework import LeafSystem
 
@@ -9,7 +10,7 @@ from jaxonomy.framework import LeafSystem
 class Acrobot(LeafSystem):
     def __init__(
         self,
-        x0=jnp.zeros(4),
+        x0=np.zeros(4),
         m1=2.4367,
         m2=0.6178,
         l1=0.2563,

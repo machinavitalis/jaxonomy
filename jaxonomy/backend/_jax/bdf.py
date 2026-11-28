@@ -87,10 +87,27 @@ MAX_FACTOR = 10
 
 
 # https://github.com/scipy/scipy/blob/v1.13.0/scipy/integrate/_ivp/bdf.py#L242
-kappa = jnp.array([0, -0.1850, -1 / 9, -0.0823, -0.0415, 0])
-GAMMA = jnp.hstack((0, jnp.cumsum(1 / jnp.arange(1, MAX_ORDER + 1))))
-ALPHA = (1 - kappa) * GAMMA
-ERROR_CONST = kappa * GAMMA + 1 / jnp.arange(1, MAX_ORDER + 2)
+# Small one-off values, so NumPy: computed in each float dtype (the bits JAX's
+# own ops give in it) and handed to JAX where they are used, so nothing
+# compiles as the module loads.
+def _coefficients(dtype):
+    one = dtype(1)
+    kappa = np.array([0, -0.1850, -1 / 9, -0.0823, -0.0415, 0], dtype=dtype)
+    gamma = np.hstack((dtype(0), np.cumsum(one / np.arange(1, MAX_ORDER + 1, dtype=dtype), dtype=dtype)))
+    return {
+        "kappa": kappa,
+        "gamma": gamma,
+        "alpha": (one - kappa) * gamma,
+        "error_const": kappa * gamma + one / np.arange(1, MAX_ORDER + 2, dtype=dtype),
+    }
+
+
+_COEFFICIENTS = {np.dtype(d): _coefficients(d) for d in (np.float32, np.float64)}
+
+
+def _coefficient(name):
+    """BDF's ``name`` coefficients (SciPy's) in JAX's default float dtype."""
+    return jnp.asarray(_COEFFICIENTS[np.dtype(jax.dtypes.canonicalize_dtype(np.float64))][name])
 
 
 @dataclasses.dataclass
@@ -467,7 +484,7 @@ class BDFSolver(ODESolverImpl):
         D = jnp.zeros((MAX_ORDER + 3, len(xc0)), dtype=xc0.dtype)
         D = D.at[0].set(xc0)
         D = D.at[1].set(f0 * dt)
-        c = (dt / ALPHA[order]).astype(xc0.dtype)
+        c = (dt / _coefficient("alpha")[order]).astype(xc0.dtype)
 
         # A DAE (singular mass matrix) needs a fresh Jacobian every step to
         # stay robust across switching; an ODE can reuse it as scipy does.
@@ -534,22 +551,22 @@ class BDFSolver(ODESolverImpl):
         error_step_size_too_small(t, h, boundary_time, self.enable_autodiff)
 
         # Update LU: `c` has changed (maybe)
-        c = (h / ALPHA[order]).astype(y0.dtype)
+        c = (h / _coefficient("alpha")[order]).astype(y0.dtype)
         LU = self._lu_factor(M, c, J, recalc_lu, LU)
         LU = (LU[0].astype(y0.dtype), LU[1])
 
         y_predict = self.predict(D, order=order)
 
         # Update the vector used in simplified Newton iterations
-        # Since all arrays must be statically sized, extend `GAMMA` with zeros
+        # Since all arrays must be statically sized, extend `gamma` with zeros
         # to match the size of `D` (MAX_ORDER + 3)
         k = COL_IDX
-        gamma = jnp.concatenate((GAMMA, np.array([0.0, 0.0])))
+        gamma = jnp.concatenate((_coefficient("gamma"), np.array([0.0, 0.0])))
         gamma = gamma.astype(y0.dtype)
         gamma = jnp.where(k > 0, jnp.where(k <= order, gamma, 0), 0)
         k = jnp.repeat(ROW_IDX, D.shape[1], axis=1)
         D_submat = jnp.where(k > 0, jnp.where(k <= order, D, 0), 0)
-        psi = (jnp.dot(D_submat.T, gamma) / ALPHA[order]).astype(y0.dtype)
+        psi = (jnp.dot(D_submat.T, gamma) / _coefficient("alpha")[order]).astype(y0.dtype)
 
         scale = (self.atol + self.rtol * jnp.abs(y_predict)).astype(y0.dtype)
 
@@ -754,7 +771,7 @@ class BDFSolver(ODESolverImpl):
         order = state.order
         h = state.dt * factor
         D = _update_D(state.D, order, factor)
-        c = (h / ALPHA[order]).astype(dtype)
+        c = (h / _coefficient("alpha")[order]).astype(dtype)
 
         # Redo LU factorization (timestep changed)
         LU = self._lu_factor(state.M - c * state.J, LU=state.LU)
@@ -784,7 +801,7 @@ class BDFSolver(ODESolverImpl):
         D = D.at[0].set(y)
         D = D.at[1].set(f0 * h)
         J = jax.jacfwd(func, argnums=0)(y, t).astype(state.J.dtype)
-        c = (h / ALPHA[1]).astype(dtype)
+        c = (h / _coefficient("alpha")[1]).astype(dtype)
         LU = self._lu_factor(state.M - c * J, LU=state.LU)
         LU = (LU[0].astype(state.LU[0].dtype), LU[1].astype(state.LU[1].dtype))
         return dataclasses.replace(
@@ -825,7 +842,7 @@ class BDFSolver(ODESolverImpl):
         # the DAE form jaxonomy supports.
         dtype = state.y.dtype
         Md = d if self._reuse_jacobian else state.M @ d  # an ODE's mass is the identity
-        error = (ERROR_CONST[state.order] * Md).astype(dtype)
+        error = (_coefficient("error_const")[state.order] * Md).astype(dtype)
 
         error_norm = norm(error / scale)
         opt_factor = jnp.maximum(
@@ -961,19 +978,19 @@ class BDFSolver(ODESolverImpl):
         dtype = state.y.dtype
 
         scale = (self.atol + self.rtol * jnp.abs(y)).astype(dtype)
-        error = (ERROR_CONST[order] * d).astype(dtype)
+        error = (_coefficient("error_const")[order] * d).astype(dtype)
         error_norm = norm(error / scale)
         safety = 0.9 * (2 * NEWTON_MAXITER + 1) / (2 * NEWTON_MAXITER + n_iter)
 
         # Optimal step size factor for order k-1 and k+1
         error_m_norm = jnp.where(
             order > 1,
-            norm((ERROR_CONST[order - 1] * D[order] / scale).astype(dtype)),
+            norm((_coefficient("error_const")[order - 1] * D[order] / scale).astype(dtype)),
             jnp.asarray(jnp.inf, dtype=dtype),
         )
         error_p_norm = jnp.where(
             order < MAX_ORDER,
-            norm((ERROR_CONST[order + 1] * D[order + 2] / scale).astype(dtype)),
+            norm((_coefficient("error_const")[order + 1] * D[order + 2] / scale).astype(dtype)),
             jnp.asarray(jnp.inf, dtype=dtype),
         )
 

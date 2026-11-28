@@ -4,6 +4,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, NamedTuple
 from functools import partial
 
+import numpy as np
+
 from ..backend import Rotation, numpy_api as npa
 
 from ..framework import (
@@ -632,9 +634,9 @@ class RigidBody(LeafSystem):
         enable_external_mass=False,
         mass=1.0,
         enable_external_inertia_matrix=False,
-        inertia_matrix=npa.eye(3),
+        inertia_matrix=np.eye(3),
         enable_output_state_derivatives=False,
-        gravity_vector=npa.zeros(3),
+        gravity_vector=np.zeros(3),
         **kwargs,
     ):
         super().__init__(**kwargs)

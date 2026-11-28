@@ -14,10 +14,6 @@ from .framework.validation import validate_diagram
 from .framework.state_machine_builder import StateMachineBuilder
 from .backend import numpy_api as backend, set_backend
 
-from .library.nmpc import trajopt
-from .library.linear_system import linearize, LinearizedSystem
-from .library.linearization_workflow import discretize, with_observer
-
 from .simulation import (
     BatchSimulationResults,
     Simulator,
@@ -44,8 +40,6 @@ from .simulation import (
     vmap_event_time_gradient,
     vmap_event_times_gradient,
 )
-from .cli import load_model, load_model_from_dir
-from . import acausal
 from . import uq
 from . import analysis
 from .analysis import influence_graph
@@ -58,6 +52,37 @@ from .precision import (
 )
 from .jit_cache import enable_persistent_jit_cache
 from .version import __version__
+
+# Loaded on first use (PEP 562): the block library, the trajectory optimiser,
+# the model loader and the acausal compiler (``jaxonomy.acausal``, a submodule
+# below) are heavy, and many processes never touch them.
+_LAZY = {
+    "trajopt": ".library.nmpc",
+    "linearize": ".library.linear_system",
+    "LinearizedSystem": ".library.linear_system",
+    "discretize": ".library.linearization_workflow",
+    "with_observer": ".library.linearization_workflow",
+    "load_model": ".cli",
+    "load_model_from_dir": ".cli",
+}
+
+
+def __getattr__(name):
+    import importlib
+    import importlib.util
+
+    if name in _LAZY:
+        value = getattr(importlib.import_module(_LAZY[name], __name__), name)
+    elif not name.startswith("_") and importlib.util.find_spec(f"{__name__}.{name}") is not None:
+        value = importlib.import_module(f".{name}", __name__)  # a submodule, as ``jaxonomy.library``
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY) | set(__all__))
 
 
 __all__ = [

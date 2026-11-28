@@ -43,8 +43,8 @@ import numpy as np
 
 from ..framework.diagram import Diagram
 from ..framework.error import StaticParameterError, UnknownParameterError
-from ..library.state_machine import raise_if_unsettled, unsettled_charts
 from ..framework.port import OutputPort
+from ._charts import settle_charts
 from .errors import remap_simulation_errors
 from .provenance import ProvenanceManifest, compute_provenance
 from .results_recorder import maybe_warn_recording_truncation
@@ -1524,7 +1524,7 @@ def _scan_kernel_path(
         out_lists = {k: [] for k in recorded_signals}
         for i in range(n):
             sim_state = _kernel(members.context(i))
-            raise_if_unsettled(diagram, unsettled_charts(sim_state.context))
+            settle_charts(diagram, sim_state.context)
             if not _overflow_warned:
                 _overflow_warned = maybe_warn_recording_truncation(
                     sim_state.results_data, opts.buffer_length,
@@ -1548,7 +1548,7 @@ def _scan_kernel_path(
     # shape combination.
     for i in range(n):
         sim_state = _kernel(members.context(i))
-        raise_if_unsettled(diagram, unsettled_charts(sim_state.context))
+        settle_charts(diagram, sim_state.context)
         results_data = sim_state.results_data
         if not _overflow_warned:
             _overflow_warned = maybe_warn_recording_truncation(
@@ -1617,6 +1617,7 @@ def _resolve_devices(devices):
     if not devices:
         raise ValueError("simulate_batch: devices is empty.")
     return None if len(devices) == 1 else devices
+
 
 
 def _shard_map():
@@ -1710,7 +1711,7 @@ def _vmap_path(
     batch_sim_states = batched_kernel(batched_ctx, updates)
     if n_run != n:
         batch_sim_states = jax.tree_util.tree_map(lambda x: x[:n], batch_sim_states)
-    raise_if_unsettled(diagram, unsettled_charts(batch_sim_states.context))
+    settle_charts(diagram, batch_sim_states.context)
 
     # Finalize: the results_data has shape (N, T, ...) due to vmap
     results_data_batch = batch_sim_states.results_data

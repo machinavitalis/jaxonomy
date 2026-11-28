@@ -98,7 +98,7 @@ class PlanarQuadrotor(LeafSystem):
 
 
 def animate_planar_quadrotor(
-    xf, x_eq=jnp.zeros(6), xlim=None, ylim=None, figsize=(4, 4), interval=50, stride=1
+    xf, x_eq=np.zeros(6), xlim=None, ylim=None, figsize=(4, 4), interval=50, stride=1
 ):
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation, FFMpegWriter
