@@ -252,7 +252,8 @@ _CROSS_CHECK_SYSTEMS = {
 
 @pytest.mark.parametrize("name", sorted(_CROSS_CHECK_SYSTEMS))
 def test_step_metrics_match_python_control_step_info(name):
-    control = pytest.importorskip("control")
+    # step_info before 0.10 uses np.NaN, which NumPy 2 removed
+    control = pytest.importorskip("control", minversion="0.10")
     num, den = _CROSS_CHECK_SYSTEMS[name]
     t = np.linspace(0.0, 40.0, 8001)
     dt = t[1] - t[0]

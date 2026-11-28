@@ -161,4 +161,8 @@ def test_a_vmapped_batch_of_the_mpc_equals_the_kernel_path():
     kernel = simulate_batch(d, (0.0, 2.0), refs, OPTIONS, rec, results_options=GRID)
     vmapped = simulate_batch(d, (0.0, 2.0), refs, OPTIONS, rec, results_options=GRID, use_vmap=True)
     assert vmapped.used_vmap and not kernel.used_vmap
-    np.testing.assert_array_equal(np.asarray(vmapped.outputs["theta"]), np.asarray(kernel.outputs["theta"]))
+    # A vectorised member may differ in the last bits on some platforms
+    # (see KNOWN_GAPS.md); replay(i) is the bit-for-bit path.
+    np.testing.assert_allclose(
+        np.asarray(vmapped.outputs["theta"]), np.asarray(kernel.outputs["theta"]), rtol=1e-12, atol=1e-14
+    )
