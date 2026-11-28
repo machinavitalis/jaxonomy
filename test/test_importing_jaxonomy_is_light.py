@@ -127,3 +127,21 @@ def test_a_library_block_round_trips_through_cloudpickle_by_reference(tmp_path):
                            "gain": float(block.dynamic_parameters["gain"].get())}}))
     """)
     assert back == {"type": "jaxonomy.library.math_ops.Gain", "name": "g", "gain": 2.5}
+
+
+@pytest.mark.parametrize("x64", ["1", "0"], ids=["float64", "float32"])
+def test_the_batterys_state_of_charge_points_are_jaxs_linspace_bit_for_bit(x64):
+    env = dict(os.environ, JAX_ENABLE_X64=x64,
+               PYTHONPATH=os.pathsep.join([str(ROOT), p] if (p := os.environ.get("PYTHONPATH")) else [str(ROOT)]))
+    code = textwrap.dedent('''
+        import inspect, json, numpy as np, jax.numpy as jnp
+        from jaxonomy.models.battery_ecm import Battery
+        default = inspect.signature(Battery).parameters["soc_points"].default
+        want = np.asarray(jnp.linspace(0, 1, 11))
+        print(json.dumps({"numpy": type(default).__module__ == "numpy", "dtype": str(default.dtype), "want": str(want.dtype),
+                          "same": default.tobytes() == want.tobytes()}))
+    ''')
+    out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    seen = json.loads(out.stdout.strip().splitlines()[-1])
+    assert seen["numpy"] and seen["dtype"] == seen["want"] and seen["same"], seen

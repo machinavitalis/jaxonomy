@@ -1,9 +1,20 @@
 # SPDX-License-Identifier: MIT
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
 from jaxonomy.framework import LeafSystem
+
+
+def _evenly_spaced(start, stop, num):
+    """``jnp.linspace(start, stop, num)`` as NumPy, in JAX's default float dtype
+    and by its arithmetic (``start + i * step``, the last point ``stop``): the
+    same values, and no program compiled to make them."""
+    dt = np.dtype(jax.dtypes.canonicalize_dtype(np.float64)).type
+    out = dt(start) + np.arange(num, dtype=dt) * ((dt(stop) - dt(start)) / dt(num - 1))
+    out[-1] = dt(stop)
+    return out
 
 
 class Battery(LeafSystem):
@@ -18,7 +29,7 @@ class Battery(LeafSystem):
         soc_0=1.0,  # initial value of SoC
         vc1_0=0.0,  # initial value of voltage across capacitor
         Q=100.0,  # total capacity of the battery
-        soc_points=None,  # discrete SoC points at which v_0, Rs, R1, and C1 are specified (11 from 0 to 1)
+        soc_points=_evenly_spaced(0.0, 1.0, 11),  # discrete SoC points at which v_0, Rs, R1, and C1 are specified
         v0_points=5.0 * np.ones(11),  # discrete values of v0 at soc_points
         Rs_points=15e-03 * np.ones(11),  # discrete values of Rs at soc_points
         R1_points=25e-03 * np.ones(11),  # discrete values of R1 at soc_points
@@ -32,8 +43,6 @@ class Battery(LeafSystem):
         self.vc1_0 = vc1_0
         self.Q = Q
 
-        if soc_points is None:
-            soc_points = jnp.linspace(0, 1, 11)
         self.soc_points = soc_points
         # fixed at construction; declared so that a model document carries them
         self.declare_static_parameters(
