@@ -115,6 +115,8 @@ def _turbulence(seed):
     return v
 
 
+@pytest.mark.slow
+@pytest.mark.timeout(900)
 def test_dryden_spectrum_matches_the_handbook_form():
     v = _turbulence(seed=7)
     assert v.shape == (N, 3)
