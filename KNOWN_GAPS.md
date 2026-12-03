@@ -300,7 +300,8 @@ Each entry has the same shape:
   (`test/library/test_linear_analysis_on_diagrams.py`)
 - **What doesn't**: a sampled-data (discrete-time or multirate)
   linearization. A single-rate discrete block on the path (`UnitDelay`,
-  a discrete filter, `Notch`) enters through its Tustin equivalent with
+  a discrete filter, `Notch`, a `PIDController2DOF` with its setpoint and
+  measurement taken together) enters through its Tustin equivalent with
   `discrete_blocks="tustin"`, which leaves out the held output's
   half-sample delay; by default, and always for `Quantizer`, `Relay` and
   multirate blocks, they are held at their operating-point output, so
