@@ -1142,8 +1142,31 @@ class StateMachine(LeafSystem):
             updated_outputs.update(output)
 
         updated_outputs = self._filter_locals(updated_outputs)
-        updated_outputs = {k: jnp.array(v) for k, v in updated_outputs.items()}
+        updated_outputs = {
+            k: self._written(k, jnp.array(v), outputs.get(k))
+            for k, v in updated_outputs.items()
+        }
         return updated_outputs
+
+    def _written(self, name, value, before):
+        """``value`` in the type of the output it replaces (``before``; ``None``
+        while the entry actions give the outputs their types). An integer or a
+        boolean written to a float output is widened, as Modelica widens an
+        Integer assigned to a Real; a write that would narrow the output's
+        type is refused, since the chart's outputs keep one type."""
+        if before is None:
+            return value
+        value, target = npa.asarray(value), npa.asarray(before).dtype
+        if value.dtype == target:
+            return value
+        if not np.can_cast(value.dtype, target, casting="same_kind"):
+            raise TypeError(
+                f"StateMachine {self.name!r}: an action writes output {name!r} as "
+                f"{value.dtype}, but its entry action made it {target}, and the "
+                f"output keeps one type. Write a {target} value there, or start "
+                f"{name!r} as {value.dtype} in the entry action."
+            )
+        return value.astype(target)
 
     def _exec_actions_jax(self, action_ids, inputs, outputs):
         """Execute actions in a JAX-compatible way."""
@@ -1152,15 +1175,18 @@ class StateMachine(LeafSystem):
         # the outputs it writes: each branch returns every output, the ones its
         # action does not write unchanged (Stateflow's data semantics: data an
         # action does not write keeps its value), and which of them its action
-        # wrote (a write of another dtype than the output's still fails the
-        # switch, as before), so an exit's actions, each
-        # computed from the outputs before it, keep the last write of each.
+        # wrote (each write in its output's type, `_written`), so an exit's
+        # actions, each computed from the outputs before it, keep the last
+        # write of each.
         keys = list(outputs)
 
         def _whole(action):
             def run(*args):
                 written = action(*args)
-                values = {k: written[k] if k in written else outputs[k] for k in keys}
+                values = {
+                    k: self._written(k, written[k], outputs[k]) if k in written else outputs[k]
+                    for k in keys
+                }
                 return values, {k: npa.asarray(k in written) for k in keys}
 
             return run
