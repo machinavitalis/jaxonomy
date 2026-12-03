@@ -722,7 +722,22 @@ class ModelDiff:
         return "\n".join(lines) if lines else "no change"
 
 
-def _model_blocks(system) -> dict:
+def _declared(node):
+    """The names of ``node``'s parameters its model document writes, by the
+    block's own names, or ``None`` (all of them) where it has no document form."""
+    from ..dashboard.serialization.to_model_json import (
+        _jaxonomy_to_model_parameters,
+        _param_name,
+    )
+
+    try:
+        written = set(_jaxonomy_to_model_parameters(node))
+    except Exception:
+        return None
+    return {name for name in node.parameters if _param_name(node, name) in written}
+
+
+def _model_blocks(system, declared_only=False) -> dict:
     """``{name path: (type, {parameter: (canonical value, value, units)})}``."""
     from ..framework.diagram import Diagram
     from ..framework.parameter import Parameter, parameter_units
@@ -747,8 +762,11 @@ def _model_blocks(system) -> dict:
             params = dict(node.parameters)
         except Exception:
             params = {}
+        declared = _declared(node) if declared_only else None
         entries = {}
         for name, value in params.items():
+            if declared is not None and name not in declared:
+                continue
             try:
                 unit = parameter_units(value) if isinstance(value, Parameter) else None
             except Exception:
@@ -766,7 +784,9 @@ def _model_blocks(system) -> dict:
     return out
 
 
-def diff_models(before: "SystemBase", after: "SystemBase") -> ModelDiff:
+def diff_models(
+    before: "SystemBase", after: "SystemBase", *, declared_only: bool = False
+) -> ModelDiff:
     """A semantic diff of two models: the blocks added and removed, by name
     path, and each parameter whose value differs on a block both have, by
     block path and parameter name, with its old and new values and units.
@@ -774,8 +794,18 @@ def diff_models(before: "SystemBase", after: "SystemBase") -> ModelDiff:
     Values are compared in the canonical form the provenance fingerprint
     hashes (:func:`system_fingerprint_document`), so two models with an
     empty diff have the same fingerprint, parameters included.
+
+    ``declared_only=True`` reports only the parameters a block declares: those
+    its model document writes, still by the block's own names (a ``PID``'s
+    ``kp``, a ``TransferFunction``'s ``den``). The values a block derives from
+    them, such as the ``A``, ``B``, ``C`` and ``D`` of a PID or a transfer
+    function, are left out; by default they are reported with the parameter
+    that moved them. A block with no document form is compared on all its
+    parameters either way. A unit is the parameter's own, which for a loaded
+    model is the one its document gave.
     """
-    a, b = _model_blocks(before), _model_blocks(after)
+    a = _model_blocks(before, declared_only)
+    b = _model_blocks(after, declared_only)
     added = tuple(sorted(set(b) - set(a)))
     removed = tuple(sorted(set(a) - set(b)))
     retyped, changed = [], []

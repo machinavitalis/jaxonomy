@@ -108,6 +108,20 @@ _PARAM_NAME_MAP = {
         "ki": "Ki",
         "kd": "Kd",
     },
+    "PID": {
+        "kp": "Kp",
+        "ki": "Ki",
+        "kd": "Kd",
+        "n": "N",
+    },
+    "TransferFunction": {
+        "num": "numerator_coefficients",
+        "den": "denominator_coefficients",
+    },
+    "TransferFunctionDiscrete": {
+        "num": "numerator_coefficients",
+        "den": "denominator_coefficients",
+    },
     "LTISystem": {
         "initialize_states": "initial_states",
     },
@@ -289,20 +303,20 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
             params["dtype"] = Parameter(value=dtype, is_string=True)
         return params
 
+    def written(name):
+        # the parameter's value as written before, with its unit
+        param = block.parameters[name]
+        return Parameter(value=str(param), units=_unit_text(getattr(param, "units", None)))
+
     # Following blocks are instances of LTISystem so we want to ignore A, B, C, D
     # TFDiscrete is not an instance of LTISystem, but needs the same treatment as TF.
     if isinstance(block, PID):
-        kp = str(block.parameters["kp"])
-        ki = str(block.parameters["ki"])
-        kd = str(block.parameters["kd"])
-        n = str(block.parameters["n"])
-        initial_state = str(block.parameters["initial_state"])
         params = {
-            "Kp": Parameter(value=kp),
-            "Ki": Parameter(value=ki),
-            "Kd": Parameter(value=kd),
-            "N": Parameter(value=n),
-            "initial_state": Parameter(value=initial_state),
+            "Kp": written("kp"),
+            "Ki": written("ki"),
+            "Kd": written("kd"),
+            "N": written("n"),
+            "initial_state": written("initial_state"),
         }
         if block.initial_state_index is not None:
             # the port it adds is linked to in the document
@@ -325,11 +339,9 @@ def _jaxonomy_to_model_parameters(block: SystemBase) -> dict[str, Parameter]:
     elif isinstance(block, TransferFunction) or isinstance(
         block, TransferFunctionDiscrete
     ):
-        num = str(block.parameters["num"])
-        den = str(block.parameters["den"])
         params = {
-            "numerator_coefficients": Parameter(value=num),
-            "denominator_coefficients": Parameter(value=den),
+            "numerator_coefficients": written("num"),
+            "denominator_coefficients": written("den"),
         }
         if isinstance(block, TransferFunctionDiscrete):
             # its period is not a declared parameter

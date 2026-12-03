@@ -18,6 +18,7 @@ Pure internal refactors live in commits, not here.
 ### Added
 
 - **A compiled network names the starts it chose** (`AcausalSystem.chosen_starts`, `jaxonomy.acausal.ChosenStart`): where a physical network fixes fewer starting values than its states need, the index reduction gives the rest their declared or default starts, and the compiled system names each one, as Modelica's tools name an under-determined initialisation's: its part, the part's kind, the variable (perhaps a derivative, as a capacitor's `dV`) and the value.
+- **A diff of the declared parameters only** (`diff_models(..., declared_only=True)`): each block's parameters as its model document writes them, by the block's own names, leaving out the values derived from them (a `PID`'s or a transfer function's `A`, `B`, `C` and `D`). The default output is unchanged.
 
 ### Changed
 
@@ -26,6 +27,7 @@ Pure internal refactors live in commits, not here.
 ### Fixed
 
 - **A step target on a bare `LTISystem` plant** (`AutoTuner(LTISystem(...), step=StepTarget(...))`): the tuner builds its step loop on a copy of the plant, its states laid out on that copy, and tunes as it does with the same plant inside a diagram.
+- **A PID's and a transfer function's parameter units round-trip through the model document** (`PID`'s `Kp`, `Ki`, `Kd`, `N` and `initial_state`; the coefficients of `TransferFunction` and `TransferFunctionDiscrete`): the exporter writes them, and the loaders give them to the block's own parameters where the document names those differently (`kp` as `Kp`, `den` as `denominator_coefficients`).
 
 ## [3.6.0] - 2026-11-28
 

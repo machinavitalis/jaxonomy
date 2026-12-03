@@ -712,9 +712,10 @@ Each entry has the same shape:
   lookup tables, MuJoCo, custom blocks) pass no unit unless their ports
   declare one; a model document carries declared port and parameter units,
   a group's Inport and Outport theirs
-  (`test/serialization/test_units_in_a_model_document.py`) except the
-  parameters of blocks whose document parameters are not their own (PIDs,
-  transfer functions, plants, rate transitions); an exported FMU's
+  (`test/serialization/test_units_in_a_model_document.py`), a PID's and a
+  transfer function's included (`test/simulation/test_diff_models_declared.py`),
+  except the parameters of blocks whose document parameters are not their
+  own (plants, rate transitions); an exported FMU's
   `modelDescription.xml`, written or built, carries its ports' units and
   its Constant inputs' (`test/library/test_fmu_export_units.py`), an imported FMU's ports carry
   none; acausal sensor outputs carry none; an undeclared `Gain`
