@@ -608,6 +608,17 @@ def _is_vmap_safe(diagram: Diagram) -> bool:
 # Pure-functional context parameter injection (no ParameterCache side effects)
 # ---------------------------------------------------------------------------
 
+def _own_name(block, name: str) -> str:
+    """The block's own name for the parameter its model document names
+    ``name`` (a ``PID``'s ``Kp`` is its ``kp``); ``name`` otherwise."""
+    from ..dashboard.serialization.to_model_json import _PARAM_NAME_MAP
+
+    for own, written in _PARAM_NAME_MAP.get(type(block).__name__, {}).items():
+        if written == name and not _declares(block, name):
+            return own
+    return name
+
+
 def resolve_parameter_path(system, path: str):
     """The ``(owner, name)`` of the parameter that ``path`` names below ``system``.
 
@@ -616,6 +627,10 @@ def resolve_parameter_path(system, path: str):
     it: ``"inner.g.gain"`` for parameter ``gain`` of block ``g`` inside the
     sub-diagram ``inner``.  For compatibility, ``"g.gain"`` is also accepted
     for a leaf block ``g`` at any depth when exactly one leaf has that name.
+    A parameter may be named as the model's document names it, where that
+    differs from the block's own name (a ``PID``'s ``Kp`` for its ``kp``, a
+    ``TransferFunction``'s ``denominator_coefficients`` for its ``den``); the
+    name returned is the block's own.
 
     Raises:
         UnknownParameterError: (a ``KeyError``) no parameter has that name (the
@@ -632,16 +647,16 @@ def resolve_parameter_path(system, path: str):
         if owner is None:
             break
     name = parts[-1]
-    if owner is not None and _declares(owner, name):
-        return owner, name
+    if owner is not None and _declares(owner, _own_name(owner, name)):
+        return owner, _own_name(owner, name)
 
     if len(parts) == 2 and isinstance(system, Diagram):
         matches = [
             leaf for leaf in _leaves(system)
-            if leaf.name == parts[0] and _declares(leaf, name)
+            if leaf.name == parts[0] and _declares(leaf, _own_name(leaf, name))
         ]
         if len(matches) == 1:
-            return matches[0], name
+            return matches[0], _own_name(matches[0], name)
         if len(matches) > 1:
             spelled = sorted(_path_below(system, leaf) + "." + name for leaf in matches)
             raise UnknownParameterError(

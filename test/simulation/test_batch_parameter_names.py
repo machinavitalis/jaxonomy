@@ -150,8 +150,9 @@ def test_fast_restart_takes_the_nested_path():
 
 
 def test_an_unknown_name_of_a_known_block_lists_what_that_block_takes():
-    """A model document's ``Kp`` is the engine's ``kp``: the error names
-    every parameter of the block, so the right spelling is in the message."""
+    """A name the block does not take, in its own spelling or its document's:
+    the error names every parameter of the block, so the right spelling is in
+    the message. (A document's ``Kp`` is taken for the engine's ``kp``.)"""
     b = jaxonomy.DiagramBuilder()
     src = b.add(lib.Constant(1.0, name="c"))
     pid = b.add(lib.PID(1.0, 1.0, 0.0, 100.0, name="Speed controller"))
@@ -163,7 +164,7 @@ def test_an_unknown_name_of_a_known_block_lists_what_that_block_takes():
 
     with pytest.raises(UnknownParameterError) as info:
         jaxonomy.simulate_batch(
-            d, (0.0, 0.1), {"Speed controller.Kp": jnp.array([1.0, 2.0])},
+            d, (0.0, 0.1), {"Speed controller.Kq": jnp.array([1.0, 2.0])},
             recorded_signals={"y": out.output_ports[0]},
             options=jaxonomy.SimulatorOptions(max_major_steps=100),
         )

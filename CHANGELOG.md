@@ -19,6 +19,7 @@ Pure internal refactors live in commits, not here.
 
 - **A compiled network names the starts it chose** (`AcausalSystem.chosen_starts`, `jaxonomy.acausal.ChosenStart`): where a physical network fixes fewer starting values than its states need, the index reduction gives the rest their declared or default starts, and the compiled system names each one, as Modelica's tools name an under-determined initialisation's: its part, the part's kind, the variable (perhaps a derivative, as a capacitor's `dV`) and the value.
 - **A diff of the declared parameters only** (`diff_models(..., declared_only=True)`): each block's parameters as its model document writes them, by the block's own names, leaving out the values derived from them (a `PID`'s or a transfer function's `A`, `B`, `C` and `D`). The default output is unchanged.
+- **A batch takes a parameter by its document's name** (`simulate_batch`, `resolve_parameter_path`): `"Speed controller.Kp"` names a `PID`'s `kp` as its model document writes it, beside the block's own `"Speed controller.kp"`.
 
 ### Changed
 
