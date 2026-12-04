@@ -23,6 +23,8 @@ Pure internal refactors live in commits, not here.
 - **The International Standard Atmosphere** (`jaxonomy.library.StandardAtmosphere`, kind `core.StandardAtmosphere`; `isa_atmosphere`, `isa_density`, `isa_speed_of_sound`, ...): temperature, pressure, density and speed of sound up to 20 km from geometric altitude, with a temperature offset for a non-standard day.
 - **Steady wind with a shear profile** (`jaxonomy.library.WindShear`, kind `core.WindShear`; `wind_shear`): the world-frame (east-north-up) wind at a height above ground, by a power or a logarithmic law.
 - **Low-altitude turbulence parameters** (`jaxonomy.library.dryden_low_altitude`): MIL-F-8785C's Dryden scale lengths and intensities from height and the wind at 6 m, as `DrydenTurbulence`'s own arguments.
+- **A propeller for acausal networks** (`jaxonomy.acausal.rotational.Propeller`, kind `acausal.rotational.Propeller`): thrust and shaft torque from static coefficients or tables against advance ratio, with air density and airspeed from signals; `propulsion.propeller_rotor_constants` gives the matching `k_f` and `k_m`.
+- **A battery-to-thrust propulsion unit** (`jaxonomy.acausal.propulsion.electric_propulsion_unit`; `electrical.AveragedChopper`, kind `acausal.electrical.AveragedChopper`): battery, wiring, a duty-commanded speed controller, motor and propeller as one network, its signals found on the compiled system.
 
 ### Changed
 

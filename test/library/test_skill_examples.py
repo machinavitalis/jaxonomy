@@ -10,7 +10,7 @@ import pytest
 pytestmark = pytest.mark.minimal
 
 SKILL = Path(__file__).resolve().parents[2] / "SKILL.md"
-SECTIONS = ["Atmosphere and wind"]
+SECTIONS = ["Atmosphere and wind", "Electric propulsion"]
 
 
 def _examples(heading):

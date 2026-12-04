@@ -396,6 +396,11 @@ MANIFEST: tuple[Notebook, ...] = (
         timeout=300,
     ),
     Notebook(
+        "docs/examples/propulsion_unit_battery_to_thrust.ipynb",
+        WEEKLY,
+        timeout=300,
+    ),
+    Notebook(
         "docs/examples/motor_part_1_pmsm_modeling.ipynb",
         WEEKLY,
         timeout=180,

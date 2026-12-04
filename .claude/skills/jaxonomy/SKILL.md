@@ -188,6 +188,72 @@ assert res.outputs["wind"][-1, 0] > 8.0        # from the west: blowing east
 assert res.outputs["gust"].shape[1] == 3
 ```
 
+### Electric propulsion
+
+`jaxonomy.acausal.rotational.Propeller` (kind `acausal.rotational.Propeller`)
+is a propeller or fan as a load on a shaft: `thrust = CT·ρ·n²·D⁴` (a causal
+output, N) and `torque = CQ·ρ·n·|n|·D⁵` with `n = ω/2π` in rev/s, from
+constant coefficients or from `J_table`/`CT_table`/`CQ_table` against the
+advance ratio `J = V/(nD)`; `CQ = CP/2π`. Density and axial airspeed are
+parameters, or causal inputs with `enable_density_port` /
+`enable_airspeed_port` (an enabled input must be connected).
+`propulsion.propeller_rotor_constants` gives `k_f`, `k_m` of `T = k_f·ω²`,
+`Q = k_m·ω²` for a rigid-body model. `electrical.AveragedChopper`
+(`acausal.electrical.AveragedChopper`) is the speed controller averaged over
+its switching: `v2 = duty·v1`, `i1 = duty·i2`, duty clipped to [0, 1].
+`propulsion.electric_propulsion_unit` wires battery → supply resistance →
+chopper → motor → propeller inertia → propeller with sensors; the returned
+unit finds the signals on the compiled system: `duty` in; `thrust`, `speed`,
+`battery_current`, `battery_voltage`, `motor_current`, `soc` out. One of `n`
+units on a shared pack is a pack of `1/n` the capacity and `n` times the
+resistance. The motor has no no-load current.
+
+```python
+import math
+
+import jaxonomy as jx
+from jaxonomy import library as lib
+from jaxonomy.acausal import (
+    AcausalCompiler, AcausalDiagram, EqnEnv, electrical, propulsion, rotational,
+)
+
+ev, ad = EqnEnv(), AcausalDiagram()
+unit = propulsion.electric_propulsion_unit(
+    ev, ad,
+    battery=electrical.Battery(
+        ev, name="battery", AH=1.25, OCV_soc=[0.0, 1.0], OCV_volts=[10.5, 12.6],
+        R=0.06, initial_soc=1.0, initial_soc_fixed=True, enable_soc_port=True),
+    motor=electrical.IdealMotor(
+        ev, name="motor", R=0.14, K=60 / (2 * math.pi * 920), L=2e-5, J=1e-5,
+        initial_velocity=0.0, initial_velocity_fixed=True),
+    propeller=rotational.Propeller(ev, name="propeller", D=0.254, CT=0.124, CQ=0.008),
+    supply_resistance=0.02,
+    propeller_inertia=2.5e-5,
+)
+system = AcausalCompiler(ev, ad)(name="drive")
+
+b = jx.DiagramBuilder()
+b.add(system)
+duty = b.add(lib.Constant(0.6, name="duty"))
+b.connect(duty.output_ports[0], unit.input_port(system, "duty"))
+diagram = b.build()
+res = jx.simulate(
+    diagram, diagram.create_context(), (0.0, 1.0),
+    options=jx.SimulatorOptions(math_backend="jax", ode_solver_method="bdf"),
+    recorded_signals={s: unit.output_port(system, s) for s in ("thrust", "speed")},
+)
+
+k_f, k_m = propulsion.propeller_rotor_constants(0.124, 0.008, 0.254)
+thrust, speed = res.outputs["thrust"][-1], res.outputs["speed"][-1]
+assert abs(thrust - k_f * speed**2) < 1e-9 and 4.0 < thrust < 6.5   # N
+```
+
+Time to a cut-off voltage ends a run through `library.Stop`, and `jax.grad`
+does not follow that end time (it gives 0): differentiate the voltage at the
+end and apply `simulation.event_gradient.event_time_gradient`. Check a
+gradient through a long closed loop against a finite difference, and keep
+`rtol` at 1e-8 or looser for it.
+
 ### Analysis and optimization
 
 - `linearize(...)` → a `LinearizedSystem`; analytical helpers (`bode_data`,

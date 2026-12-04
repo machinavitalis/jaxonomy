@@ -39,6 +39,7 @@ from jaxonomy.acausal.acausal_compiler import AcausalSystem
 from jaxonomy.acausal.component_library import (
     electrical as elec,
     hydraulic as hd,
+    propulsion,
     rotational as rot,
     thermal as ht,
     translational as trans,
@@ -364,6 +365,28 @@ def _rot_engine(ev):
     return ad
 
 
+def _propulsion_unit(ev):
+    # duty, held at 1 by the harness, on a battery-fed motor and propeller
+    ad = AcausalDiagram()
+    propulsion.electric_propulsion_unit(
+        ev,
+        ad,
+        battery=elec.Battery(ev, name="battery", R=0.06, initial_soc_fixed=True),
+        motor=elec.IdealMotor(
+            ev, name="motor", R=0.14, K=0.0104, L=2e-5, J=1e-5,
+            initial_velocity=0.0, initial_velocity_fixed=True,
+        ),
+        propeller=rot.Propeller(
+            ev, name="propeller", D=0.254, J_table=[0.0, 0.4, 0.8],
+            CT_table=[0.12, 0.06, 0.0], CQ_table=[0.008, 0.006, 0.002],
+            airspeed=3.0, enable_density_port=True,
+        ),
+        supply_resistance=0.02,
+        propeller_inertia=2.5e-5,
+    )
+    return ad
+
+
 def _rot_gear(ev):
     trq = rot.TorqueSource(ev, name="trq", tau=1.0, enable_flange_b=False)
     j1 = rot.Inertia(
@@ -539,6 +562,7 @@ def _hyd_actuator(ev):
 
 _ACAUSAL_FACTORIES = {
     "acausal.Component": _network(_equation_component),
+    "acausal.electrical.AveragedChopper": _network(_propulsion_unit),
     "acausal.electrical.Battery": _fixture("battery.json"),
     "acausal.electrical.Capacitor": _fixture("lowpass_filter.json"),
     "acausal.electrical.CurrentSensor": _fixture("mimo.json"),
@@ -568,6 +592,7 @@ _ACAUSAL_FACTORIES = {
     "acausal.rotational.IdealWheel": _network(_rot_wheel),
     "acausal.rotational.Inertia": _fixture("uniport_sensors.json"),
     "acausal.rotational.MotionSensor": _fixture("uniport_sensors.json"),
+    "acausal.rotational.Propeller": _network(_propulsion_unit),
     "acausal.rotational.SpeedSource": _network(_rot_speed),
     "acausal.rotational.Spring": _fixture("uniport_sensors.json"),
     "acausal.rotational.TorqueSensor": _fixture("bldc.json"),

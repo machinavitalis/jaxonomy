@@ -960,6 +960,60 @@ Each entry has the same shape:
 - **Workaround**: above 20 km, supply the properties from a table; add a
   wind of your own to the shear profile
 
+### Propeller and electric propulsion — scope
+
+- **Area**: `rotational.Propeller`, `electrical.AveragedChopper`,
+  `propulsion.electric_propulsion_unit`
+- **Status**: partial
+- **What works**: static or advance-ratio coefficients, and a battery-to-thrust
+  chain checked against its own closed forms
+  (`test/acausal/test_propeller.py`,
+  `test/acausal/test_electric_propulsion_unit.py`)
+- **What doesn't**: propeller aerodynamics are the coefficients only (thrust
+  goes with `n^2` whichever way the shaft turns, so reverse rotation is not
+  modelled; no Reynolds-number or in-plane inflow effect); the controller is
+  averaged, with no commutation, ripple or losses beyond series resistances;
+  `IdealMotor` has no no-load current or iron loss, so efficiencies are
+  optimistic; heating is only what the parts' heat ports give; the compiled
+  network's causal ports carry no unit metadata; nothing is compared with a
+  bench measurement
+- **Workaround**: put measured coefficients in the tables; add a friction
+  component on the shaft for no-load loss
+
+### Gradient of a run's end time is zero
+
+- **Area**: `simulate` ended by a terminal event, `results.context.time`
+- **Status**: known limitation
+- **What works**: gradients of the state at a fixed end time;
+  `simulation.event_gradient.event_time_gradient` for the time itself
+- **What doesn't**: `jax.grad` of the end time of a run that a terminal event
+  ended returns 0, with no error or warning, for a `Stop` block and for a
+  zero crossing on a continuous signal alike
+- **Workaround**: differentiate the guard signal at the end time and apply
+  `event_time_gradient`
+
+### BDF adjoint — not reliable on every closed acausal loop
+
+- **Area**: `simulate` with `enable_autodiff=True` and BDF
+- **Status**: known limitation
+- **What works**: on the propulsion unit with a closed thrust loop, gradients
+  within 3e-4 of finite differences on runs of up to 20 s, and on an 8 s
+  discharge at `rtol=1e-8` and at the default tolerances
+- **What doesn't**: the same 8 s discharge at `rtol=1e-9`, `atol=1e-11` gives
+  NaN; a 32 s discharge at `rtol=1e-8` gives a gradient 1 % off, or NaN with
+  a `max_major_step_length`; no error is raised
+- **Workaround**: check against a finite difference; keep `rtol` at 1e-8 or
+  looser and the horizon short
+
+### `Battery` with tabulated resistances does not compile
+
+- **Area**: `electrical.Battery` with `R`, `Rp`, `Cp` given against `SOC_v`
+- **Status**: known limitation
+- **What works**: scalar `R`, `Rp`, `Cp`
+- **What doesn't**: compiling a network with the tabulated form raises (the
+  three tables declare `SOC_v` three times)
+- **Workaround**: scalar resistances and capacitance
+
 ### Faults, runtime assurance and library parts — scope
 
 - **Area**: `Fault`, `simulate_faults`, `check_safe_state`,

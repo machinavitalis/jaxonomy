@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 
 from typing import TYPE_CHECKING
+import numpy as np
 from jaxonomy.lazy_loader import LazyLoader
 from .base import SymKind, EqnKind
 from .component_base import ComponentBase
+from ..error import AcausalModelError
+from jaxonomy.backend import numpy_api as npa
 
 if TYPE_CHECKING:
     import sympy as sp
@@ -594,6 +597,207 @@ class MotionSensor(ComponentBase):
                 self.declare_equation(sp.Eq(w_rel.s, w1.s), kind=EqnKind.outp)
             if enable_acceleration_port:
                 self.declare_equation(sp.Eq(alpha_rel.s, alpha1.s), kind=EqnKind.outp)
+
+
+# rev/s; |n| is taken as sqrt(n**2 + this**2), which is |n| to double precision
+# at any speed that matters and keeps the advance ratio finite at rest
+_REV_FLOOR = 1e-9
+
+
+class Propeller(RotationalOnePort):
+    """
+    Fixed-pitch propeller (or fan) as a load on a shaft.
+
+    With the shaft speed ``w`` (rad/s), ``n = w / (2*pi)`` (rev/s) and the
+    diameter ``D`` (m):
+
+        thrust = CT * density * n**2 * D**4        (N)
+        torque = CQ * density * n * |n| * D**5     (N*m)
+
+    The torque opposes rotation for either sign of ``w`` and is smooth through
+    zero. The thrust depends on ``n**2``: it is along the propeller's design
+    thrust direction whichever way the shaft turns, so counter-rotating
+    propellers need no sign change. The aerodynamics of a propeller driven
+    backwards are not modelled.
+
+    By default ``CT`` and ``CQ`` are constants (static thrust, as in hover).
+    With ``J_table``, ``CT_table`` and ``CQ_table`` given, both are read by
+    linear interpolation at the advance ratio ``J = V / (|n| * D)``, ``V``
+    being the axial airspeed (positive when the air flows into the propeller
+    disk from the front); beyond the ends of the table the end values hold.
+    Data given as a power coefficient converts as ``CQ = CP / (2*pi)``.
+
+    Ports:
+        flange: rotational flange.
+        thrust: causal output, N.
+        density: causal input, kg/m^3, when ``enable_density_port``.
+        airspeed: causal input, m/s, when ``enable_airspeed_port``.
+
+    Args:
+        D (number):
+            Diameter, m.
+        CT (number):
+            Static thrust coefficient (dimensionless). Not used with tables.
+        CQ (number):
+            Static torque coefficient (dimensionless). Not used with tables.
+        density (number):
+            Air density, kg/m^3, when there is no density port. The default
+            is the standard atmosphere at sea level.
+        airspeed (number):
+            Axial airspeed, m/s, when there is no airspeed port. Only the
+            tables depend on it.
+        J_table (array):
+            Increasing advance ratios, or None for constant coefficients.
+        CT_table, CQ_table (array):
+            ``CT`` and ``CQ`` at each entry of ``J_table``.
+        enable_density_port (bool):
+            Take the air density from a causal input.
+        enable_airspeed_port (bool):
+            Take the axial airspeed from a causal input; needs the tables.
+        initial_velocity (number):
+            Initial shaft speed, rad/s.
+        initial_angle (number):
+            Initial shaft angle, rad.
+    """
+
+    def __init__(
+        self,
+        ev,
+        name=None,
+        D=0.254,
+        CT=0.11,
+        CQ=0.008,
+        density=1.225,
+        airspeed=0.0,
+        J_table=None,
+        CT_table=None,
+        CQ_table=None,
+        enable_density_port=False,
+        enable_airspeed_port=False,
+        initial_velocity=0.0,
+        initial_velocity_fixed=False,
+        initial_angle=0.0,
+        initial_angle_fixed=False,
+    ):
+        self.name = self.__class__.__name__ if name is None else name
+        tables = (J_table, CT_table, CQ_table)
+        tabulated = all(table is not None for table in tables)
+        if not tabulated and any(table is not None for table in tables):
+            raise AcausalModelError(
+                message=f"Component Propeller {self.name} needs J_table, CT_table "
+                "and CQ_table together, or none of them."
+            )
+        if enable_airspeed_port and not tabulated:
+            raise AcausalModelError(
+                message=f"Component Propeller {self.name} has an airspeed port but "
+                "constant coefficients, which no airspeed changes; give J_table, "
+                "CT_table and CQ_table."
+            )
+        if tabulated and not np.all(np.diff(np.asarray(J_table, dtype=float)) > 0.0):
+            raise AcausalModelError(
+                message=f"Component Propeller {self.name} must have an "
+                "increasing J_table."
+            )
+        super().__init__(
+            ev,
+            self.name,
+            w_ic=initial_velocity,
+            w_ic_fixed=initial_velocity_fixed,
+            ang_ic=initial_angle,
+            ang_ic_fixed=initial_angle_fixed,
+        )
+
+        def positive(symbol, value, units):
+            return self.declare_symbol(
+                ev,
+                symbol,
+                self.name,
+                kind=SymKind.param,
+                val=value,
+                units=units,
+                validator=lambda x: x > 0.0,
+                invalid_msg=f"Component Propeller {self.name} must have {symbol}>0",
+            )
+
+        D = positive("D", D, "m")
+        if enable_density_port:
+            rho = self.declare_symbol(
+                ev, "density", self.name, kind=SymKind.inp, units="kg/m^3"
+            )
+        else:
+            rho = positive("density", density, "kg/m^3")
+
+        n = self.w.s / (2.0 * np.pi)  # rev/s
+        # declared as a function symbol, as a table is: the compiler knows no
+        # other kind of function in an equation
+        speed = self.declare_symbol(
+            ev,
+            "n_abs",
+            self.name,
+            sym=sp.Function("npa.hypot")(n, _REV_FLOOR),
+            kind=SymKind.lut,
+            units="Hz",
+        ).s
+        if tabulated:
+            if enable_airspeed_port:
+                V = self.declare_symbol(
+                    ev, "airspeed", self.name, kind=SymKind.inp, units="m/s"
+                )
+            else:
+                V = self.declare_symbol(
+                    ev,
+                    "airspeed",
+                    self.name,
+                    kind=SymKind.param,
+                    val=airspeed,
+                    units="m/s",
+                )
+            J = V.s / (speed * D.s)
+            # one J_table serves both coefficients, so the three arrays are
+            # declared here rather than by declare_1D_lookup_table twice
+            arrays = {}
+            for key, values in zip(("J_table", "CT_table", "CQ_table"), tables):
+                self._val_lut_param_type("CT_lut", values, key)
+                if len(values) < 2 or len(values) != len(J_table):
+                    raise AcausalModelError(
+                        message=f"Component Propeller {self.name} needs at least "
+                        f"two entries in J_table and as many in {key}."
+                    )
+                arrays[key] = self.declare_symbol(
+                    ev, key, self.name, kind=SymKind.param, val=npa.array(values)
+                ).s
+            ct, cq = (
+                self.declare_symbol(
+                    ev,
+                    f"{coefficient}_lut",
+                    self.name,
+                    sym=sp.Function("jax.numpy.interp")(
+                        J, arrays["J_table"], arrays[f"{coefficient}_table"]
+                    ),
+                    kind=SymKind.lut,
+                    units="dimensionless",
+                ).s
+                for coefficient in ("CT", "CQ")
+            )
+        else:
+            ct = self.declare_symbol(
+                ev,
+                "CT",
+                self.name,
+                kind=SymKind.param,
+                val=CT,
+                units="dimensionless",
+            ).s
+            cq = positive("CQ", CQ, "dimensionless").s
+
+        thrust = self.declare_symbol(
+            ev, "thrust", self.name, kind=SymKind.outp, units="N"
+        )
+        self.declare_equation(
+            sp.Eq(thrust.s, ct * rho.s * n**2 * D.s**4), kind=EqnKind.outp
+        )
+        # the flange torque is the torque into the component: what a load takes
+        self.add_eqs([sp.Eq(self.t.s, cq * rho.s * n * speed * D.s**5)])
 
 
 class SpeedSource(ComponentBase):

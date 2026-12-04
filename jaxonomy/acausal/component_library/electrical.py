@@ -1145,6 +1145,63 @@ class IdealTransformer(ComponentBase):
         )
 
 
+class AveragedChopper(ComponentBase):
+    """
+    Averaged (switching-free) DC/DC stage with a commanded duty ratio, such
+    as the power stage of a motor speed controller averaged over its
+    switching period:
+
+        v2 = d * v1,   i1 = d * i2,   d = duty clipped to [0, 1]
+
+    ``v1`` is the voltage across ``p1``-``n1`` (the supply side), ``v2`` the
+    voltage across ``p2``-``n2`` (the load side), ``i1`` the current drawn
+    from the supply and ``i2`` the current delivered to the load. The stage
+    is lossless (``v1*i1 == v2*i2``) and passes current both ways, so a
+    braking motor returns energy to the supply. Add series resistances for
+    conduction losses. Each side needs its own ground or a common one.
+
+    Ports:
+        p1, n1: supply side.
+        p2, n2: load side.
+        duty: causal input, dimensionless.
+    """
+
+    def __init__(self, ev, name=None):
+        self.name = self.__class__.__name__ if name is None else name
+        super().__init__()
+        Vp1, Ip1 = self.declare_electrical_port(ev, "p1")
+        Vn1, In1 = self.declare_electrical_port(ev, "n1")
+        Vp2, Ip2 = self.declare_electrical_port(ev, "p2")
+        Vn2, In2 = self.declare_electrical_port(ev, "n2")
+        self.port_idx_to_name = {-1: "p1", -2: "n1", 1: "p2", 2: "n2"}
+        duty = self.declare_symbol(
+            ev, "duty", self.name, kind=SymKind.inp, units="dimensionless"
+        )
+        v1 = self.declare_symbol(ev, "v1", self.name, kind=SymKind.var, units="V")
+        v2 = self.declare_symbol(ev, "v2", self.name, kind=SymKind.var, units="V")
+        # a function symbol, as a table is: the compiler knows no other kind
+        # of function in an equation
+        d = self.declare_symbol(
+            ev,
+            "d",
+            self.name,
+            sym=sp.Function("npa.clip")(duty.s, 0, 1),
+            kind=SymKind.lut,
+            units="dimensionless",
+        ).s
+        self.add_eqs(
+            [
+                sp.Eq(v1.s, Vp1.s - Vn1.s),
+                sp.Eq(v2.s, Vp2.s - Vn2.s),
+                sp.Eq(v2.s, d * v1.s),
+                # currents are positive into a pin, so the load takes -Ip2
+                sp.Eq(Ip1.s, -d * Ip2.s),
+                sp.Eq(0, Ip1.s + In1.s),
+                sp.Eq(0, Ip2.s + In2.s),
+            ]
+        )
+
+
 class DCMotorSimple(ComponentBase):
     """
     Simple DC motor model (electrical + rotational) with viscous losses.

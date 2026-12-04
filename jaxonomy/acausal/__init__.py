@@ -47,9 +47,13 @@ Supported physical domains (component libraries):
 
 - :mod:`~jaxonomy.acausal.component_library.electrical` —
   voltage/current; Resistor, Capacitor, Inductor, VoltageSource, CurrentSource,
-  Ground, IdealDiode, IdealMotor, CurrentSensor, VoltageSensor.
+  Ground, IdealDiode, IdealMotor, AveragedChopper, CurrentSensor, VoltageSensor.
 - :mod:`~jaxonomy.acausal.component_library.rotational` —
-  angle/torque; Inertia, Spring, Damper, TorqueSource, FixedAngle, sensors.
+  angle/torque; Inertia, Spring, Damper, TorqueSource, FixedAngle, Propeller,
+  sensors.
+- :mod:`~jaxonomy.acausal.component_library.propulsion` —
+  ``electric_propulsion_unit``, a battery-to-thrust unit built from the
+  components above, and ``propeller_rotor_constants``.
 - :mod:`~jaxonomy.acausal.component_library.translational` —
   position/force; Mass, Spring, Damper, ForceSource, FixedPosition, sensors.
 - :mod:`~jaxonomy.acausal.component_library.thermal` —
@@ -102,6 +106,7 @@ from .component_library import (
     fluid,
     hydraulic,
     battery,
+    propulsion,
 )
 from .component_library import fluid_media
 from .component_library.equation_component import EquationComponent
@@ -124,6 +129,7 @@ __all__ = [
     "fluid",
     "hydraulic",
     "battery",
+    "propulsion",
     "AcausalCompilerError",
     "AcausalModelError",
     "fluid_media",

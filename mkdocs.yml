@@ -234,6 +234,7 @@ nav:
           - 04 - System identification: examples/motor_part_4_system_identification.ipynb
           - 05 - Design margins: examples/motor_part_5_design_margins.ipynb
           - 06 - Embedded deployment: examples/motor_part_6_embedded_deployment.ipynb
+          - Propulsion unit, battery to thrust: examples/propulsion_unit_battery_to_thrust.ipynb
       - Smart cargo e-bike series:
           - 01 - Multi-domain model: examples/ebike_part1_smart_cargo.ipynb
           - 02 - Design optimization and sensitivity: examples/ebike_part2_optimization.ipynb

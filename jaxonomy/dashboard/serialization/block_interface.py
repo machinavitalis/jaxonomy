@@ -1676,6 +1676,7 @@ _fcn_map = MappingProxyType(
         # combined motor-inverter model that was ported as IntegratedMotor
         # (T-135) — same contract: trq_req_norm causal input, pos/neg pins,
         # shaft flange, optional heat port.
+        "acausal.electrical.AveragedChopper": _wrap(electrical.AveragedChopper),
         "acausal.electrical.BLDC": _load_only(_wrap(electrical.IntegratedMotor)),
         "acausal.electrical.Battery": _wrap(electrical.Battery),
         "acausal.electrical.Capacitor": _wrap(electrical.Capacitor),
@@ -1710,6 +1711,7 @@ _fcn_map = MappingProxyType(
         "acausal.rotational.IdealWheel": _wrap(rotational.IdealWheel),
         "acausal.rotational.Inertia": _wrap(rotational.Inertia),
         "acausal.rotational.MotionSensor": _wrap(rotational.MotionSensor),
+        "acausal.rotational.Propeller": _wrap(rotational.Propeller),
         "acausal.rotational.SpeedSource": _wrap(rotational.SpeedSource),
         "acausal.rotational.Spring": _wrap(rotational.Spring),
         "acausal.rotational.TorqueSensor": _wrap(rotational.TorqueSensor),

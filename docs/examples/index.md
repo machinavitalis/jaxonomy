@@ -260,6 +260,10 @@ A six-part series taking an interior permanent-magnet synchronous motor from a d
 5. [Design margins under uncertainty](motor_part_5_design_margins.ipynb)
 6. [From JAX to an Arm Cortex-M binary](motor_part_6_embedded_deployment.ipynb)
 
+A companion notebook models a drive from end to end as one acausal network:
+
+- [A propulsion unit, from battery to thrust](propulsion_unit_battery_to_thrust.ipynb) — battery, wiring, averaged speed controller, motor and propeller: thrust step response, voltage sag over a discharge, hover time and its gradients, a `vmap` sweep of propeller diameter and motor constant, and flight at altitude.
+
 <a id="nmpc"></a>
 
 ### 3D quadcopter modeling and control

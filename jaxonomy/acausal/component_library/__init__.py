@@ -9,10 +9,12 @@ from jaxonomy.acausal.component_library import (
     fluid_media,
     hydraulic,
     battery,
+    propulsion,
 )
 
 from jaxonomy.acausal.component_library.electrical import (
     ACVoltageSource,
+    AveragedChopper,
     Battery,
     Capacitor,
     CurrentSensor,
@@ -42,9 +44,15 @@ from jaxonomy.acausal.component_library.rotational import (
     Inertia,
     LeadScrew,
     MotionSensor as RotationalMotionSensor,
+    Propeller,
     Spring as RotationalSpring,
     TorqueSensor,
     TorqueSource,
+)
+from jaxonomy.acausal.component_library.propulsion import (
+    PropulsionUnit,
+    electric_propulsion_unit,
+    propeller_rotor_constants,
 )
 from jaxonomy.acausal.component_library.translational import (
     Damper as TranslationalDamper,
@@ -72,6 +80,13 @@ __all__ = [
     "fluid_media",
     "hydraulic",
     "battery",
+    "propulsion",
+    # Electric propulsion
+    "AveragedChopper",
+    "Propeller",
+    "PropulsionUnit",
+    "electric_propulsion_unit",
+    "propeller_rotor_constants",
     # Battery (T-121)
     "BatteryCellECM",
     "BatteryCellTabular",
