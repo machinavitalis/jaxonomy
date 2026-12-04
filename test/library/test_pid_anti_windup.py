@@ -17,6 +17,7 @@ import pytest
 
 import jaxonomy
 from jaxonomy import library as lib
+from jaxonomy.framework.error import StaticError
 
 pytestmark = pytest.mark.minimal
 
@@ -237,6 +238,29 @@ def test_limits_and_anti_windup_survive_the_model_document(discrete):
         assert dumps(loaded) == first
 
 
+@pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
+def test_a_method_set_on_a_built_pid_runs_from_its_next_context(discrete):
+    """``anti_windup_method`` set on the built block (``Parameter.set``) is
+    the method the next context runs, as a block built with it runs, bit for
+    bit; an unknown one is refused when that context is made."""
+    def output(loop, plant):
+        res = jaxonomy.simulate(loop, loop.create_context(), (0.0, 1.0),
+                                recorded_signals={"y": plant.output_ports[0]})
+        return np.asarray(res.outputs["y"])
+
+    loop, pid, plant = _clamped_loop(discrete, 8.0)
+    clamped = output(loop, plant)
+    pid.parameters["anti_windup_method"].set("back_calc")
+    after = output(loop, plant)
+    fresh_loop, _, fresh_plant = _clamped_loop(discrete, 8.0, method="back_calc")
+    np.testing.assert_array_equal(after, output(fresh_loop, fresh_plant))
+    assert not np.array_equal(after, clamped)
+
+    pid.parameters["anti_windup_method"].set("clamp")
+    with pytest.raises(StaticError, match="pid: .*anti_windup_method must be one of"):
+        loop.create_context()
+
+
 def test_an_unknown_method_or_a_too_short_time_constant_is_refused():
     with pytest.raises(ValueError, match="anti_windup_method"):
         lib.PID(1.0, 1.0, 0.0, 100.0, output_max=1.0, anti_windup_method="clamp")
@@ -244,13 +268,14 @@ def test_an_unknown_method_or_a_too_short_time_constant_is_refused():
         lib.PIDDiscrete(DT, output_max=1.0, anti_windup_method="back_calc", anti_windup_gain=DT / 4)
 
 
-def _clamped_loop(discrete, limit):
-    """A step of 5 into a clamped PID and a first-order plant: the output
-    limits ``limit`` cut the step's first command (8) or never bind (1000)."""
+def _clamped_loop(discrete, limit, method="clamping"):
+    """A step of 5 into a clamped PID (or one of another ``method``) and a
+    first-order plant: the output limits ``limit`` cut the step's first
+    command (8) or never bind (1000)."""
     b = jaxonomy.DiagramBuilder()
     step = b.add(lib.Step(start_value=0.0, end_value=5.0, step_time=0.1, name="step"))
     err = b.add(lib.Adder(2, operators="+-", name="err"))
-    kwargs = dict(output_min=-limit, output_max=limit, anti_windup_method="clamping", name="pid")
+    kwargs = dict(output_min=-limit, output_max=limit, anti_windup_method=method, name="pid")
     pid = b.add(lib.PIDDiscrete(kp=2.0, ki=1.0, kd=0.05, dt=0.01, **kwargs) if discrete
                 else lib.PID(kp=2.0, ki=1.0, kd=0.05, n=50.0, **kwargs))
     plant = b.add(lib.TransferFunction([1.0], [0.5, 1.0], name="plant"))

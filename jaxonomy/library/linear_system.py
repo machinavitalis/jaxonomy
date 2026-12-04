@@ -96,6 +96,18 @@ def _check_anti_windup(block, method, gain, min_gain=0.0):
         )
 
 
+def _configure_anti_windup(block, name, parameters, min_gain=0.0):
+    """Take the block's anti-windup method from its static parameter, as a
+    context is created: one set on the built block (``Parameter.set``) runs
+    from the next context, as any static parameter does. A block built
+    without one has no such parameter and keeps ``"none"``."""
+    method = parameters.get("anti_windup_method")
+    if method is None:
+        return
+    _check_anti_windup(name, method, parameters.get("anti_windup_gain"), min_gain)
+    block._anti_windup_method = method if block._limited else "none"
+
+
 def _clip(u, output_min, output_max):
     """``u`` within the output limits that are set (``None``: no limit)."""
     if output_max is not None:
@@ -524,6 +536,7 @@ class PID(LTISystem):
         return xdot + npa.stack([m * change / (n + (1.0 - m)), (1.0 - m) * change])
 
     def initialize(self, kp, ki, kd, n, initial_state, **kwargs):
+        _configure_anti_windup(self, "PID", kwargs)
         A, B, C, D = self._get_abcd(kp, ki, kd, n)
         initialize_states = npa.array([initial_state, 0.0])
         self._init_state(A, B, C, D, initialize_states)

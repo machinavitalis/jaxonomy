@@ -29,6 +29,7 @@ from ..lazy_loader import LazyLoader
 from .generic import SourceBlock, FeedthroughBlock, ReduceBlock
 from .linear_system import (
     _check_anti_windup,
+    _configure_anti_windup,
     _clip,
     _integral_rate,
     _per_ki,
@@ -1320,6 +1321,7 @@ class PIDDiscrete(LeafSystem):
         dt=None,
         **_kwargs,
     ):
+        _configure_anti_windup(self, "PIDDiscrete", _kwargs, self.dt / 2)
         # T-038a-followup-other-blocks: when an explicit per-block dtype
         # is set, cast the discrete-state seed values (integral / e_prev /
         # e_dot_prev) to that dtype so the strict ``check_types`` pass
