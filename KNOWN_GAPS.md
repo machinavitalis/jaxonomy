@@ -302,29 +302,32 @@ Each entry has the same shape:
   term is skipped; read the coverage of a run (`chart_coverage`) for the
   transitions that never fire
 
-### Linearization — no sampled-data linearization
+### Linearization — sampled-data at one rate
 
 - **Area**: `jaxonomy.linearize` on diagrams with discrete-time blocks
-- **Status**: known limitation
-- **What works**: a continuous-time linearization through
-  `ZeroOrderHold` and `TransportDelay` blocks, passed with gain 1 and
-  their delays reported in `LinearizedSystem.delays` (a `TransportDelay`
+- **Status**: partial
+- **What works**: with `sample_time=dt`, a discrete-time model at that
+  rate: each single-rate sampled block on the path at `dt` (a
+  `PIDDiscrete`, a discrete filter, a `ZeroOrderHold`) carried by its own
+  update, its output held between ticks, and the continuous part
+  discretized by zero-order hold; a loop opened at a sampled controller
+  reads `D(z) G(z)` exactly (`test/library/test_linearize_at_a_sample_time.py`).
+  In continuous time, `ZeroOrderHold` and `TransportDelay` pass with gain 1
+  and their delays reported in `LinearizedSystem.delays` (a `TransportDelay`
   in series on the path, on no inner loop, also as `LinearizedSystem.delay`,
   which `loop_margins` and `frequency_response` apply), or modelled as
   Padé approximants with `pade_order=n`
   (`test/library/test_linear_analysis_on_diagrams.py`)
-- **What doesn't**: a sampled-data (discrete-time or multirate)
-  linearization. A single-rate discrete block on the path (`UnitDelay`,
-  a discrete filter, `Notch`, a `PIDController2DOF` with its setpoint and
-  measurement taken together) enters through its Tustin equivalent with
-  `discrete_blocks="tustin"`, which leaves out the held output's
-  half-sample delay; by default, and always for `Quantizer`, `Relay` and
-  multirate blocks, they are held at their operating-point output, so
-  their dynamics are absent; `linearize` names them in a warning
-- **Workaround**: linearize the continuous plant alone and discretize it
-  with `discretize`, or replace a discrete block with its continuous
-  equivalent for the analysis
-
+- **What doesn't**: a multirate linearization: with `sample_time`, a
+  sampled block on the path at another rate is refused (no rate
+  conversion is made), and the only method is the zero-order hold. A
+  sampled block whose output follows its input between ticks, a
+  `Quantizer` and a `Relay` are held at their operating-point output and
+  named in a warning. In continuous time a single-rate discrete block
+  enters only through its Tustin equivalent (`discrete_blocks="tustin"`),
+  which leaves out the held output's half-sample delay
+- **Workaround**: linearize at each rate the loop runs at, or replace a
+  block at another rate with one at the loop's rate for the analysis
 ### Solver selection — `auto` decides once, at the start
 
 - **Area**: `SimulatorOptions(ode_solver_method="auto")` in `simulate`

@@ -26,6 +26,7 @@ Pure internal refactors live in commits, not here.
 - **A propeller for acausal networks** (`jaxonomy.acausal.rotational.Propeller`, kind `acausal.rotational.Propeller`): thrust and shaft torque from static coefficients or tables against advance ratio, with air density and airspeed from signals; `propulsion.propeller_rotor_constants` gives the matching `k_f` and `k_m`.
 - **A battery-to-thrust propulsion unit** (`jaxonomy.acausal.propulsion.electric_propulsion_unit`; `electrical.AveragedChopper`, kind `acausal.electrical.AveragedChopper`): battery, wiring, a duty-commanded speed controller, motor and propeller as one network, its signals found on the compiled system.
 - **Von Kármán turbulence** (`jaxonomy.library.VonKarmanTurbulence`, kind `core.VonKarmanTurbulence`): seeded MIL-F-8785C gusts from rational filters of order 2 (`u`) and 3 (`v`, `w`), stepped exactly at the sample time; it takes `DrydenTurbulence`'s arguments, `dryden_low_altitude`'s among them.
+- **A loop through a sampled block linearized at its rate** (`linearize(..., sample_time=dt, rate_conversion="zoh")`): a discrete-time model, as Simulink Control Design's `SampleTime` option gives. Each single-rate sampled block on the path at that rate (a `PIDDiscrete`, a discrete filter, a `ZeroOrderHold`) is carried by its own update with its output held between ticks, and the continuous part is discretized by zero-order hold, so a loop opened at a sampled controller reads `D(z) G(z)` and `loop_margins` reads its margins.
 
 ### Changed
 

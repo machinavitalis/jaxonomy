@@ -824,6 +824,8 @@ def linearize(
     discrete_blocks: str = "hold",
     open_at=None,
     openings=(),
+    sample_time=None,
+    rate_conversion: str = "zoh",
 ) -> "LinearizedSystem":
     """Linearize the system about an operating point specified by the base context.
 
@@ -882,6 +884,23 @@ def linearize(
     ``Δt/2`` it leaves out.  Blocks that are not single-rate filters stay
     held.
 
+    ``sample_time=Δt`` linearizes at that rate instead, as Simulink Control
+    Design's ``SampleTime`` option does: the result is a discrete-time
+    model (``dt`` set) whose margins and responses read directly.  Each
+    single-rate sampled block on the path at that rate (a ``PIDDiscrete``,
+    a discrete filter, a ``ZeroOrderHold``, ...) is carried exactly by its
+    own update and its output held between ticks, and the continuous part is
+    discretized by ``rate_conversion``, the zero-order hold (``"zoh"``, the
+    only method): the continuous states move over a period with the
+    injected input and the sampled outputs held.  The input is taken at the
+    ticks and held, and the output read just after each tick.  A loop opened
+    at a sampled controller's output is then the controller times the
+    zero-order-hold equivalent of the plant, ``D(z) G(z)``.  A sampled block
+    on the path at another rate is refused (no rate conversion between
+    sample times is made); a block with no sampled realization (a
+    ``Quantizer``, a ``Relay``) is held, named in one warning.
+    ``pade_order`` and ``discrete_blocks="tustin"`` do not apply with it.
+
     Note: Deprecated return type. Previously returned LTISystem directly, now returns 
     a LinearizedSystem object. Use `.to_lti()` on the result if you need an LTISystem block.
     """
@@ -897,6 +916,7 @@ def linearize(
                 "linearize(): discrete_blocks must be 'hold' or 'tustin'; got "
                 f"{discrete_blocks!r}."
             )
+        sample_time = _sample_time(sample_time, rate_conversion, pade_order, discrete_blocks)
         with _restore_input_ports(system), contextlib.ExitStack() as held:
             opened = _OpenedLoop(system, open_at)
             others = [_OpenedLoop(system, sig) for sig in openings]
@@ -907,7 +927,7 @@ def linearize(
             opened.cuts = tuple(other.source for other in others)
             T = _linearize(
                 system, base_context, opened, opened.measured, pade_order,
-                None, discrete_blocks, opened=opened,
+                None, discrete_blocks, opened=opened, sample_time=sample_time,
             )
         return dataclasses.replace(T, C=-T.C, D=-T.D)
 
@@ -947,11 +967,42 @@ def linearize(
             "linearize(): discrete_blocks must be 'hold' or 'tustin'; got "
             f"{discrete_blocks!r}."
         )
+    sample_time = _sample_time(sample_time, rate_conversion, pade_order, discrete_blocks)
     with _restore_input_ports(system):
         return _linearize(
             system, base_context, input_port, output_port, pade_order,
-            input_value, discrete_blocks,
+            input_value, discrete_blocks, sample_time=sample_time,
         )
+
+
+def _sample_time(sample_time, rate_conversion, pade_order, discrete_blocks):
+    """``sample_time`` as a float, checked with the options it goes with;
+    ``None`` for a continuous-time linearization."""
+    if sample_time is None:
+        return None
+    if rate_conversion != "zoh":
+        raise ValueError(
+            "linearize(): rate_conversion must be 'zoh' (the zero-order "
+            f"hold); got {rate_conversion!r}."
+        )
+    dt = _concrete_float(sample_time)
+    if dt is None or not np.isfinite(dt) or dt <= 0:
+        raise ValueError(
+            "linearize(): sample_time must be a positive number of seconds "
+            f"(the rate to linearize at); got {sample_time!r}."
+        )
+    if pade_order:
+        raise ValueError(
+            "linearize(): pade_order applies to a continuous-time model; "
+            "with sample_time a TransportDelay is passed with its delay."
+        )
+    if discrete_blocks != "hold":
+        raise ValueError(
+            "linearize(): discrete_blocks='tustin' makes a continuous "
+            "equivalent; with sample_time each sampled block is carried at "
+            "its own rate."
+        )
+    return dt
 
 
 class _NoInput:
@@ -1059,7 +1110,7 @@ def _series_delay(system, passed, base_context, entry, exit_id, connections, cut
 
 def _linearize(
     system, base_context, input_port, output_port, pade_order, input_value,
-    discrete_blocks, opened=None,
+    discrete_blocks, opened=None, sample_time=None,
 ):
     xc0 = base_context.continuous_state
     u0 = jnp.asarray(
@@ -1117,6 +1168,11 @@ def _linearize(
     passed, held = _blocks_without_continuous_linearization(
         system, input_port, output_port, entry=entry,
     )
+    if sample_time is not None:
+        return _linearize_sampled(
+            system, base_context, input_port, output_port, u0, passed, held,
+            sample_time, opened,
+        )
     converted = []
     if discrete_blocks == "tustin" and held:
         with input_port.fixed(u0), _pass_through(passed):
@@ -1231,37 +1287,284 @@ def _linearize(
     operating_point = {"x": xc0[0] if extra else xc0, "u": u0}
 
     delay = 0.0
-    if passed and not pade and not isinstance(input_port, _NoInput):
-        from ..framework.diagram import Diagram
-        from ..framework.flatten import leaf_connections, _resolve_input_locator
-
-        if opened is not None:
-            entry = {p.system.system_id for p in opened.consumers}
-            exit_id, connections, cuts = (
-                opened.source[0].system_id, opened.connections,
-                (opened.source, *opened.cuts),
-            )
-        elif isinstance(system, Diagram):
-            connections, cuts = leaf_connections(system), ()
-            if input_port.system is system:
-                entry = {
-                    leaf.system_id
-                    for loc, i in system._input_port_map.items() if i == input_port.index
-                    for leaf, _ in _resolve_input_locator(system, loc)
-                }
-            else:
-                entry = {input_port.system.system_id}
-            exit_id = _exit_leaf_id(system, output_port)
-        else:
-            entry = None
-        if entry is not None:
-            delay = _series_delay(
-                system, passed, base_context, entry, exit_id, connections, cuts
-            )
+    if passed and not pade:
+        delay = _transfer_delay(
+            system, base_context, input_port, output_port, passed, opened
+        )
 
     return LinearizedSystem(
         A=A, B=B, C=C, D=D, operating_point=operating_point,
         delays={} if pade else delays, delay=delay,
+    )
+
+
+def _transfer_delay(system, base_context, input_port, output_port, passed, opened):
+    """The pure delay of the transfer from ``input_port`` to ``output_port``
+    that the TransportDelay blocks in ``passed`` add (``_series_delay``)."""
+    from ..framework.diagram import Diagram
+    from ..framework.flatten import leaf_connections, _resolve_input_locator
+
+    if isinstance(input_port, _NoInput):
+        return 0.0
+    if opened is not None:
+        entry = {p.system.system_id for p in opened.consumers}
+        exit_id, connections, cuts = (
+            opened.source[0].system_id, opened.connections,
+            (opened.source, *opened.cuts),
+        )
+    elif isinstance(system, Diagram):
+        connections, cuts = leaf_connections(system), ()
+        if input_port.system is system:
+            entry = {
+                leaf.system_id
+                for loc, i in system._input_port_map.items() if i == input_port.index
+                for leaf, _ in _resolve_input_locator(system, loc)
+            }
+        else:
+            entry = {input_port.system.system_id}
+        exit_id = _exit_leaf_id(system, output_port)
+    else:
+        return 0.0
+    return _series_delay(
+        system, passed, base_context, entry, exit_id, connections, cuts
+    )
+
+
+@dataclass(frozen=True)
+class _SampledRealization:
+    """A single-rate sampled block at its own rate, in deviation form: at
+    each tick its state moves as ``q' = Ad q + Bd u`` and its outputs, every
+    port's flattened in port order, are set to ``y = Cd q + Dd u`` and held
+    until the next tick, ``u`` being its input at the tick (``y0`` its
+    outputs at the operating point, ``like`` each port's shape and dtype)."""
+
+    Ad: Any
+    Bd: Any
+    Cd: Any
+    Dd: Any
+    y0: Any
+    dt: float
+    like: tuple
+
+
+def _sampled_realization(block, context):
+    """The realization of a single-rate sampled block (its outputs held
+    between ticks), or ``None`` when ``block`` is not one: the blocks
+    :func:`_tustin_equivalent` takes, with any number of outputs, less one
+    with an output that, read between ticks, follows its input. Called with
+    the system's input fixed, so the block's input evaluates."""
+    from jax.flatten_util import ravel_pytree
+
+    parts = _single_rate_parts(block, context, several_outputs=True)
+    if parts is None:
+        return None
+    updates, outs, dt, sub, xd0, u0s = parts
+    xd_flat, unravel_xd = ravel_pytree(xd0)
+    splits = np.cumsum([int(np.prod(u.shape)) for u in u0s])[:-1].tolist()
+
+    def with_state(xd):
+        if not updates:
+            return context
+        return context.with_subcontext(
+            block.system_id, sub.with_discrete_state(unravel_xd(xd))
+        )
+
+    def with_inputs(stack, u):
+        for port, part, u_in in zip(block.input_ports, jnp.split(u, splits), u0s):
+            stack.enter_context(port.fixed(part.reshape(u_in.shape)))
+
+    def step(xd, u):
+        # The update and the output events all read the state before the tick;
+        # an output without its own event is read after it, from the new state.
+        with contextlib.ExitStack() as stack:
+            with_inputs(stack, u)
+            ctx = with_state(xd)
+            xd_next = (
+                ravel_pytree(updates[0].callback(ctx).discrete_state)[0]
+                if updates else xd
+            )
+            ys = [
+                out.event.callback(ctx).cache[out.cache_index]
+                if out.event is not None else out.eval(with_state(xd_next))
+                for out in outs
+            ]
+        return xd_next, [jnp.asarray(y) for y in ys]
+
+    def tick(xd, u):
+        xd_next, ys = step(xd, u)
+        return xd_next, jnp.concatenate([jnp.ravel(y) for y in ys])
+
+    u_flat = jnp.concatenate([jnp.ravel(u) for u in u0s])
+    xd_next0, ys0 = step(xd_flat, u_flat)
+    y0 = jnp.concatenate([jnp.ravel(y) for y in ys0])
+    (Ad, Bd), (Cd, Dd) = jax.jacfwd(tick, argnums=(0, 1))(xd_flat, u_flat)
+    unheld = [out for out in outs if out.event is None]
+    if unheld:
+        def between(u):
+            with contextlib.ExitStack() as stack:
+                with_inputs(stack, u)
+                return jnp.concatenate([
+                    jnp.ravel(jnp.asarray(out.eval(with_state(xd_next0)))) for out in unheld
+                ])
+
+        follows = jax.jacfwd(between)(u_flat)
+        if not isinstance(follows, jax.core.Tracer) and np.any(np.asarray(follows) != 0):
+            return None  # not held between ticks: no sampled realization
+    like = tuple((tuple(jnp.shape(y)), y.dtype) for y in ys0)
+    return _SampledRealization(Ad, Bd, Cd, Dd, y0, dt, like)
+
+
+class _held_outputs:
+    """Within the block, each output of each sampled block is the held value
+    its slice of ``yv`` gives, in the port's own shape and dtype."""
+
+    def __init__(self, sampled, yv):
+        self.sampled, self.yv = sampled, yv
+
+    def __enter__(self):
+        self.saved = [
+            (port, port._callback) for b, _ in self.sampled for port in b.output_ports
+        ]
+        start = 0
+        for block, r in self.sampled:
+            for port, (shape, dtype) in zip(block.output_ports, r.like):
+                size = int(np.prod(shape))
+                value = self.yv[start:start + size]
+                start += size
+
+                def _out(ctx, value=value, shape=shape, dtype=dtype):
+                    return value.reshape(shape).astype(dtype)
+
+                port._callback = _out
+        return self
+
+    def __exit__(self, *exc):
+        for port, cb in self.saved:
+            port._callback = cb
+        return False
+
+
+def _linearize_sampled(
+    system, base_context, input_port, output_port, u0, passed, held,
+    sample_time, opened,
+):
+    """The discrete-time linearization at ``sample_time`` (see
+    :func:`linearize`): each sampled block on the path at that rate carried
+    by its own update, the continuous part discretized by zero-order hold."""
+    from jax.flatten_util import ravel_pytree
+    from jax.scipy.linalg import expm
+    import warnings
+    from .dynamics import ZeroOrderHold
+
+    T = float(sample_time)
+    candidates = [b for b in passed if isinstance(b, ZeroOrderHold)] + list(held)
+    passed = [b for b in passed if not isinstance(b, ZeroOrderHold)]
+    sampled, still, other_rate, back = [], [], [], []
+    with input_port.fixed(u0), _pass_through(passed):
+        for b in candidates:
+            r = _sampled_realization(b, base_context)
+            if r is None:
+                (back if isinstance(b, ZeroOrderHold) else still).append(b)
+            elif not np.isclose(r.dt, T, rtol=1e-9, atol=0.0):
+                other_rate.append((b, r.dt))
+            else:
+                sampled.append((b, r))
+    passed += back  # a hold with no sampled realization passes, as in continuous time
+    if other_rate:
+        raise ValueError(
+            f"linearize(): sample_time={T:g} s, but these sampled blocks on "
+            "the path run at another rate: "
+            + ", ".join(
+                f"{_block_label(b)} ({type(b).__name__}, every {dt:g} s)"
+                for b, dt in other_rate
+            )
+            + ". Linearize at their rate (rate conversion between sample "
+            "times is not made)."
+        )
+    if still:
+        warnings.warn(
+            "linearize(): these blocks have no sampled linearization at "
+            f"{T:g} s and were held at their operating-point output (zero "
+            "gain): "
+            + ", ".join(f"{_block_label(b)} ({type(b).__name__})" for b in still)
+            + ".",
+            UserWarning,
+            stacklevel=4,
+        )
+
+    xc0 = base_context.continuous_state
+    x0, unravel_x = ravel_pytree(xc0)
+    w0 = jnp.ravel(u0)
+    y0 = (
+        jnp.concatenate([jnp.ravel(r.y0) for _, r in sampled])
+        if sampled else jnp.zeros(0, dtype=x0.dtype if x0.size else w0.dtype)
+    )
+
+    def F(x, w, yv):
+        context = base_context.with_continuous_state(unravel_x(x))
+        with input_port.fixed(w.reshape(jnp.shape(u0)).astype(jnp.asarray(u0).dtype)), \
+                _pass_through(passed), _held_outputs(sampled, yv):
+            xdot = ravel_pytree(system.eval_time_derivatives(context))[0] if x.size else x
+            z = jnp.ravel(jnp.asarray(output_port.eval(context)))
+            ins = [
+                jnp.ravel(jnp.asarray(port.eval(context)))
+                for block, _ in sampled for port in block.input_ports
+            ]
+        u_in = jnp.concatenate(ins) if ins else jnp.zeros(0, dtype=z.dtype)
+        return xdot, z, u_in
+
+    (A, Bw, E), (C, Dw, H), (Cu, Du, Fy) = jax.jacfwd(F, argnums=(0, 1, 2))(x0, w0, y0)
+
+    def block_diag(mats, rows, cols):
+        out = jnp.zeros((rows, cols), dtype=A.dtype)
+        i = j = 0
+        for M in mats:  # each 2-D, from jacfwd of flat vectors
+            out = out.at[i:i + M.shape[0], j:j + M.shape[1]].set(M)
+            i, j = i + M.shape[0], j + M.shape[1]
+        return out
+
+    n, nw, ny = x0.size, w0.size, y0.size
+    nq = sum(r.Ad.shape[0] for _, r in sampled)
+    nu = Cu.shape[0]
+    Ad = block_diag([r.Ad for _, r in sampled], nq, nq)
+    Bd = block_diag([r.Bd for _, r in sampled], nq, nu)
+    Cd = block_diag([r.Cd for _, r in sampled], ny, nq)
+    Dd = block_diag([r.Dd for _, r in sampled], ny, nu)
+
+    # Zero-order hold over one period: the continuous states move with the
+    # injected input and the sampled outputs held.
+    M = jnp.zeros((n + nw + ny,) * 2, dtype=A.dtype)
+    M = M.at[:n, :n].set(A).at[:n, n:n + nw].set(Bw).at[:n, n + nw:].set(E)
+    eM = expm(M * T)
+    Phi, Gw, Gy = eM[:n, :n], eM[:n, n:n + nw], eM[:n, n + nw:]
+
+    # At a tick every sampled block reads its input from the values before
+    # the tick: the continuous state, the injected input and the outputs the
+    # sampled blocks held until then (``yh``), which are kept as states only
+    # when one sampled block feeds another.
+    keep_yh = isinstance(Fy, jax.core.Tracer) or bool(np.any(np.asarray(Fy) != 0))
+    nh = ny if keep_yh else 0
+    Fh = Fy if keep_yh else jnp.zeros((nu, 0), dtype=A.dtype)
+    # y = Dd Cu x + Cd q + Dd Fh yh + Dd Du w
+    Yx, Yq, Yh, Yw = Dd @ Cu, Cd, Dd @ Fh, Dd @ Du
+    Ad_rows = [
+        jnp.hstack([Phi + Gy @ Yx, Gy @ Yq, Gy @ Yh]),
+        jnp.hstack([Bd @ Cu, Ad, Bd @ Fh]),
+    ]
+    B_rows = [Gw + Gy @ Yw, Bd @ Du]
+    if keep_yh:
+        Ad_rows.append(jnp.hstack([Yx, Yq, Yh]))
+        B_rows.append(Yw)
+    A_s = jnp.vstack(Ad_rows) if n + nq + nh else jnp.zeros((0, 0), dtype=A.dtype)
+    B_s = jnp.vstack(B_rows) if n + nq + nh else jnp.zeros((0, nw), dtype=A.dtype)
+    C_s = jnp.hstack([C + H @ Yx, H @ Yq, H @ Yh])
+    D_s = Dw + H @ Yw
+
+    delay = _transfer_delay(system, base_context, input_port, output_port, passed, opened) if passed else 0.0
+    delays = {_block_label(b): _delay_of(b, base_context) for b in passed}
+    return LinearizedSystem(
+        A=A_s, B=B_s, C=C_s, D=D_s, operating_point={"x": xc0, "u": u0},
+        dt=T, delays=delays, delay=delay,
     )
 
 
@@ -1440,25 +1743,26 @@ def _concrete_float(value):
         return None
 
 
-def _tustin_equivalent(block, context):
-    """The Tustin continuous equivalent of a single-rate discrete block at
-    the operating point in ``context``, or ``None`` when ``block`` is not one
-    (several ports, a mode, zero crossings, several rates, a non-float state).
-    Called with the system's input fixed, so the block's input evaluates."""
-    from jax.flatten_util import ravel_pytree
+def _single_rate_parts(block, context, several_outputs=False):
+    """``(updates, outputs, dt, subcontext, discrete_state, inputs)`` of a
+    single-rate discrete block at the operating point in ``context``, or
+    ``None`` when ``block`` is not one (several output ports unless
+    ``several_outputs``, a mode, zero crossings, several rates, a non-float
+    state or input)."""
     from ..framework import LeafSystem
 
     if not isinstance(block, LeafSystem):
         return None
-    if not block.input_ports or len(block.output_ports) != 1:
+    if not block.input_ports or not block.output_ports:
+        return None
+    if len(block.output_ports) != 1 and not several_outputs:
         return None
     if getattr(block, "_default_mode", None) is not None or block.has_zero_crossing_events:
         return None
     updates = [ev for ev in block._state_update_events if ev is not None]
-    out = block.output_ports[0]
+    outs = list(block.output_ports)
     periods = [ev.event_data.period for ev in updates]
-    if out.event is not None:
-        periods.append(out.event.event_data.period)
+    periods += [out.event.event_data.period for out in outs if out.event is not None]
     periods = [_concrete_float(p) for p in periods]
     if len(updates) > 1 or not periods or None in periods or len(set(periods)) != 1:
         return None
@@ -1476,6 +1780,20 @@ def _tustin_equivalent(block, context):
     u0s = [jnp.asarray(port.eval(context)) for port in block.input_ports]
     if not all(jnp.issubdtype(u.dtype, jnp.inexact) for u in u0s):
         return None
+    return updates, outs, dt, sub, xd0, u0s
+
+
+def _tustin_equivalent(block, context):
+    """The Tustin continuous equivalent of a single-rate discrete block at
+    the operating point in ``context``, or ``None`` when ``block`` is not one
+    (several ports, a mode, zero crossings, several rates, a non-float state).
+    Called with the system's input fixed, so the block's input evaluates."""
+    from jax.flatten_util import ravel_pytree
+
+    parts = _single_rate_parts(block, context)
+    if parts is None:
+        return None
+    updates, (out,), dt, sub, xd0, u0s = parts
     xd_flat, unravel_xd = ravel_pytree(xd0)
     sizes = [int(np.prod(u.shape)) for u in u0s]
     splits = np.cumsum(sizes)[:-1].tolist()
