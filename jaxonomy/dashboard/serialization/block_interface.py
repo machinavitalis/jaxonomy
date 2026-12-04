@@ -1648,6 +1648,7 @@ _fcn_map = MappingProxyType(
         "core.Stack": StackBlock,
         "core.StackDemux": StackDemuxBlock,
         "core.StackMux": _wrap_reducer(library.Mux),
+        "core.StandardAtmosphere": _wrap(library.StandardAtmosphere),
         "core.StateMachine": StateMachineBlock,
         "core.StateSpace": StateSpaceBlock,
         "core.Step": _wrap(library.Step),
@@ -1663,6 +1664,7 @@ _fcn_map = MappingProxyType(
         "core.VideoSink": VideoSinkBlock,
         "core.VideoSource": _wrap(library.VideoSource),
         "core.WhiteNoise": WhiteNoiseBlock,
+        "core.WindShear": _wrap(library.WindShear),
         "core.ZeroCrossingTriggeredSubsystem": _wrap_container(
             ZeroCrossingTriggeredSubsystem
         ),

@@ -145,6 +145,49 @@ trigger), run one scenario per `FaultSpec` as one batch with
 `simulate_faults`, and read each scenario's deadline with
 `check_safe_state` (on a fixed results grid for exact times).
 
+### Atmosphere and wind
+
+`jx.library.StandardAtmosphere` (kind `core.StandardAtmosphere`) gives the
+International Standard Atmosphere up to 20 km from geometric altitude above
+mean sea level: temperature (K), pressure (Pa), density (kg/m³) and speed of
+sound (m/s), with `delta_temperature` for a non-standard day at unchanged
+pressure; `isa_atmosphere`, `isa_density`, `isa_speed_of_sound`, ... are the
+same as pure functions. `WindShear` (`core.WindShear`, and `wind_shear`) is a
+steady wind from the height above ground, by a power or a logarithmic law: the
+air's velocity in the world frame, east-north-up, m/s (north-east-down:
+`[w[1], w[0], -w[2]]`), which a vehicle subtracts from its own velocity.
+`from_direction` is the compass bearing the wind blows *from*, rad.
+`dryden_low_altitude(height, wind_speed_6m)` is MIL-F-8785C's low-altitude
+turbulence as `DrydenTurbulence`'s own arguments; its `[u, v, w]` are along the
+mean wind, across it and vertical, so rotate them before adding them to a
+world-frame wind.
+
+```python
+import jaxonomy as jx
+from jaxonomy import library as lib
+
+assert abs(float(lib.isa_density(3000.0, 10.0)) - 0.877) < 1e-3
+
+b = jx.DiagramBuilder()
+height = b.add(lib.Constant(30.0, name="height"))
+air = b.add(lib.StandardAtmosphere(name="air"))
+shear = b.add(lib.WindShear(8.0, reference_height=10.0, from_direction=4.712, name="wind"))
+gusts = b.add(lib.DrydenTurbulence(
+    0.05, airspeed=20.0, seed=1, name="gusts",
+    **lib.dryden_low_altitude(30.0, 7.7),   # 7.7 m/s at 6 m: light turbulence
+))
+b.connect(height.output_ports[0], air.input_ports[0])   # ground at sea level
+b.connect(height.output_ports[0], shear.input_ports[0])
+diagram = b.build()
+res = jx.simulate(
+    diagram, diagram.create_context(), (0.0, 5.0),
+    recorded_signals={"density": air.output_ports[2], "wind": shear.output_ports[0],
+                      "gust": gusts.output_ports[0]},
+)
+assert res.outputs["wind"][-1, 0] > 8.0        # from the west: blowing east
+assert res.outputs["gust"].shape[1] == 3
+```
+
 ### Analysis and optimization
 
 - `linearize(...)` → a `LinearizedSystem`; analytical helpers (`bode_data`,

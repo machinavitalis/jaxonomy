@@ -925,8 +925,14 @@ Each entry has the same shape:
   a campaign that maps pass and fail over a box and brackets the
   boundary (`test/uq/test_campaign.py`)
 - **What doesn't**: Dryden only, no von Kármán form; intensities and
-  scale lengths are not tabulated by altitude or exceedance; no
-  rotational gust components. The sensor's bias-instability floor holds
+  scale lengths by altitude only for the low-altitude model
+  (`dryden_low_altitude`, 10 ft to 1000 ft): none by probability of
+  exceedance, and no interpolation to the high-altitude model between
+  1000 ft and 2000 ft; no rotational gust components.
+  `DrydenTurbulence`'s default `length_v` and `length_w`, 266.7 m, are
+  MIL-HDBK-1797's numbers, whose spectra are written in `2 L`; the
+  spectra the block uses are MIL-F-8785C's, whose lengths above 2000 ft
+  are 533.4 m, so pass `length_v=533.4, length_w=533.4` for those. The sensor's bias-instability floor holds
   from about 30 sample periods to about 1000 s; it has no turn-on bias;
   its latency is a whole number of samples; a dropout is independent per
   sample and loses every channel together. `allan_terms` fits the white
@@ -936,6 +942,23 @@ Each entry has the same shape:
   between neighbouring samples of opposite outcome
 - **Workaround**: shape a von Kármán spectrum with a transfer function
   driven by `WhiteNoise`; add samples where the boundary matters
+
+### Standard atmosphere and wind — scope
+
+- **Area**: `StandardAtmosphere`, `isa_atmosphere`, `WindShear`
+- **Status**: partial
+- **What works**: the standard atmosphere to 20 km
+  (`test/library/test_standard_atmosphere.py`); a steady horizontal wind
+  by a power or logarithmic law (`test/library/test_wind.py`)
+- **What doesn't**: no layers above 20 km (the isothermal layer is
+  carried on); a non-standard day is a temperature offset only, with no
+  pressure setting or humidity; the wind does not turn with height and
+  knows no terrain. The booster example
+  (`docs/examples/booster_part_3_atmosphere_and_phases.ipynb`) defines
+  its own exponential density and sea-level speed of sound instead of
+  these functions
+- **Workaround**: above 20 km, supply the properties from a table; add a
+  wind of your own to the shear profile
 
 ### Faults, runtime assurance and library parts — scope
 

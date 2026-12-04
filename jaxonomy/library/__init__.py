@@ -115,6 +115,16 @@ from .primitives import (
     UnitDelay,
     ZeroOrderHold,
 )
+from .atmosphere import (
+    AtmosphereState,
+    StandardAtmosphere,
+    isa_atmosphere,
+    isa_density,
+    isa_pressure,
+    isa_speed_of_sound,
+    isa_temperature,
+)
+from .wind import WindShear, wind_shear, dryden_low_altitude
 from .battery_cell import BatteryCell
 from .battery_pack import BatteryPack
 from .drives import (
@@ -460,6 +470,16 @@ __all__ = [
     "Backlash",
     "Constant",
     "Sine",
+    "AtmosphereState",
+    "StandardAtmosphere",
+    "isa_atmosphere",
+    "isa_density",
+    "isa_pressure",
+    "isa_speed_of_sound",
+    "isa_temperature",
+    "WindShear",
+    "wind_shear",
+    "dryden_low_altitude",
     "BatteryCell",
     "BatteryPack",
     "PMSM",

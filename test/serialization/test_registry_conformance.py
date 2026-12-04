@@ -819,6 +819,15 @@ FACTORIES = _single_kinds({
     "core.DrydenTurbulence": (
         lambda: library.DrydenTurbulence(0.05, 30.0, 1.5, 1.2, 0.9, length_u=300.0, seed=7, name="blk")
     ),
+    "core.StandardAtmosphere": (
+        lambda: library.StandardAtmosphere(delta_temperature=12.0, name="blk")
+    ),
+    "core.WindShear": (
+        lambda: library.WindShear(
+            7.5, reference_height=6.096, from_direction=2.5, law="log",
+            roughness_length=0.05, name="blk",
+        )
+    ),
     "core.Fault": (
         lambda: library.Fault("offset", value=0.5, t_start=1.0, duration=2.0, name="blk")
     ),

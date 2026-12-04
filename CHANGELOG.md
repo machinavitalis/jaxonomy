@@ -20,6 +20,9 @@ Pure internal refactors live in commits, not here.
 - **A compiled network names the starts it chose** (`AcausalSystem.chosen_starts`, `jaxonomy.acausal.ChosenStart`): where a physical network fixes fewer starting values than its states need, the index reduction gives the rest their declared or default starts, and the compiled system names each one, as Modelica's tools name an under-determined initialisation's: its part, the part's kind, the variable (perhaps a derivative, as a capacitor's `dV`) and the value.
 - **A diff of the declared parameters only** (`diff_models(..., declared_only=True)`): each block's parameters as its model document writes them, by the block's own names, leaving out the values derived from them (a `PID`'s or a transfer function's `A`, `B`, `C` and `D`). The default output is unchanged.
 - **A batch takes a parameter by its document's name** (`simulate_batch`, `resolve_parameter_path`): `"Speed controller.Kp"` names a `PID`'s `kp` as its model document writes it, beside the block's own `"Speed controller.kp"`.
+- **The International Standard Atmosphere** (`jaxonomy.library.StandardAtmosphere`, kind `core.StandardAtmosphere`; `isa_atmosphere`, `isa_density`, `isa_speed_of_sound`, ...): temperature, pressure, density and speed of sound up to 20 km from geometric altitude, with a temperature offset for a non-standard day.
+- **Steady wind with a shear profile** (`jaxonomy.library.WindShear`, kind `core.WindShear`; `wind_shear`): the world-frame (east-north-up) wind at a height above ground, by a power or a logarithmic law.
+- **Low-altitude turbulence parameters** (`jaxonomy.library.dryden_low_altitude`): MIL-F-8785C's Dryden scale lengths and intensities from height and the wind at 6 m, as `DrydenTurbulence`'s own arguments.
 
 ### Changed
 
