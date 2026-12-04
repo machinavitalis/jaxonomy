@@ -3841,6 +3841,18 @@ class PIDController2DOF(LeafSystem):
         return e_dot
 
     # T-127-followup-anti-windup ------------------------------------------
+    @staticmethod
+    def _clamped_integral(e_int, integral_next, e_i, excess):
+        """The integral after a tick with clamping: ``e_int`` held where the
+        output is beyond a limit (``excess`` nonzero) and ``e_i`` pushes it
+        further, ``integral_next`` elsewhere. The selection has no
+        comparison, ``sign`` or ``where`` (the operations code generators
+        take) and no derivative of its own; it selects what the comparisons
+        selected (``_pushing``), and each value is taken whole (times 1, plus
+        the other times 0), so the result is that value bit for bit."""
+        pushing = _pushing(e_i, excess)
+        return integral_next * (1.0 - pushing) + e_int * pushing
+
     def _saturate(self, u, **params):
         """Clip ``u`` to ``[output_min, output_max]`` when configured.
 
@@ -3984,20 +3996,8 @@ class PIDController2DOF(LeafSystem):
                         (u_unsat - u_sat) / tt * self.dt, ki_aw
                     )
                 elif self._anti_windup_method == "clamping":
-                    # Integrator-tracking: only update when the controller
-                    # is not pushing further into saturation.  ``saturating``
-                    # is True when we are clamped AND the error sign matches
-                    # the direction of saturation (positive sat → positive
-                    # e_i pushes harder; negative sat → negative e_i pushes
-                    # harder).  Use ``where`` for differentiability: gradient
-                    # is zero on the clamped branch.
-                    sat_excess = u_unsat - u_sat  # >0 if hit upper, <0 if lower
-                    pushing_further = npa.logical_and(
-                        sat_excess != 0,
-                        npa.sign(e_i) == npa.sign(sat_excess),
-                    )
-                    integral_next = npa.where(
-                        pushing_further, e_int, integral_next
+                    integral_next = self._clamped_integral(
+                        e_int, integral_next, e_i, u_unsat - u_sat
                     )
             # T-127-followup-tracking-mode -----------------------------
             # Bumpless transfer: nudge the integrator toward the value

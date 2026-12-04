@@ -429,6 +429,54 @@ def test_the_discrete_clamped_pids_update_holds_no_comparison_sign_or_select():
     assert not (seen & refused), sorted(seen & refused)
 
 
+def _clamped_integral_with_where(e_int, integral_next, e_i, excess):
+    """``PIDController2DOF``'s clamping as it was written, with ``sign`` and ``where``."""
+    pushing = jnp.logical_and(excess != 0, jnp.sign(e_i) == jnp.sign(excess))
+    return jnp.where(pushing, e_int, integral_next)
+
+
+@pytest.mark.parametrize("integrator_method", ["forward_euler", "backward_euler", "trapezoidal"])
+def test_the_2dof_clamped_pid_on_the_dc_motor_runs_bit_for_bit_as_before(monkeypatch, integrator_method):
+    """The 2-DOF PID with clamping, setpoint and measurement wired, on this
+    module's DC motor from rest to 40 rad/s against its 12 V limit: every
+    recorded sample the same, bit for bit, as with its clamping written with
+    ``sign`` and ``where``."""
+
+    def recorded():
+        b = jaxonomy.DiagramBuilder()
+        m = b.add(motor())
+        p = b.add(lib.PIDController2DOF(
+            DT, kp=KP, ki=KI, kd=0.0, output_min=-V_MAX, output_max=V_MAX, anti_windup_method="clamping",
+            integrator_method=integrator_method, enable_output_integrator=True, name="pid"))
+        r = b.add(lib.Constant(W_REF, name="ref"))
+        b.connect(r.output_ports[0], p.input_ports[0])
+        b.connect(m.output_ports[0], p.input_ports[1])
+        b.connect(p.output_ports[0], m.input_ports[0])
+        return run(b.build(name="loop"), m, p, 1.0)
+
+    t, now = recorded()
+    assert np.max(np.abs(now["u"])) == V_MAX  # the limit binds
+    monkeypatch.setattr(lib.PIDController2DOF, "_clamped_integral", staticmethod(_clamped_integral_with_where))
+    t_before, before = recorded()
+    assert np.array_equal(t, t_before)
+    for name in now:
+        assert np.array_equal(now[name].view(np.uint64), before[name].view(np.uint64)), name
+
+
+def test_the_2dof_pids_clamping_holds_no_comparison_sign_or_select():
+    """The 2-DOF PID's clamping, traced, holds only operations code
+    generators take, and selects what its comparisons selected."""
+    import jax
+
+    clamp = lib.PIDController2DOF._clamped_integral
+    seen = {e.primitive.name for e in jax.make_jaxpr(clamp)(0.5, 0.1, 1.0, 2.0).jaxpr.eqns}
+    refused = {"sign", "and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "select_n"}
+    assert not (seen & refused), sorted(seen & refused)
+    for e_i in (-1.0, 0.0, 2.0):
+        for excess in (-3.0, 0.0, 4.0):
+            assert float(clamp(0.5, 0.6, e_i, excess)) == float(_clamped_integral_with_where(0.5, 0.6, e_i, excess))
+
+
 def test_a_gradient_through_simulate_after_the_context_is_made_again():
     """Through ``simulate``: the clamped loop run forward, its context
     created again, then ``jax.grad`` of a final-state cost by ``ki``, which
