@@ -194,12 +194,16 @@ _SCALARS = (bool, int, float, complex, str, bytes, type(None))
 
 def _same_value(a: Any, b: Any, depth: int) -> bool:
     """Whether ``a`` and ``b`` are interchangeable inside a callback: the same
-    object, equal scalars, the same function of the same objects, or tuples of
-    such."""
+    object, equal scalars of one type (floats bit for bit, so ``0.0`` is not
+    ``-0.0``), the same function of the same objects, or tuples of such."""
     if a is b:
         return True
     if type(a) is not type(b):
         return False
+    if isinstance(a, float):
+        return float.hex(a) == float.hex(b)
+    if isinstance(a, complex):
+        return float.hex(a.real) == float.hex(b.real) and float.hex(a.imag) == float.hex(b.imag)
     if isinstance(a, _SCALARS):
         return bool(a == b)
     if isinstance(a, tuple):

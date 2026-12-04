@@ -27,7 +27,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
-- **Gradients of a model whose context was created again** (`jax.grad` through `simulate` and `record_trajectory`): a model with event blocks differentiates after a new `create_context`; a clamped `PID` or `PIDDiscrete` loop's gradient by `ki` and `kd` matches central differences, saturated or not.
+- **Gradients of a model whose context was created again** (`jax.grad` through `simulate` and `record_trajectory`): any model with event blocks (periodic, discrete or zero-crossing: a `Step`, a `PIDDiscrete`, a `Relay`) differentiates after a new `create_context`, not only a PID loop; a clamped `PID` or `PIDDiscrete` loop's gradient by `ki` and `kd` matches central differences, saturated or not. Events whose callbacks hold other objects or values still compile their own programs.
 - **`PID` and `PIDDiscrete` clamping in operations code generators take** (`anti_windup_method="clamping"`): written with `max`, `min` and arithmetic, no comparison, `sign` or `where`, so a discrete PID's step with clamping lowers to C, with the same results bit for bit.
 - **A step target on a bare `LTISystem` plant** (`AutoTuner(LTISystem(...), step=StepTarget(...))`): the tuner builds its step loop on a copy of the plant, its states laid out on that copy, and tunes as it does with the same plant inside a diagram.
 - **A PID's and a transfer function's parameter units round-trip through the model document** (`PID`'s `Kp`, `Ki`, `Kd`, `N` and `initial_state`; the coefficients of `TransferFunction` and `TransferFunctionDiscrete`): the exporter writes them, and the loaders give them to the block's own parameters where the document names those differently (`kp` as `Kp`, `den` as `denominator_coefficients`).
