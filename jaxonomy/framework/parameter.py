@@ -52,12 +52,12 @@ import ast
 import contextlib
 import contextvars
 import copy
-from collections import defaultdict
 import dataclasses
 import enum
 from functools import wraps
 import threading
 from typing import Any, Union, TYPE_CHECKING
+import weakref
 
 import jax
 from jax import Array
@@ -446,6 +446,14 @@ class ParameterCache:
         (for compound parameter expressions), which would deadlock under a
         non-reentrant lock held by the outer ``get()`` call.
 
+    Memory:
+        Every entry is keyed by ``id(param)`` and holds parameters weakly. A
+        parameter belongs to its block (``Parameter.system``), so a strong
+        reference here kept every block ever built, and the diagram around
+        it, alive for the life of the process. A parameter leaves the cache
+        when it is collected (``Parameter.__del__``), before its id can be
+        reused; a dependent that is collected leaves its parent's set.
+
         Concurrent simulations in separate threads sharing the same ``Parameter``
         objects are serialised correctly.  However, mutating a parameter from one
         thread while another thread is actively simulating with it is not
@@ -453,9 +461,10 @@ class ParameterCache:
         simulation semantics of mid-run mutation are undefined.
     """
 
-    __dependents__: dict["Parameter", set["Parameter"]] = {}
-    __cache__: dict["Parameter", ArrayLike] = {}
-    __is_dirty__ = defaultdict(lambda: True)
+    # id(param) -> {id(dependent): weak reference to the dependent}
+    __dependents__: dict[int, dict[int, "weakref.ref[Parameter]"]] = {}
+    __cache__: dict[int, ArrayLike] = {}
+    __is_dirty__: dict[int, bool] = {}  # an id that is absent is dirty
     _lock: threading.RLock = threading.RLock()
 
     # Monotonic counter bumped on every invalidation.  A *static* parameter's
@@ -478,19 +487,35 @@ class ParameterCache:
     def _register(cls, param: "Parameter") -> None:
         """Register a newly created Parameter in the cache (called from __post_init__)."""
         with cls._lock:
-            if param not in cls.__dependents__:
-                cls.__dependents__[param] = set()
+            cls.__dependents__.setdefault(id(param), {})
+
+    @classmethod
+    def _dependents(cls, param: "Parameter") -> list["Parameter"]:
+        """The live dependents of ``param``, held strongly by the list. Caller
+        holds ``cls._lock``. The references are copied before any is followed:
+        a collection may run a dependent's callback, which pops it from this
+        dict, at any allocation."""
+        refs = cls.__dependents__.get(id(param))
+        if not refs:
+            return []
+        return [d for d in (r() for r in list(refs.values())) if d is not None]
 
     @classmethod
     def get(cls, param: "Parameter") -> ArrayLike:
         scope = _OVERRIDES.get()
         if scope is not None and param in scope.affected:
             return scope.value_of(param)
+        key = id(param)
         with cls._lock:
-            if cls.__is_dirty__[param]:
-                cls.__cache__[param] = cls.__compute__(param)
-                cls.__is_dirty__[param] = False
-            return cls.__cache__[param]
+            if cls.__is_dirty__.get(key, True):
+                cls.__cache__[key] = cls.__compute__(param)
+                cls.__is_dirty__[key] = False
+            return cls.__cache__[key]
+
+    @classmethod
+    def is_dirty(cls, param: "Parameter") -> bool:
+        with cls._lock:
+            return cls.__is_dirty__.get(id(param), True)
 
     @classmethod
     @contextlib.contextmanager
@@ -512,7 +537,7 @@ class ParameterCache:
                 if p in affected:
                     continue
                 affected.add(p)
-                stack.extend(cls.__dependents__.get(p, ()))
+                stack.extend(cls._dependents(p))
         outer = _OVERRIDES.get()
         if outer is not None:
             values = {**outer.overrides, **values}
@@ -532,48 +557,53 @@ class ParameterCache:
 
     @classmethod
     def remove(cls, param: "Parameter"):
-        with cls._lock:
-            # Remove param from every set it appears in as a dependent.
-            # Use list() to snapshot values so dict iteration is safe if anything
-            # changes (e.g. via __del__ called on another thread simultaneously).
-            for dependents in list(cls.__dependents__.values()):
-                dependents.discard(param)  # discard is safe if param not present
+        """Drop ``param``'s entries (it is being collected). Its entry in the
+        sets of the parameters it depends on goes with its weak reference.
 
-            cls.__dependents__.pop(param, None)
-            cls.__cache__.pop(param, None)
-            if param in cls.__is_dirty__:
-                del cls.__is_dirty__[param]
+        Runs from ``__del__``, so at any allocation, on any thread, perhaps
+        inside a ``get`` that holds the lock: it takes no lock (each pop is
+        atomic, nothing iterates these dicts, and no one else can use a
+        collected parameter's id before this returns), so a collection on one
+        thread never waits on another."""
+        key = id(param)
+        cls.__dependents__.pop(key, None)
+        cls.__cache__.pop(key, None)
+        cls.__is_dirty__.pop(key, None)
 
     @classmethod
     def add_dependent(cls, param: "Parameter", dependent: "Parameter"):
         # Mark 'dependent' as having a dependency on 'param', that is,
         # 'param' is built as an expression that involves 'dependent'.
         with cls._lock:
-            cls._register(param)
-            cls.__dependents__[param].add(dependent)
+            refs = cls.__dependents__.setdefault(id(param), {})
+            key = id(dependent)
+
+            def _collected(ref, refs=refs, key=key):
+                if refs.get(key) is ref:
+                    refs.pop(key, None)
+
+            refs[key] = weakref.ref(dependent, _collected)
 
     @classmethod
     def get_dependents(cls, param: "Parameter"):
         with cls._lock:
             cls._register(param)
-            return cls.__dependents__[param]
+            return set(cls._dependents(param))
 
     @classmethod
     def print_dependents(cls, param: "Parameter", indent=0):
         """Prints the dependents tree of a parameter"""
         with cls._lock:
-            cls._register(param)
             indent_str = "|" + "--" * indent if indent > 0 else ""
             print(indent_str + repr(param))
-            for dependent in list(cls.__dependents__[param]):
+            for dependent in cls._dependents(param):
                 cls.print_dependents(dependent, indent + 1)
 
     @classmethod
     def static_dependents(cls, param: "Parameter"):
         with cls._lock:
-            cls._register(param)
             dependents = set()
-            for dependent in list(cls.__dependents__[param]):
+            for dependent in cls._dependents(param):
                 if dependent.is_static:
                     dependents.add(dependent)
                 dependents |= cls.static_dependents(dependent)
@@ -582,8 +612,8 @@ class ParameterCache:
     @classmethod
     def __invalidate__(cls, param: "Parameter"):
         # Caller MUST already hold cls._lock (called from replace() or recursively).
-        cls.__cache__[param] = None
-        cls.__is_dirty__[param] = True
+        cls.__cache__[id(param)] = None
+        cls.__is_dirty__[id(param)] = True
         # Only a *static* parameter's value is baked into the traced program, so
         # only a static change can invalidate a memoized compiled kernel.  A
         # dynamic parameter's value travels in the context, which is a kernel
@@ -598,7 +628,7 @@ class ParameterCache:
             cls.__epoch__ += 1
         # Snapshot the dependent set to avoid mutation-during-iteration if another
         # thread somehow inserts a new dependent while we traverse (belt-and-suspenders).
-        for dependent in list(cls.__dependents__.get(param, ())):
+        for dependent in cls._dependents(param):
             cls.__invalidate__(dependent)
 
     @classmethod
@@ -798,7 +828,7 @@ class Parameter:
 
     @property
     def is_dirty(self):
-        return ParameterCache.__is_dirty__[self]
+        return ParameterCache.is_dirty(self)
 
     @classmethod
     def unwrap(cls, value):
@@ -986,7 +1016,10 @@ class Parameter:
         return _op(Ops.GE, self, other)
 
     def __del__(self):
-        ParameterCache.remove(self)
+        try:
+            ParameterCache.remove(self)
+        except Exception:  # noqa: BLE001 - the cache may be gone at interpreter exit
+            pass
 
     def __hash__(self):
         return id(self)
