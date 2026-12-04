@@ -264,11 +264,11 @@ def _clamped_loop(discrete, limit):
 @pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
 @pytest.mark.parametrize("limit", [8.0, 1000.0], ids=["saturated", "unsaturated"])
 def test_a_clamped_loops_gradient_by_ki_and_kd_matches_finite_differences_after_its_context_is_made_again(discrete, limit):
-    """G-2334, by JAX's norm for ``custom_vjp`` (``fwd`` returns the function's
+    """By JAX's norm for ``custom_vjp`` (``fwd`` returns the function's
     output, of the same structure, and its residuals): an optimiser's gradient
     of a clamped PID loop's cost, by ``Ki`` and ``Kd``, taken after the model
-    ran forward and its context was created again (as a study prices a model
-    it ran before). The blocks are configured again at each ``create_context``,
+    ran forward and its context was created again (as an optimiser does with
+    a model it ran before). The blocks are configured again at each ``create_context``,
     their event callbacks made anew; the ``fwd`` rule traced after that was
     refused against the function traced before ("must produce a pair"). The
     gradient matches central differences, saturated and not."""
@@ -312,8 +312,8 @@ def _clamping_with_where(e, u_unsat, u_sat, ki, layer=None):
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_the_clamping_selects_what_its_comparisons_selected_bit_for_bit(dtype):
-    """G-2338: the clamping without ``sign``, ``and`` or ``where`` (the operations
-    the deploy lane's C does not take) gives the rate the comparisons gave, bit
+    """The clamping without ``sign``, ``and`` or ``where`` (the operations
+    jaxility's lowering to C does not take) gives the rate the comparisons gave, bit
     for bit, over every sign of the error, the gain and the excess, zeros,
     tiny and huge magnitudes, switching and fading."""
     from jaxonomy.library.linear_system import _integral_rate
@@ -350,8 +350,8 @@ def _update_with_where(self, time, state, *inputs, **params):
     return self.DiscreteStateType(integral=e_int + rate * self.dt, e_prev=e, e_dot_prev=e_dot)
 
 
-def test_the_discrete_clamped_pid_on_the_golden_8_motor_runs_bit_for_bit_as_before(monkeypatch):
-    """G-2338: golden 8's motor (this module's) from rest to 40 rad/s under the
+def test_the_discrete_clamped_pid_on_the_dc_motor_runs_bit_for_bit_as_before(monkeypatch):
+    """This module's DC motor from rest to 40 rad/s under the
     discrete PID with clamping, whose 12 V limit binds for the first ~0.1 s:
     every recorded sample the same, bit for bit, as 3.6.0's update with its
     clamping written with ``where``."""
@@ -370,8 +370,8 @@ def test_the_discrete_clamped_pid_on_the_golden_8_motor_runs_bit_for_bit_as_befo
 
 
 def test_the_discrete_clamped_pids_update_holds_no_comparison_sign_or_select():
-    """G-2338: the discrete PID's update with clamping, traced, holds only the
-    operations the deploy lane's step lowers: no ``sign``, comparison, logical
+    """The discrete PID's update with clamping, traced, holds only the
+    operations jaxility's lowering of a step takes: no ``sign``, comparison, logical
     op or traced ``select_n`` (3.6.0's held two ``sign``, an ``and`` and a
     ``where``, and its build was refused)."""
     import jax
@@ -405,7 +405,7 @@ def test_the_discrete_clamped_pids_update_holds_no_comparison_sign_or_select():
 
 
 def test_a_gradient_through_simulate_after_the_context_is_made_again():
-    """G-2334 through ``simulate``: the clamped loop run forward, its context
+    """Through ``simulate``: the clamped loop run forward, its context
     created again, then ``jax.grad`` of a final-state cost by ``ki``, which
     matches central differences."""
     import jax

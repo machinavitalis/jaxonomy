@@ -57,7 +57,7 @@ def test_a_blocks_events_keep_their_structure_when_it_is_configured_again():
     """Each ``create_context`` configures a block again and makes its event
     callbacks anew: new closures of the same code over the same objects. The
     events' pytree structure stays equal, so a program traced before is traced
-    the same way after (G-2334); a callback of other code, or bound to another
+    the same way after; a callback of other code, or bound to another
     block, gives another structure."""
     import jax
 
