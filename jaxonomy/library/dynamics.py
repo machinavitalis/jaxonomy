@@ -32,6 +32,8 @@ from .linear_system import (
     _clip,
     _integral_rate,
     _per_ki,
+    _pushing,
+    _unless_pushing,
     derivative_filter,
 )
 
@@ -1448,20 +1450,32 @@ class PIDDiscrete(LeafSystem):
             e_dot = state.discrete_state.e_dot_prev
 
         rate = e
+        pushing = None
         if self._anti_windup_method != "none":
             # The output this tick publishes, before and after the limits.
             u_unsat = self._eval_control(
                 e, e_int, self._eval_derivative(time, state, *inputs, **params), **params
             )
             u_sat = _clip(u_unsat, params.get("output_min"), params.get("output_max"))
-            rate = _integral_rate(
-                self._anti_windup_method, e, u_unsat, u_sat, params["ki"],
-                params["anti_windup_gain"],
-            )
+            if self._anti_windup_method == "clamping":
+                # Held while the integral term pushes the output deeper into a
+                # limit: selected without a comparison, so the step lowers to C.
+                pushing = _pushing(params["ki"] * e, u_unsat - u_sat)
+            else:
+                rate = _integral_rate(
+                    self._anti_windup_method, e, u_unsat, u_sat, params["ki"],
+                    params["anti_windup_gain"],
+                )
 
-        # Update the internal state
+        # Update the internal state. The clamp selects the step, as 3.6.0's
+        # ``where`` did once XLA moved it past the product: the product and
+        # the sum round apart, as they did.
+        step = rate * self.dt
+        if pushing is not None:
+            step = _unless_pushing(step, pushing)
+        integral = e_int + step
         return self.DiscreteStateType(
-            integral=e_int + rate * self.dt, e_prev=e, e_dot_prev=e_dot
+            integral=integral, e_prev=e, e_dot_prev=e_dot
         )
 
     def _eval_control(self, e, e_int, e_dot, **params):

@@ -252,6 +252,21 @@ Each entry has the same shape:
 - **Workaround**: raise `points` or narrow `bounds` around the best
   design; ask for `Ms` as well as `phase_margin` for a robust loop
 
+### PID anti-windup — what a code generator takes
+
+- **Area**: `PID`, `PIDDiscrete`, `PIDController2DOF` (`anti_windup_method="clamping"`)
+- **Status**: known limitation
+- **What works**: the clamping of `PID` and `PIDDiscrete` is written with
+  `max`, `min`, arithmetic and an integer cast, no comparison, `sign` or
+  `where`, so a discrete PID's step with clamping lowers wherever those
+  do, with the same results bit for bit
+  (`test/library/test_pid_anti_windup.py`)
+- **What doesn't**: `PIDController2DOF`'s clamping still holds the
+  integrator with `sign`, comparisons and `where`; a code generator that
+  takes none of them refuses its step
+- **Workaround**: use `anti_windup_method="back_calc"` on a
+  `PIDController2DOF` that is to be lowered, or a `PIDDiscrete`
+
 ### Algebraic loops solved implicitly — scope
 
 - **Area**: `ImplicitLoopSolve`, `DiagramBuilder.build(implicit_loops=...)`

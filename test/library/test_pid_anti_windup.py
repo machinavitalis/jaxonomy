@@ -299,6 +299,111 @@ def test_a_clamped_loops_gradient_by_ki_and_kd_matches_finite_differences_after_
         assert grad == pytest.approx(fd, rel=rtol), (name, grad, fd)
 
 
+def _clamping_with_where(e, u_unsat, u_sat, ki, layer=None):
+    """The clamping as 3.6.0 wrote it, with ``sign``, a comparison, ``and``
+    and ``where``: the reference the comparison-free form keeps, bit for bit."""
+    excess = u_unsat - u_sat
+    aligned = jnp.sign(ki * e) == jnp.sign(excess)
+    if layer is None:
+        return jnp.where(jnp.logical_and(excess != 0, aligned), jnp.zeros_like(e), e)
+    fade = jnp.clip(1.0 - jnp.abs(excess) / layer, 0.0, 1.0)
+    return e * jnp.where(aligned, fade, jnp.ones_like(fade))
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_the_clamping_selects_what_its_comparisons_selected_bit_for_bit(dtype):
+    """G-2338: the clamping without ``sign``, ``and`` or ``where`` (the operations
+    the deploy lane's C does not take) gives the rate the comparisons gave, bit
+    for bit, over every sign of the error, the gain and the excess, zeros,
+    tiny and huge magnitudes, switching and fading."""
+    from jaxonomy.library.linear_system import _integral_rate
+
+    values = np.array([0.0, 1e-30, -1e-30, 1e-6, -1e-6, 0.5, -0.5, 3.0, -3.0, 1e20, -1e20], dtype=dtype)
+    e, ki, excess = (a.ravel() for a in np.meshgrid(values, values, values, indexing="ij"))
+    u_sat = np.full_like(e, dtype(10.0))
+    u_unsat = u_sat + excess
+    for layer in (None, dtype(0.01)):
+        got = np.asarray(_integral_rate("clamping", jnp.asarray(e), jnp.asarray(u_unsat), jnp.asarray(u_sat), jnp.asarray(ki), 1.0, layer=layer))
+        want = np.asarray(_clamping_with_where(jnp.asarray(e), jnp.asarray(u_unsat), jnp.asarray(u_sat), jnp.asarray(ki), layer))
+        assert got.dtype == want.dtype
+        assert np.array_equal(got.view(np.uint8), want.view(np.uint8)) or np.array_equal(got, want), (layer, np.flatnonzero(got != want)[:5])
+
+
+def _update_with_where(self, time, state, *inputs, **params):
+    """``PIDDiscrete``'s update as 3.6.0 wrote it, its clamping with ``where``."""
+    from jaxonomy.library.linear_system import _clip, _integral_rate
+
+    e = inputs[self.input_index]
+    e_int = state.discrete_state.integral
+    if self.filter_type != "none":
+        e_dot = self._eval_derivative(time, state, *inputs, **params)
+    else:
+        e_dot = state.discrete_state.e_dot_prev
+    rate = e
+    if self._anti_windup_method != "none":
+        u_unsat = self._eval_control(e, e_int, self._eval_derivative(time, state, *inputs, **params), **params)
+        u_sat = _clip(u_unsat, params.get("output_min"), params.get("output_max"))
+        if self._anti_windup_method == "clamping":
+            rate = _clamping_with_where(e, u_unsat, u_sat, params["ki"])
+        else:
+            rate = _integral_rate(self._anti_windup_method, e, u_unsat, u_sat, params["ki"], params["anti_windup_gain"])
+    return self.DiscreteStateType(integral=e_int + rate * self.dt, e_prev=e, e_dot_prev=e_dot)
+
+
+def test_the_discrete_clamped_pid_on_the_golden_8_motor_runs_bit_for_bit_as_before(monkeypatch):
+    """G-2338: golden 8's motor (this module's) from rest to 40 rad/s under the
+    discrete PID with clamping, whose 12 V limit binds for the first ~0.1 s:
+    every recorded sample the same, bit for bit, as 3.6.0's update with its
+    clamping written with ``where``."""
+
+    def recorded():
+        loop, m, p = speed_loop(make_pid(True, output_min=-V_MAX, output_max=V_MAX, anti_windup_method="clamping"), lib.Constant(W_REF, name="ref"))
+        return run(loop, m, p, 1.0)
+
+    t, now = recorded()
+    assert np.max(np.abs(now["u"])) == V_MAX  # the limit binds
+    monkeypatch.setattr(lib.PIDDiscrete, "_update", _update_with_where)
+    t_before, before = recorded()
+    assert np.array_equal(t, t_before)
+    for name in now:
+        assert np.array_equal(now[name].view(np.uint64), before[name].view(np.uint64)), name
+
+
+def test_the_discrete_clamped_pids_update_holds_no_comparison_sign_or_select():
+    """G-2338: the discrete PID's update with clamping, traced, holds only the
+    operations the deploy lane's step lowers: no ``sign``, comparison, logical
+    op or traced ``select_n`` (3.6.0's held two ``sign``, an ``and`` and a
+    ``where``, and its build was refused)."""
+    import jax
+
+    pid = lib.PIDDiscrete(DT, kp=KP, ki=KI, kd=0.01, output_min=-V_MAX, output_max=V_MAX, anti_windup_method="clamping", name="pid")
+    b = jaxonomy.DiagramBuilder()
+    b.add(pid)
+    err = b.add(lib.Constant(1.0, name="e"))
+    b.connect(err.output_ports[0], pid.input_ports[0])
+    root = b.build(name="root")
+    ctx = root.create_context()
+    event = pid.state_update_events.events[0]
+
+    def update(e_int):
+        sub = ctx[pid.system_id]
+        state = sub.discrete_state._replace(integral=e_int)
+        c = ctx.with_subcontext(pid.system_id, sub.with_discrete_state(state))
+        return event.callback(c).discrete_state.integral
+
+    seen = set()
+
+    def walk(jaxpr):
+        for eqn in jaxpr.eqns:
+            seen.add(eqn.primitive.name)
+            for sub in jax.core.jaxprs_in_params(eqn.params):
+                walk(sub)
+
+    walk(jax.make_jaxpr(update)(jnp.asarray(0.5)).jaxpr)
+    refused = {"sign", "and", "or", "not", "eq", "ne", "lt", "le", "gt", "ge", "select_n"}
+    assert not (seen & refused), sorted(seen & refused)
+
+
 def test_a_gradient_through_simulate_after_the_context_is_made_again():
     """G-2334 through ``simulate``: the clamped loop run forward, its context
     created again, then ``jax.grad`` of a final-state cost by ``ki``, which

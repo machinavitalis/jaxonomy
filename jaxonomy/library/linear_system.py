@@ -131,18 +131,52 @@ def _integral_rate(method, e, u_unsat, u_sat, ki, tt, layer=None):
     clamped integrator slides along the limit, and a switch there would
     hold an adaptive solver to steps of a fraction of a microsecond.
     ``"none"``: ``e``.
+
+    The clamping is written with ``abs``, ``max``, ``min`` and arithmetic, no
+    comparison, ``sign`` or ``where``, so the update stays within the
+    operations code generators take (a discrete PID's step lowers to C). It
+    selects what the comparisons selected, exactly (see :func:`_pushing`).
     """
     if method == "back_calc":
         return e - _per_ki((u_unsat - u_sat) / tt, ki)
     if method == "clamping":
         excess = u_unsat - u_sat
-        aligned = npa.sign(ki * e) == npa.sign(excess)
+        pushing = _pushing(ki * e, excess)
         if layer is None:
-            pushing = npa.logical_and(excess != 0, aligned)
-            return npa.where(pushing, npa.zeros_like(e), e)
-        fade = npa.clip(1.0 - npa.abs(excess) / layer, 0.0, 1.0)
-        return e * npa.where(aligned, fade, npa.ones_like(fade))
+            return _unless_pushing(e, pushing)
+        fade = npa.minimum(npa.maximum(1.0 - npa.abs(excess) / layer, 0.0), 1.0)
+        return e * (pushing * fade + (1.0 - pushing))
     return e
+
+
+def _unit_sign(x):
+    """``sign(x)`` without a comparison, exactly, and with no derivative, as
+    ``sign`` has none. ``x`` scaled by powers of two that take the smallest
+    subnormal to 1 and held within [-1, 1] is exactly -1, 0 or 1 (an infinite
+    ``x`` its sign, a NaN 0 through the integer, as a comparison with NaN is
+    false); taken through an integer, it carries no tangent, so a gradient
+    never meets the scaling."""
+    info = npa.finfo(npa.result_type(x, 1.0))
+    scaled = npa.minimum(
+        npa.maximum(x * (1.0 / info.tiny) * float(2.0**info.nmant), -1.0), 1.0
+    )
+    return scaled.astype(npa.int32).astype(scaled.dtype)
+
+
+def _pushing(term_rate, excess):
+    """1 where the output is beyond a limit (``excess`` nonzero) and the
+    integral term moves (``term_rate``, ``ki * e``) the same way, deeper into
+    it; 0 elsewhere: the product of the two signs is 1 exactly there and 0 or
+    -1 elsewhere. It has no derivative, as the comparisons it replaces had
+    none."""
+    return npa.maximum(_unit_sign(term_rate) * _unit_sign(excess), 0.0)
+
+
+def _unless_pushing(x, pushing):
+    """``x`` where ``pushing`` is 0, 0 where it is 1: ``x`` times 1 or 0, which
+    is exact, so a sum it is added to rounds as it did with a ``where`` (fused
+    or not, a product by 1 adds nothing to round)."""
+    return x * (1.0 - pushing)
 
 
 class LTISystemBase(LeafSystem, ABC):
