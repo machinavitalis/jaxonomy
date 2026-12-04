@@ -1663,6 +1663,7 @@ _fcn_map = MappingProxyType(
         "core.UnitDelay": _wrap_discrete(library.UnitDelay),
         "core.VideoSink": VideoSinkBlock,
         "core.VideoSource": _wrap(library.VideoSource),
+        "core.VonKarmanTurbulence": _wrap(library.VonKarmanTurbulence),
         "core.WhiteNoise": WhiteNoiseBlock,
         "core.WindShear": _wrap(library.WindShear),
         "core.ZeroCrossingTriggeredSubsystem": _wrap_container(

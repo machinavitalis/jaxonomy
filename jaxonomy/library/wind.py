@@ -196,6 +196,10 @@ def dryden_low_altitude(height, wind_speed_6m):
     turbulence is isotropic. The handbook's ``u`` component lies along the
     mean horizontal wind and ``w`` is vertical.
 
+    MIL-F-8785C gives its von Karman form the same low-altitude lengths and
+    intensities, so they are
+    :class:`~jaxonomy.library.VonKarmanTurbulence`'s arguments too.
+
     The scale lengths are those of the spectra ``DrydenTurbulence`` uses,
     MIL-F-8785C's. MIL-HDBK-1797 writes the lateral and vertical spectra in
     ``2 L``, so the same turbulence has ``L_v`` and ``L_w`` half these there

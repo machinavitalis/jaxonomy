@@ -911,12 +911,14 @@ Each entry has the same shape:
 
 ### Disturbance models and campaigns — scope
 
-- **Area**: `DiscreteGust`, `DrydenTurbulence`, `Sensor`, `allan_terms`,
-  `uq.campaign`
+- **Area**: `DiscreteGust`, `DrydenTurbulence`, `VonKarmanTurbulence`,
+  `Sensor`, `allan_terms`, `uq.campaign`
 - **Status**: partial
 - **What works**: the MIL-F-8785C discrete gust and Dryden turbulence,
   exact at their sample time and seeded by the job seed
-  (`test/library/test_gust_turbulence.py`); a sensor from its datasheet
+  (`test/library/test_gust_turbulence.py`); von Kármán turbulence through
+  rational filters, stepped and seeded the same way
+  (`test/library/test_von_karman_turbulence.py`); a sensor from its datasheet
   noise figures, quantisation, latency and dropout, whose output matches
   the Allan deviation its figures predict (`test/library/test_sensor.py`);
   N, B and K read back from a sensor's Allan deviation, N and K within
@@ -924,7 +926,10 @@ Each entry has the same shape:
   (`test/library/test_allan_terms.py`);
   a campaign that maps pass and fail over a box and brackets the
   boundary (`test/uq/test_campaign.py`)
-- **What doesn't**: Dryden only, no von Kármán form; intensities and
+- **What doesn't**: the von Kármán form is a rational approximation: 19 %
+  (`u`) and 10 % (`v`, `w`) low in spectrum at `w L / V = 30`, falling as
+  `w^-2` beyond rather than `w^-5/3`, with 3 to 4 % less than `sigma^2` of
+  variance; intensities and
   scale lengths by altitude only for the low-altitude model
   (`dryden_low_altitude`, 10 ft to 1000 ft): none by probability of
   exceedance, and no interpolation to the high-altitude model between
@@ -940,8 +945,8 @@ Each entry has the same shape:
   rate-ramp term), one channel at a time. A campaign samples with a
   Latin hypercube only and finds the boundary only along segments
   between neighbouring samples of opposite outcome
-- **Workaround**: shape a von Kármán spectrum with a transfer function
-  driven by `WhiteNoise`; add samples where the boundary matters
+- **Workaround**: scale `sigma` where the variance must be exact; add
+  samples where the boundary matters
 
 ### Standard atmosphere and wind — scope
 

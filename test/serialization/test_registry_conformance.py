@@ -844,6 +844,9 @@ FACTORIES = _single_kinds({
     "core.DrydenTurbulence": (
         lambda: library.DrydenTurbulence(0.05, 30.0, 1.5, 1.2, 0.9, length_u=300.0, seed=7, name="blk")
     ),
+    "core.VonKarmanTurbulence": (
+        lambda: library.VonKarmanTurbulence(0.05, 30.0, 1.5, 1.2, 0.9, length_u=300.0, seed=7, name="blk")
+    ),
     "core.StandardAtmosphere": (
         lambda: library.StandardAtmosphere(delta_temperature=12.0, name="blk")
     ),

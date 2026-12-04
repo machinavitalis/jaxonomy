@@ -125,6 +125,7 @@ from .atmosphere import (
     isa_temperature,
 )
 from .wind import WindShear, wind_shear, dryden_low_altitude
+from .turbulence import VonKarmanTurbulence
 from .battery_cell import BatteryCell
 from .battery_pack import BatteryPack
 from .drives import (
@@ -479,6 +480,7 @@ __all__ = [
     "isa_temperature",
     "WindShear",
     "wind_shear",
+    "VonKarmanTurbulence",
     "dryden_low_altitude",
     "BatteryCell",
     "BatteryPack",

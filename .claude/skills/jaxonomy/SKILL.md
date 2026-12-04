@@ -160,7 +160,10 @@ air's velocity in the world frame, east-north-up, m/s (north-east-down:
 `dryden_low_altitude(height, wind_speed_6m)` is MIL-F-8785C's low-altitude
 turbulence as `DrydenTurbulence`'s own arguments; its `[u, v, w]` are along the
 mean wind, across it and vertical, so rotate them before adding them to a
-world-frame wind.
+world-frame wind. `VonKarmanTurbulence` (`core.VonKarmanTurbulence`) takes the
+same arguments, with rational filters for the von Kármán spectra (within 5 % up
+to `w L / V = 10`, 3 to 4 % under `sigma^2` in variance) and a default length of
+762 m.
 
 ```python
 import jaxonomy as jx
@@ -176,16 +179,20 @@ gusts = b.add(lib.DrydenTurbulence(
     0.05, airspeed=20.0, seed=1, name="gusts",
     **lib.dryden_low_altitude(30.0, 7.7),   # 7.7 m/s at 6 m: light turbulence
 ))
+rough = b.add(lib.VonKarmanTurbulence(      # the same arguments
+    0.05, airspeed=20.0, seed=1, name="von_karman",
+    **lib.dryden_low_altitude(30.0, 7.7),
+))
 b.connect(height.output_ports[0], air.input_ports[0])   # ground at sea level
 b.connect(height.output_ports[0], shear.input_ports[0])
 diagram = b.build()
 res = jx.simulate(
     diagram, diagram.create_context(), (0.0, 5.0),
     recorded_signals={"density": air.output_ports[2], "wind": shear.output_ports[0],
-                      "gust": gusts.output_ports[0]},
+                      "gust": gusts.output_ports[0], "rough": rough.output_ports[0]},
 )
 assert res.outputs["wind"][-1, 0] > 8.0        # from the west: blowing east
-assert res.outputs["gust"].shape[1] == 3
+assert res.outputs["gust"].shape[1] == res.outputs["rough"].shape[1] == 3
 ```
 
 ### Electric propulsion
