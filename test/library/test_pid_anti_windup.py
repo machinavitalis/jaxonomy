@@ -242,3 +242,79 @@ def test_an_unknown_method_or_a_too_short_time_constant_is_refused():
         lib.PID(1.0, 1.0, 0.0, 100.0, output_max=1.0, anti_windup_method="clamp")
     with pytest.raises(ValueError, match="anti_windup_gain"):
         lib.PIDDiscrete(DT, output_max=1.0, anti_windup_method="back_calc", anti_windup_gain=DT / 4)
+
+
+def _clamped_loop(discrete, limit):
+    """A step of 5 into a clamped PID and a first-order plant: the output
+    limits ``limit`` cut the step's first command (8) or never bind (1000)."""
+    b = jaxonomy.DiagramBuilder()
+    step = b.add(lib.Step(start_value=0.0, end_value=5.0, step_time=0.1, name="step"))
+    err = b.add(lib.Adder(2, operators="+-", name="err"))
+    kwargs = dict(output_min=-limit, output_max=limit, anti_windup_method="clamping", name="pid")
+    pid = b.add(lib.PIDDiscrete(kp=2.0, ki=1.0, kd=0.05, dt=0.01, **kwargs) if discrete
+                else lib.PID(kp=2.0, ki=1.0, kd=0.05, n=50.0, **kwargs))
+    plant = b.add(lib.TransferFunction([1.0], [0.5, 1.0], name="plant"))
+    b.connect(step.output_ports[0], err.input_ports[0])
+    b.connect(plant.output_ports[0], err.input_ports[1])
+    b.connect(err.output_ports[0], pid.input_ports[0])
+    b.connect(pid.output_ports[0], plant.input_ports[0])
+    return b.build(name="loop"), pid, plant
+
+
+@pytest.mark.parametrize("discrete", [False, True], ids=["PID", "PIDDiscrete"])
+@pytest.mark.parametrize("limit", [8.0, 1000.0], ids=["saturated", "unsaturated"])
+def test_a_clamped_loops_gradient_by_ki_and_kd_matches_finite_differences_after_its_context_is_made_again(discrete, limit):
+    """G-2334, by JAX's norm for ``custom_vjp`` (``fwd`` returns the function's
+    output, of the same structure, and its residuals): an optimiser's gradient
+    of a clamped PID loop's cost, by ``Ki`` and ``Kd``, taken after the model
+    ran forward and its context was created again (as a study prices a model
+    it ran before). The blocks are configured again at each ``create_context``,
+    their event callbacks made anew; the ``fwd`` rule traced after that was
+    refused against the function traced before ("must produce a pair"). The
+    gradient matches central differences, saturated and not."""
+    import jax
+
+    from jaxonomy.simulation import record_trajectory
+
+    loop, pid, plant = _clamped_loop(discrete, limit)
+    opts = jaxonomy.SimulatorOptions(enable_autodiff=True, rtol=1e-10, atol=1e-12)
+    signals = {"u": pid.output_ports[0], "y": plant.output_ports[0]}
+
+    def run(name, value, base):
+        ctx = base.with_subcontext(pid.system_id, base[pid.system_id].with_parameter(name, value))
+        return record_trajectory(loop, ctx, (0.0, 2.0), signals, 0.01, options=opts)
+
+    def cost(name, value, base):
+        return jnp.sum(jnp.square(run(name, value, base).outputs["y"] - 5.0)) * 0.01
+
+    u = run("ki", 1.0, loop.create_context()).outputs["u"]
+    assert (float(jnp.max(jnp.abs(u))) == limit) == (limit == 8.0)  # the limit binds, or never does
+    base = loop.create_context()  # configured again: its events' callbacks are new objects
+    for name, value in (("ki", 1.0), ("kd", 0.05)):
+        grad = float(jax.grad(lambda v: cost(name, v, base))(value))
+        h = 1e-5 * value
+        fd = float((cost(name, value + h, base) - cost(name, value - h, base)) / (2 * h))
+        # The continuous clamp fades over 0.1 % of the limits beyond them: a kink central differences straddle.
+        rtol = ({"ki": 1e-5, "kd": 1e-2}[name] if not discrete and limit == 8.0 else 1e-6)
+        assert grad == pytest.approx(fd, rel=rtol), (name, grad, fd)
+
+
+def test_a_gradient_through_simulate_after_the_context_is_made_again():
+    """G-2334 through ``simulate``: the clamped loop run forward, its context
+    created again, then ``jax.grad`` of a final-state cost by ``ki``, which
+    matches central differences."""
+    import jax
+
+    loop, pid, plant = _clamped_loop(False, 8.0)
+    opts = jaxonomy.SimulatorOptions(enable_autodiff=True, rtol=1e-10, atol=1e-12)
+
+    def cost(ki, base):
+        ctx = base.with_subcontext(pid.system_id, base[pid.system_id].with_parameter("ki", ki))
+        final = jaxonomy.simulate(loop, ctx, (0.0, 2.0), options=opts).context
+        return jnp.sum(jnp.square(final[plant.system_id].continuous_state))
+
+    cost(1.0, loop.create_context())
+    base = loop.create_context()
+    grad = float(jax.grad(cost)(1.0, base))
+    fd = float((cost(1.0 + 1e-5, base) - cost(1.0 - 1e-5, base)) / 2e-5)
+    assert grad == pytest.approx(fd, rel=1e-4)

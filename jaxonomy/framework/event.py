@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import abc
 import dataclasses
+import functools
+import types
 from typing import TYPE_CHECKING, Any, Callable, List, Hashable
 from collections import OrderedDict
 
@@ -185,6 +187,112 @@ class IntegerTime:
         (``Simulator``), on the near side of the edge."""
         eps = np.finfo(dtype if dtype is not None else npa.result_type(time)).eps
         return 2 * cls.time_scale + 16 * eps * npa.abs(time)
+
+
+_SCALARS = (bool, int, float, complex, str, bytes, type(None))
+
+
+def _same_value(a: Any, b: Any, depth: int) -> bool:
+    """Whether ``a`` and ``b`` are interchangeable inside a callback: the same
+    object, equal scalars, the same function of the same objects, or tuples of
+    such."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, _SCALARS):
+        return bool(a == b)
+    if isinstance(a, tuple):
+        return len(a) == len(b) and all(_same_value(x, y, depth) for x, y in zip(a, b))
+    if callable(a) and not isinstance(a, type):
+        return _same_callable(a, b, depth)
+    return False
+
+
+def _same_callable(a: Any, b: Any, depth: int = 0) -> bool:
+    """Whether two callbacks are the same function of the same objects: one
+    code with equal defaults and captured values, bound to the same object, or
+    partials of such with interchangeable arguments. Then calling one is
+    calling the other."""
+    if a is b:
+        return True
+    if a is None or b is None or depth > 16:
+        return False
+    depth += 1
+    if isinstance(a, functools.partial):
+        return (
+            isinstance(b, functools.partial)
+            and _same_callable(a.func, b.func, depth)
+            and _same_value(tuple(a.args), tuple(b.args), depth)
+            and a.keywords.keys() == b.keywords.keys()
+            and all(_same_value(a.keywords[k], b.keywords[k], depth) for k in a.keywords)
+        )
+    if isinstance(a, types.MethodType):
+        return (
+            isinstance(b, types.MethodType)
+            and a.__self__ is b.__self__
+            and _same_callable(a.__func__, b.__func__, depth)
+        )
+    if isinstance(a, types.FunctionType):
+        if not isinstance(b, types.FunctionType) or a.__code__ is not b.__code__:
+            return False
+        if not _same_value(a.__defaults__, b.__defaults__, depth):
+            return False
+        ka, kb = a.__kwdefaults__ or {}, b.__kwdefaults__ or {}
+        if ka.keys() != kb.keys() or not all(_same_value(ka[k], kb[k], depth) for k in ka):
+            return False
+        cells_a, cells_b = a.__closure__ or (), b.__closure__ or ()
+        if len(cells_a) != len(cells_b):
+            return False
+        for x, y in zip(cells_a, cells_b):
+            try:
+                vx, vy = x.cell_contents, y.cell_contents
+            except ValueError:  # an empty cell: equal only to itself
+                return False
+            if not _same_value(vx, vy, depth):
+                return False
+        return True
+    return False
+
+
+def _callable_shape(fn: Any) -> Hashable:
+    """A hash for :func:`_same_callable`: interchangeable callbacks have equal shapes."""
+    if isinstance(fn, functools.partial):
+        return ("partial", _callable_shape(fn.func), len(fn.args), tuple(sorted(fn.keywords)))
+    if isinstance(fn, types.MethodType):
+        return ("method", id(fn.__self__), _callable_shape(fn.__func__))
+    if isinstance(fn, types.FunctionType):
+        return ("function", id(fn.__code__))
+    return ("object", id(fn))
+
+
+class _Callback:
+    """A callback where it is part of an event's pytree structure (its aux
+    data). A block makes its event callbacks again each time a context is
+    created for it: new closures of the same code over the same objects.
+    Compared by identity, they made a structure traced before a context was
+    created differ from the same structure traced after it, and a
+    ``custom_vjp`` whose ``fwd`` rule was traced after its primal refused the
+    pair. Compared by :func:`_same_callable`, two structures are equal exactly
+    when their callbacks are interchangeable."""
+
+    __slots__ = ("fn",)
+
+    def __init__(self, fn: Any) -> None:
+        self.fn = fn
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Callback) and _same_callable(self.fn, other.fn)
+
+    def __hash__(self) -> int:
+        return hash(_callable_shape(self.fn))
+
+    def __repr__(self) -> str:
+        return repr(self.fn)
+
+
+def _unwrap(fn: Any) -> Any:
+    return fn.fn if isinstance(fn, _Callback) else fn
 
 
 @dataclasses.dataclass(frozen=True)
@@ -376,8 +484,8 @@ class Event:
         children = (self.event_data,)
         aux_data = (
             self.system_id,
-            self.callback,
-            self.passthrough,
+            _Callback(self.callback),
+            _Callback(self.passthrough),
             self.enable_tracing,
             self.is_state_update,
         )
@@ -390,8 +498,8 @@ class Event:
         return cls(
             system_id=system_id,
             event_data=event_data,
-            callback=callback,
-            passthrough=passthrough,
+            callback=_unwrap(callback),
+            passthrough=_unwrap(passthrough),
             enable_tracing=enable_tracing,
             is_state_update=is_state_update,
         )
@@ -526,15 +634,15 @@ class ZeroCrossingEvent(Event):
         children = (self.event_data,)
         aux_data = (
             self.system_id,
-            self.guard,
-            self.callback,
+            _Callback(self.guard),
+            _Callback(self.callback),
             self.name,
             self.direction,
             self.is_terminal,
-            self.passthrough,
+            _Callback(self.passthrough),
             self.enable_tracing,
             self.active_mode,
-            self.grad_guard,
+            _Callback(self.grad_guard),
             self.marks_jump,
         )
         return children, aux_data
@@ -558,13 +666,13 @@ class ZeroCrossingEvent(Event):
         return cls(
             system_id=system_id,
             event_data=event_data,
-            guard=guard,
-            grad_guard=grad_guard,
-            callback=callback,
+            guard=_unwrap(guard),
+            grad_guard=_unwrap(grad_guard),
+            callback=_unwrap(callback),
             name=name,
             direction=direction,
             is_terminal=is_terminal,
-            passthrough=passthrough,
+            passthrough=_unwrap(passthrough),
             enable_tracing=enable_tracing,
             active_mode=active_mode,
             marks_jump=marks_jump,
