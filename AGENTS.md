@@ -67,8 +67,11 @@ maintainer (commit message / PR), not fixed as a drive-by on your branch.
 
 ## Testing
 
-- Fast tier: `pytest -m "not slow"`. Use this for regression checks on
-  routine work.
+- Fast tier: plain `pytest`, the selection in `pytest.ini`'s `addopts` (no
+  slow, dashboard, autodiff_full or notebook tests). Use this for regression
+  checks on routine work. A `-m` on the command line replaces that
+  selection: `-m "not slow"` also runs the notebook, dashboard and
+  autodiff_full tests, which takes hours.
 - Tests live in `test/` (singular), mirroring the source layout.
 - **Baseline: fully green.** A full-suite run (2026-07-09, all 5109 tests,
   fast + slow tiers) had zero unexpected failures — the previously listed
