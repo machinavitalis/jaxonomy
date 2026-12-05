@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import abc
 import copy
+import enum
+import itertools
 import traceback
 import types
 from functools import partial
@@ -33,6 +35,7 @@ from typing import (
 )
 import dataclasses
 
+import jax
 import numpy as np
 
 from jaxonomy.framework.error import BlockParameterError
@@ -242,12 +245,52 @@ class _KernelLineage:
     ``epoch`` is the static-parameter epoch when the lineage started. Once
     any static parameter changes, the members are no longer known to agree on
     everything a kernel bakes in, and the lineage stops being used.
+
+    ``serial`` names the lineage in ``static_key`` where a static parameter's
+    value cannot be compared by itself.
     """
 
-    __slots__ = ("epoch", "__weakref__")
+    __slots__ = ("epoch", "serial", "__weakref__")
+    _serials = itertools.count()
 
     def __init__(self, epoch: int):
         self.epoch = epoch
+        self.serial = next(self._serials)
+
+
+class _Opaque(Exception):
+    """A static parameter value that cannot be compared by value."""
+
+
+def _value_token(value) -> Hashable:
+    """A hashable stand-in for ``value`` that is equal for equal values.
+
+    Raises ``_Opaque`` for what has no value to compare: a tracer, an array of
+    objects, a function or any other object.
+    """
+    if isinstance(value, Parameter):
+        value = value.get()
+    if value is None or isinstance(value, (bool, int, str, bytes)):
+        return (type(value).__name__, value)
+    if isinstance(value, (float, complex)):
+        # By its text: a NaN is not equal to itself.
+        return (type(value).__name__, repr(value))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, tuple(_value_token(v) for v in value))
+    if isinstance(value, dict):
+        return (
+            "dict",
+            tuple((_value_token(k), _value_token(v)) for k, v in value.items()),
+        )
+    if isinstance(value, enum.Enum):
+        return ("enum", type(value).__qualname__, value.name)
+    if isinstance(value, np.dtype):
+        return ("dtype", value.str)
+    if hasattr(value, "__array__") and not isinstance(value, jax.core.Tracer):
+        array = np.asarray(value)
+        if array.dtype != object:
+            return ("array", array.shape, array.dtype.str, array.tobytes())
+    raise _Opaque
 
 
 @dataclasses.dataclass
@@ -950,7 +993,10 @@ class SystemBase:
         parameter values of the moment, and tracing bakes the result in: which
         callbacks read their inputs and in which order output ports are
         evaluated. A PID gain of zero makes the block non-feedthrough, for
-        instance. Parameters declared static are covered by their epoch.
+        instance. Parameters declared static are baked in too, and enter by
+        value, so two models that differ in one of them differ in key. Where a
+        value cannot be compared (a function, an object), the key is the
+        system's own: shared with its ``with_parameters`` copies only.
         Tickets and systems are named by position, so equal structures give
         equal keys.
         """
@@ -971,7 +1017,21 @@ class SystemBase:
             (position.get(id(port.system), -1), port.index)
             for port in self._sorted_output_ports()
         )
-        return (ParameterCache.epoch(), hash((tuple(reads), order)))
+        static = tuple(
+            tuple(
+                (name, self._static_token(parameter))
+                for name, parameter in leaf.static_parameters.items()
+            )
+            for leaf in leaves
+        )
+        return (ParameterCache.epoch(), hash((tuple(reads), order, static)))
+
+    def _static_token(self, parameter: Parameter) -> Hashable:
+        """``parameter``'s value as it enters this system's ``static_key``."""
+        try:
+            return _value_token(parameter)
+        except Exception:  # not comparable, or not readable as a value
+            return ("lineage", self._kernel_lineage_token().serial)
 
     def _kernel_lineage_token(self) -> _KernelLineage:
         """The lineage this system currently belongs to (started on demand)."""

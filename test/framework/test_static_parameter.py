@@ -298,6 +298,75 @@ def test_context_static_key_is_positional():
     assert diagram.create_context().static_key != key
 
 
+def _limited_pid(method):
+    builder = DiagramBuilder()
+    ref = builder.add(Constant(1.0))
+    pid = builder.add(
+        PID(
+            kp=1.0, ki=1.0, kd=0.0, n=100, name="pid",
+            output_min=-1.0, output_max=1.0,
+            anti_windup_method=method, anti_windup_gain=1.0,
+        )
+    )
+    builder.connect(ref.output_ports[0], pid.input_ports[0])
+    return builder.build()
+
+
+# Two models built apart, alike but for one static value: no change was made to
+# a parameter in place, and still the programs they trace differ.
+def test_context_static_key_covers_static_values():
+    set_backend("jax")
+
+    diagram = _limited_pid("back_calc")
+    key = diagram.create_context().static_key
+    assert _limited_pid("back_calc").create_context().static_key == key
+    assert _limited_pid("clamping").create_context().static_key != key
+
+    # A copy that differs in dynamic values keeps the key.
+    copy = diagram.with_parameters({"pid.kp": 2.0})
+    assert copy.create_context().static_key == key
+
+
+class _Applies(LeafSystem):
+    @parameters(static=["fn"])
+    def __init__(self, fn, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.declare_input_port()
+        self._output_port_idx = self.declare_output_port(
+            None, requires_inputs=True
+        )
+
+    def initialize(self, fn):
+        self.configure_output_port(
+            self._output_port_idx,
+            lambda time, state, u: fn(u),
+            prerequisites_of_calc=[self.input_ports[0].ticket],
+            requires_inputs=True,
+        )
+
+
+def test_context_static_key_of_a_value_without_one():
+    set_backend("jax")
+
+    def build(fn):
+        builder = DiagramBuilder()
+        ref = builder.add(Constant(1.0))
+        block = builder.add(_Applies(fn, name="applies"))
+        gain = builder.add(Gain(1.0, name="gain"))
+        builder.connect(ref.output_ports[0], block.input_ports[0])
+        builder.connect(block.output_ports[0], gain.input_ports[0])
+        return builder.build()
+
+    diagram = build(npa.sin)
+    key = diagram.create_context().static_key
+    assert diagram.create_context().static_key == key
+    # A function cannot be compared by value: another build is not said to be
+    # the same, a copy of this one is.
+    assert build(npa.sin).create_context().static_key != key
+    copy = diagram.with_parameters({"gain.gain": 2.0})
+    assert copy.create_context().static_key == key
+
+
 if __name__ == "__main__":
     # test_update_static_param("numpy")
     # test_update_static_param_simulate("jax", "static")
