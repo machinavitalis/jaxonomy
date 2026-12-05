@@ -34,6 +34,7 @@ Pure internal refactors live in commits, not here.
 
 ### Fixed
 
+- **A battery's RC pair starts relaxed** (`acausal.electrical.Battery`): the polarization voltage `Up` is 0 V at `t = 0`, so with `initial_soc_fixed=True` a cell under load reads its series-resistance drop from the first instant.
 - **Two models that differ in a static parameter have different `static_key`s** (`context.static_key`): static values enter the key by value, so a cache keyed by it no longer takes one model's compiled program for another's built apart with another value (a `PID`'s `anti_windup_method`, for one). Where a value cannot be compared (a function, an object) the key is shared by a system and its `with_parameters` copies only.
 - **Gradients of a model whose context was created again** (`jax.grad` through `simulate` and `record_trajectory`): any model with event blocks (periodic, discrete or zero-crossing: a `Step`, a `PIDDiscrete`, a `Relay`) differentiates after a new `create_context`, not only a PID loop; a clamped `PID` or `PIDDiscrete` loop's gradient by `ki` and `kd` matches central differences, saturated or not. Events whose callbacks hold other objects or values still compile their own programs.
 - **`PID`, `PIDDiscrete` and `PIDController2DOF` clamping in operations code generators take** (`anti_windup_method="clamping"`): written with `max`, `min` and arithmetic, no comparison, `sign` or `where`, so a discrete PID's step with clamping, 1-DOF or 2-DOF, lowers to C, with the same results bit for bit.

@@ -1007,6 +1007,39 @@ Each entry has the same shape:
   three tables declare `SOC_v` three times)
 - **Workaround**: scalar resistances and capacitance
 
+### `Battery` starting values and state of charge
+
+- **Area**: `electrical.Battery`, `battery.BatteryCellECM`
+- **Status**: known limitation
+- **What works**: `electrical.Battery(initial_soc_fixed=True)` reads its
+  series-resistance drop at `t = 0`; `BatteryCellECM` with
+  `initial_soc_fixed=True` and `initial_v_rc_fixed=True` does too
+  (`test/acausal/test_battery_start_under_load.py`)
+- **What doesn't**: with `Battery`'s default `initial_soc_fixed=False` the
+  network can be one starting value short, and the compiler may keep the
+  terminal voltage's open-circuit guess and move the state of charge to match
+  it. `BatteryCellECM`'s default
+  `initial_v_rc_fixed=False` can likewise give a cell that starts at open
+  circuit under load. `Battery` does not bound its state of charge: it runs
+  below 0 and above 1 while the open-circuit table holds its end values. No
+  acausal component clamps a state (the causal `BatteryCell` block does stop
+  its own at 0 and 1)
+- **Workaround**: fix the starts as above and read
+  `AcausalSystem.chosen_starts` to see what the compiler held; watch the `soc`
+  output and stop the run where it must end at empty
+
+### A current source's loop compiles only for some `connect()` orders
+
+- **Area**: `AcausalCompiler`, `electrical.CurrentSource`
+- **Status**: known limitation
+- **What works**: a current source charging a capacitor, with or without a
+  `CurrentSensor` in series, when the ground is connected first
+  (`test/acausal/test_current_source_loop.py`)
+- **What doesn't**: the same circuit connected in other orders raises
+  `AcausalModelError` ("Inconsistent alias declarations", or a system that
+  is "purely algebraic")
+- **Workaround**: connect the ground first, or try another order
+
 ### Faults, runtime assurance and library parts — scope
 
 - **Area**: `Fault`, `simulate_faults`, `check_safe_state`,

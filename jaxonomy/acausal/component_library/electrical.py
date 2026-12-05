@@ -89,6 +89,12 @@ class Battery(ElecTwoPin):
     Temperature effects are presently neglected. Or put another way, this only models the cell at one fixed
     temperature.
     OCV hysteresis observed in some Lithium chemistries, most commonly LiFePO4, is not yet modeled.
+    SOC is not bounded: it runs below 0 and above 1, and the OCV table holds its end values.
+
+    The RC pair starts relaxed (Up = 0 V). Set initial_soc_fixed=True unless the rest of the
+    network is meant to determine the initial SOC: with it False and nothing else fixing a
+    start, the compiler may hold the terminal voltage at open circuit and move SOC instead
+    (AcausalSystem.chosen_starts names what it held).
 
     Args
         AH (float):
@@ -156,8 +162,10 @@ class Battery(ElecTwoPin):
             "Up_",
             self.name,
             kind=SymKind.var,
-            ic=0.0,  # assign string IC of 0.0
-            ic_fixed=False,
+            # The RC pair starts relaxed. Left free, the compiler may hold the
+            # terminal voltage's open-circuit guess and solve this from it.
+            ic=0.0,
+            ic_fixed=True,
         )
         dUp = self.declare_symbol(
             ev,
