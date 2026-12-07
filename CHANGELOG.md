@@ -15,6 +15,8 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-07
+
 ### Added
 
 - **A compiled network names the starts it chose** (`AcausalSystem.chosen_starts`, `jaxonomy.acausal.ChosenStart`): where a physical network fixes fewer starting values than its states need, the index reduction gives the rest their declared or default starts, and the compiled system names each one, as Modelica's tools name an under-determined initialisation's: its part, the part's kind, the variable (perhaps a derivative, as a capacitor's `dV`) and the value.
