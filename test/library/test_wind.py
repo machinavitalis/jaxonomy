@@ -249,6 +249,7 @@ def test_a_turbulence_block_built_from_the_parameters():
 
 
 def test_the_block_saves_with_its_units_and_loads_strictly():
+    pytest.importorskip("pint")  # units are spelled by name only with pint
     builder = jaxonomy.DiagramBuilder()
     source = builder.add(lib.Constant(25.0, name="height"))
     block = builder.add(

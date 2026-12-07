@@ -251,6 +251,7 @@ def test_gradients_in_intensity_airspeed_and_length():
 
 
 def test_the_block_saves_with_its_units_and_loads_strictly():
+    pytest.importorskip("pint")  # units are spelled by name only with pint
     builder = jaxonomy.DiagramBuilder()
     builder.add(_turbulence())
     diagram = builder.build()

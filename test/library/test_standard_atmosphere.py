@@ -155,6 +155,7 @@ def test_the_offset_is_a_dynamic_parameter():
 
 
 def test_the_block_saves_with_its_units_and_loads_strictly():
+    pytest.importorskip("pint")  # units are spelled by name only with pint
     diagram, air = _atmosphere_diagram(5000.0, delta_temperature=10.0)
     document = json.loads(json.dumps(convert(diagram)[0].to_dict()))
     node = {n["name"]: n for n in document["diagram"]["nodes"]}["air"]
