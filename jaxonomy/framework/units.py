@@ -1340,6 +1340,7 @@ _SYMBOL_TABLE: dict[str, "Unit"] = {
     # Dimensionless / pure-number sentinels
     "1": dimensionless,
     "": dimensionless,
+    "dimensionless": dimensionless,
 }
 
 
