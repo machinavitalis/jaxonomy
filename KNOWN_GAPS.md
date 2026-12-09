@@ -680,9 +680,15 @@ Each entry has the same shape:
   (picoseconds) past the instant the model means, and a row exactly there
   can read the state before it, as can one on the end of a chain of
   crossings each placed a tick late (a chart timing from a crossing that
-  read a hair short of zero)
+  read a hair short of zero). A row reads each output in the order of the
+  ports' dependency graph, so an output that reads an input in its
+  callback while its `prerequisites_of_calc` leave that input out is
+  computed beside its source, and its row can read the source's value from
+  the evaluation before. An acausal system lists the inputs each output's
+  expression names; a custom block's declaration is its author's to keep
 - **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
-  `max_minor_step_size`
+  `max_minor_step_size`; for a custom block, list the input's ticket among
+  the output's `prerequisites_of_calc`
 
 ### Per-tick recording — scope
 

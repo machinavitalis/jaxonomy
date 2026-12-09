@@ -294,6 +294,7 @@ class AcausalSystem(LeafSystem):
             # T-017b: same hoisting as in ``_configure_continuous_state``.
             n_ode = self.n_ode
             param_keys_str = tuple(str(k) for k in self.dp.params.keys())
+            n_inputs = len(self.insym_to_portid)
 
             def _make_outp_callback(outp_expr):
                 lambdify_output = _lambdify_with_diagnostics(
@@ -308,6 +309,9 @@ class AcausalSystem(LeafSystem):
                     cstate = state.continuous_state
                     param_values = [params[k] for k in param_keys_str]
                     x, y = cstate[:n_ode], cstate[n_ode:]  # noqa
+                    # An output that reads no input is handed none; the
+                    # arguments it does not read are not looked at.
+                    u = u or (None,) * n_inputs
                     return npa.array(lambdify_output(time, x, y, *u, *param_values))
 
                 return _output_fun
@@ -317,11 +321,25 @@ class AcausalSystem(LeafSystem):
             # back to the acausal sensors causal port for diagram link src point remapping.
             for sym, outp_expr in outp_exprs.items():
                 _output = _make_outp_callback(outp_expr)
+                # An output reads the inputs its expression names, no others:
+                # it is computed after the blocks that drive those, so a
+                # recorded value is the one at its instant and not the one
+                # left by the last time the ports were evaluated, and a loop
+                # through an output that reads no input is not an algebraic
+                # loop.
+                reads = [
+                    port_idx
+                    for in_sym, port_idx in self.insym_to_portid.items()
+                    if getattr(outp_expr, "has", lambda _: False)(in_sym.s)
+                ]
                 idx = self.declare_output_port(
                     _output,
                     name=sym.name,  # FIXME: not the name from the block port
-                    prerequisites_of_calc=[DependencyTicket.xc],
-                    requires_inputs=True,
+                    prerequisites_of_calc=[
+                        DependencyTicket.xc,
+                        *(self.input_ports[i].ticket for i in reads),
+                    ],
+                    requires_inputs=reads,
                 )
                 outsym_to_portid[sym] = idx
 
