@@ -261,10 +261,11 @@ def test_parameter_expression_undefined_symbol_names_parameter():
 # 9. T-036f: acausal index-reduction error names the offending subset.
 # --------------------------------------------------------------------------- #
 def test_t036f_parallel_voltage_sources_names_components():
-    """Multiple voltage sources connected across the same node pair drive
-    the system into a count mismatch (alias elimination collapses their
-    constraints, leaving free flow variables).  The error message should
-    include a "Likely cause" section that names every voltage source."""
+    """Multiple voltage sources connected across the same node pair fix one
+    voltage several times and leave their currents free.  The error reads
+    the network's structure: the over-determined block, what it holds only
+    if, the under-determined block, and a "Likely cause" section that names
+    every voltage source."""
     from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
     from jaxonomy.acausal import electrical as elec
     from jaxonomy.acausal.error import AcausalModelError
@@ -288,10 +289,12 @@ def test_t036f_parallel_voltage_sources_names_components():
         AcausalCompiler(ev, ad)()
 
     err_str = str(exc_info.value)
-    # 1) preserve today's count-mismatch line
-    assert re.search(
-        r"Mismatch.*equations.*variables", err_str
-    ), f"count-mismatch line missing: {err_str}"
+    # 1) the structural reading: both blocks, and the condition the
+    #    over-determined one holds only if
+    assert "structurally singular" in err_str, err_str
+    assert "Over-determined block" in err_str, err_str
+    assert "Under-determined block" in err_str, err_str
+    assert "vs1_v = vs3_v, vs2_v = vs3_v" in err_str, err_str
     # 2) the new "Likely cause" section is present
     assert "Likely cause" in err_str, f"missing Likely cause section: {err_str}"
     # 3) all three voltage sources are named in the offending subset

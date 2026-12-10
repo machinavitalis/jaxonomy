@@ -23,6 +23,7 @@ from jaxonomy.acausal.error import (
     AcausalModelError,
     AcausalCompilerError,
 )
+from .network_structure import NetworkStructure
 from .types import DiagramProcessingData, IndexReductionInputs
 from jaxonomy.lazy_loader import LazyLoader
 from jaxonomy.framework.system_base import Parameter
@@ -1422,6 +1423,10 @@ class DiagramProcessing:
         # equations by their would-be aliasee and raises an AcausalModelError
         # naming the offending components when expressions disagree.
         self._t036f_check_alias_conflicts()
+        # An ill-posed network is named from its structure before any alias
+        # is eliminated, so the diagnosis follows neither the order the parts
+        # were connected in nor what elimination removes.
+        NetworkStructure(self).check()
 
         def _pick_deterministic_symbol(symbols):
             # Keep aliasing deterministic across runs/platforms.
