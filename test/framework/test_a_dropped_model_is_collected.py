@@ -10,7 +10,9 @@ walks only those.
 """
 
 import gc
+import sys
 import threading
+import traceback
 import types
 import weakref
 
@@ -111,27 +113,42 @@ def test_a_collection_inside_a_parameters_compute_leaves_the_cache_whole():
 def test_parameters_collected_on_other_threads_while_one_is_set_and_read():
     """Two threads drop cyclic parameters computed from ``k`` and collect them
     while the main thread sets and reads ``k``'s dependent: no error, no
-    thread waits on another, every value read is right."""
-    k = Parameter(name="k", value=0.0)
-    held = k * 2.0
-    errors = []
+    thread waits on another, every value read is right.
 
-    def drop():
-        try:
-            for _ in range(20):
-                _dropped_dependents(k, 50)
-                gc.collect()
-        except Exception as exc:  # noqa: BLE001
-            errors.append(exc)
-
-    threads = [threading.Thread(target=drop) for _ in range(2)]
-    for t in threads:
-        t.start()
-    for i in range(300):
-        k.set(float(i))
-        assert float(held.get()) == 2.0 * i
-    for t in threads:
-        t.join(timeout=120)
-    assert not any(t.is_alive() for t in threads) and errors == []
+    What earlier code left in the process is collected and frozen first, so
+    the threads' collections walk and finalize this test's objects only."""
     gc.collect()
-    assert ParameterCache.get_dependents(k) == {held}
+    gc.freeze()
+    try:
+        k = Parameter(name="k", value=0.0)
+        held = k * 2.0
+        errors = []
+
+        def drop():
+            try:
+                for _ in range(20):
+                    _dropped_dependents(k, 50)
+                    gc.collect()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=drop) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for i in range(300):
+            k.set(float(i))
+            assert float(held.get()) == 2.0 * i
+        for t in threads:
+            t.join(timeout=120)
+        frames = sys._current_frames()
+        stuck = {
+            t.name: "".join(traceback.format_stack(frames[t.ident]))
+            for t in threads
+            if t.is_alive() and t.ident in frames
+        }
+        assert not stuck, f"threads still running after 120 s:\n{stuck}"
+        assert errors == []
+        gc.collect()
+        assert ParameterCache.get_dependents(k) == {held}
+    finally:
+        gc.unfreeze()
