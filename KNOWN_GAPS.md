@@ -685,7 +685,14 @@ Each entry has the same shape:
   callback while its `prerequisites_of_calc` leave that input out is
   computed beside its source, and its row can read the source's value from
   the evaluation before. An acausal system lists the inputs each output's
-  expression names; a custom block's declaration is its author's to keep
+  expression names, and every library kind declares the inputs its outputs
+  read: each kind the registry builds, every input driven by a moving
+  source, gives the same output from a refreshed cache as from scratch, and
+  an output that leaves an input out does not move with it
+  (`test/framework/test_outputs_declare_the_inputs_they_read.py`; six kinds
+  it cannot run, its ML predictors, ROS 2 bridges, `VideoSink` and
+  `InfiniteHorizonKalmanFilter`, are listed there with how each declares
+  them). A custom block's declaration is its author's to keep
 - **Workaround**: for event-heavy `rk4` runs, use Dopri5 or BDF, or reduce
   `max_minor_step_size`; for a custom block, list the input's ticket among
   the output's `prerequisites_of_calc`
