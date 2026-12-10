@@ -1041,17 +1041,29 @@ Each entry has the same shape:
   `AcausalSystem.chosen_starts` to see what the compiler held; watch the `soc`
   output and stop the run where it must end at empty
 
-### A current source's loop compiles only for some `connect()` orders
+### An acausal network compiles, or starts, only in some `connect()` orders
 
-- **Area**: `AcausalCompiler`, `electrical.CurrentSource`
+- **Area**: `AcausalCompiler`, `electrical.CurrentSource`,
+  `electrical.IntegratedMotor`
 - **Status**: known limitation
 - **What works**: a current source charging a capacitor, with or without a
   `CurrentSensor` in series, when the ground is connected first
-  (`test/acausal/test_current_source_loop.py`)
-- **What doesn't**: the same circuit connected in other orders raises
-  `AcausalModelError` ("Inconsistent alias declarations", or a system that
-  is "purely algebraic")
-- **Workaround**: connect the ground first, or try another order
+  (`test/acausal/test_current_source_loop.py`); an integrated motor fed
+  from a voltage source, connected as `test_integrated_motor` connects it
+  (`test/acausal/test_an_integrated_motor_in_other_orders.py`)
+- **What doesn't**: alias elimination follows the order the equations are
+  visited in, so what it removes depends on the order the parts are
+  connected and which end each connection is drawn from. The current
+  source's loop raises `AcausalModelError` ("Inconsistent alias
+  declarations", or a system that is "purely algebraic") in 32 of its 48
+  orders and link directions, and in 272 of 384 with the sensor. The motor
+  compiles in each of 48 shuffled orders, but in 10 of them the source's
+  voltage is kept as an unknown that starts at zero, the motor's current
+  divides by it, and the run is not finite from its first step
+- **Workaround**: connect the ground first; a run that is not finite from
+  its first step, with a source's node voltage among the algebraic rows of
+  `AcausalSystem.continuous_state_layout()`, can be connected in another
+  order
 
 ### An acausal network's run follows the order it is listed in
 
@@ -1071,7 +1083,7 @@ Each entry has the same shape:
   different run each time
 - **Workaround**: save and build a network in one stable order (by its
   parts' names, say); the order also decides whether some networks compile
-  (see the current source's loop above)
+  or start (see the entry above)
 
 ### Faults, runtime assurance and library parts — scope
 
