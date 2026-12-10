@@ -1053,6 +1053,26 @@ Each entry has the same shape:
   is "purely algebraic")
 - **Workaround**: connect the ground first, or try another order
 
+### An acausal network's run follows the order it is listed in
+
+- **Area**: `AcausalCompiler`, `load_model`
+- **Status**: known limitation
+- **What works**: a network made the same way, its components and
+  connections listed in the same order, reruns bit for bit, in one process
+  and across processes under any hash seed
+  (`test/determinism/test_an_rc_network_reruns_the_same_bits.py`)
+- **What doesn't**: the reduction follows the order the components are
+  added and connected, and which end each connection is drawn from (a
+  document's order of blocks and links), so the same network listed in
+  another order can reduce to another, equivalent form and take other
+  steps: an RC network listed in eight orders charges within 7e-7 V of the
+  closed form under each, by six different sets of bits. A tool that saves
+  a document's blocks and links in a different order each time gets a
+  different run each time
+- **Workaround**: save and build a network in one stable order (by its
+  parts' names, say); the order also decides whether some networks compile
+  (see the current source's loop above)
+
 ### Faults, runtime assurance and library parts — scope
 
 - **Area**: `Fault`, `simulate_faults`, `check_safe_state`,
