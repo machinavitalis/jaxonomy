@@ -22,6 +22,7 @@ Pure internal refactors live in commits, not here.
 ### Fixed
 
 - **A sensor in an acausal network reads its source at the instant of a fixed output grid** (`ResultsMode.fixed_interval`): an acausal output whose expression names an input (a torque sensor behind a ramped torque source, a current sensor behind a voltage source) was ordered before the block that drives it, so each grid row read the source's value from the last time the ports were evaluated, up to a step old. A torque sensor lagged its ramp by up to 0.30 N·m at 5 ms and at 1 ms on a ramped inertia, and a 12 V DC motor's shaft torque over speed read 0.0060 N·m off its datasheet line, with an energy-balance residual of 0.70 J. Each acausal output now lists the inputs its expression names as its prerequisites and collects only those, so it is computed after its source and its rows equal the source to the solver's tolerance; the same motor reads 0.0011 N·m and 0.010 J. A loop closed through an output that reads no input (a speed sensor fed back to a torque source) no longer recurses without end. Records made without a fixed interval are the same bits as before, and the solver takes the same steps.
+- **A BDF step that cannot be taken ends instead of looping** (`ode_solver_method="bdf"`): a step retried 100 times, at any size, restarts once from the last accepted point and then fails as a step below the floor does, with a NaN state. A retry just above the floor, where `t + dt` rounds back up to the step that failed, ran without end inside the compiled run.
 
 ## [3.7.0] - 2026-12-07
 

@@ -1007,7 +1007,9 @@ Each entry has the same shape:
   discharge at `rtol=1e-8` and at the default tolerances
 - **What doesn't**: the same 8 s discharge at `rtol=1e-9`, `atol=1e-11` gives
   NaN; a 32 s discharge at `rtol=1e-8` gives a gradient 1 % off, or NaN with
-  a `max_major_step_length`; no error is raised
+  a `max_major_step_length`; on the same unit the gradients of the battery
+  and motor currents are NaN on runs of 7.5 s to 8.5 s, where the battery
+  voltage's are finite; no error is raised
 - **Workaround**: check against a finite difference; keep `rtol` at 1e-8 or
   looser and the horizon short
 

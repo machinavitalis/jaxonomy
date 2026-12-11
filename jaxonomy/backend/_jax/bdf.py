@@ -84,6 +84,12 @@ NEWTON_MAXITER = 4
 ROOT_SOLVE_MAXITER = 15
 MIN_FACTOR = 0.2
 MAX_FACTOR = 10
+# Attempts at one step before it ends, whatever their size. The floor in
+# ``attempt_bdf_step`` ends a retry that shrinks the step; a step of a few
+# roundings of ``t`` is not the step taken (``t + dt`` rounds), and a retry's
+# shrink can round back up to the step that failed, so that retry does not
+# shrink and would never reach the floor.
+MAX_STEP_ATTEMPTS = 100
 
 
 # https://github.com/scipy/scipy/blob/v1.13.0/scipy/integrate/_ivp/bdf.py#L242
@@ -820,6 +826,7 @@ class BDFSolver(ODESolverImpl):
         state = carry[0]
         fail_diag = carry[5]
         restarted = carry[6]
+        attempts = carry[7] + 1
 
         converged, n_iter, y_new, d, state = self.newton_iteration(
             state, func, boundary_time
@@ -910,13 +917,16 @@ class BDFSolver(ODESolverImpl):
         # would be accepted forever without advancing time, so it counts as
         # a stall too.
         stalled = (state.dt == 0) & (state.t < boundary_time)
-        terminal = (would_retry | nonfinite | stalled) & ~dt_above_floor
+        terminal = (would_retry | nonfinite | stalled) & (
+            ~dt_above_floor | (attempts >= MAX_STEP_ATTEMPTS)
+        )
         # Before giving up, restart once at first order from the last
         # accepted point (see ``_restart_state``, applied at the end with the
-        # other outcomes); only a restarted step that still cannot be
-        # satisfied aborts.
+        # other outcomes), with a fresh count of attempts; only a restarted
+        # step that still cannot be satisfied aborts.
         restart = terminal & ~restarted
         restarted = restarted | restart
+        attempts = jnp.where(restart, jnp.zeros_like(attempts), attempts)
         factor = jnp.where(restart, jnp.asarray(1.0, dtype=dtype), factor)
         force_accept = terminal & ~restart
         factor = jnp.where(
@@ -957,7 +967,7 @@ class BDFSolver(ODESolverImpl):
             state,
         )
 
-        return state, accepted, y_new, d, n_iter, fail_diag, restarted
+        return state, accepted, y_new, d, n_iter, fail_diag, restarted, attempts
 
     def _update_difference_matrix(self, state, d):
         D, order = state.D, state.order
@@ -1067,10 +1077,10 @@ class BDFSolver(ODESolverImpl):
             jnp.asarray(jnp.nan, dtype=dtype),
             jnp.zeros_like(solver_state.y, dtype=bool),
         )
-        (solver_state, _accepted, y_new, d, n_iter, fail_diag, _restarted) = lax.while_loop(
+        (solver_state, _accepted, y_new, d, n_iter, fail_diag, _restarted, _attempts) = lax.while_loop(
             cond_fun,
             partial(self.attempt_bdf_step, func, boundary_time),
-            (solver_state, False, y, d, -1, fail_diag, jnp.asarray(False)),
+            (solver_state, False, y, d, -1, fail_diag, jnp.asarray(False), jnp.asarray(0, dtype=jnp.int32)),
         )
 
         # T-005/T-008/T-134 diagnosability: if the retry loop exited through
