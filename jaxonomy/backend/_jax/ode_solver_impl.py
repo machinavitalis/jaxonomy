@@ -564,6 +564,8 @@ class ODESolverImpl(ODESolverBase):
             return (-y_dot, *vjpfun(y_bar))
 
         n = len(init_adj_state[0])  # Number of states in the original system
+        if self.mass is not None:
+            init_adj_state = self._consistent_costate(func, init_adj_state, tf, args[0])
 
         # The adjoint solver state is used with checkpoint=False (no nested VJP),
         # so we don't need _StableUnravel here — JAX's standard unravel is fine.
@@ -582,6 +584,33 @@ class ODESolverImpl(ODESolverBase):
             adj_dynamics, -tf, init_adj_state, adj_mass, unravel, args
         )
         return adj_solver_state, adj_dynamics
+
+    def _consistent_costate(self, func, init_adj_state, tf, context):
+        """The costate with its algebraic rows solved from their constraint.
+
+        For ``M y' = f(y)`` the costate obeys ``M^T lambda' = -f_y^T lambda``;
+        where ``M`` has algebraic rows and columns ``A`` (the rest ``D``), its
+        rows ``A`` are no equation of motion but the constraint
+        ``0 = f_{D,A}^T lambda_D + f_{A,A}^T lambda_A``, which fixes
+        ``lambda_A`` from ``lambda_D`` (index 1: ``f_{A,A}`` invertible). The
+        seed has none (an algebraic seed is carried into ``lambda_D``), and a
+        backward solve that starts off the constraint takes its residual as a
+        rate: its first steps can fail at every size. Solved here at the start
+        of each backward interval, at the primal's end state; left as it was
+        where ``f_{A,A}`` cannot be solved.
+        """
+        mass = np.asarray(self.mass)
+        alg = np.all(mass == 0, axis=1)
+        if not alg.any() or not np.array_equal(alg, np.all(mass == 0, axis=0)):
+            return init_adj_state
+        A, D = np.where(alg)[0], np.where(~alg)[0]
+        yf, costate, *rest = init_adj_state
+        J = jax.jacfwd(func)(yf, tf, context)
+        lam_a = jnp.linalg.solve(
+            J[np.ix_(A, A)].T, -(J[np.ix_(D, A)].T @ costate[D])
+        ).astype(costate.dtype)
+        lam_a = jnp.where(jnp.all(jnp.isfinite(lam_a)), lam_a, costate[A])
+        return (yf, costate.at[A].set(lam_a), *rest)
 
     def initial_step_size(self, func, y0, t0, order, f0, *args):
         # Algorithm from:

@@ -320,6 +320,34 @@ def test_gradients_of_hover_endurance():
     assert gradient["battery_R"] < 0.0 < gradient["propeller_D"]
 
 
+def test_gradients_of_the_currents_match_finite_differences():
+    """A current is an algebraic unknown of the network: its gradient runs the
+    adjoint from a seed on algebraic rows only."""
+    running, system, unit, _ = _holding_thrust(capacity=0.012)
+    values = {"battery_R": R_BATTERY, "propeller_D": D}
+    for signal in ("battery_current", "motor_current"):
+        port = unit.output_port(system, signal)
+
+        def current(params, autodiff=True):
+            context = _with_parameters(running, system, params)
+            results = jaxonomy.simulate(
+                running,
+                context,
+                (0.0, 8.5),
+                options=_options(enable_autodiff=autodiff, max_major_step_length=1.0),
+            )
+            return port.eval(results.context)
+
+        gradient = jax.grad(current)({k: jnp.array(v) for k, v in values.items()})
+        for name, value in values.items():
+            h = 1e-3 * value
+            difference = (
+                float(current({**values, name: value + h}, False))
+                - float(current({**values, name: value - h}, False))
+            ) / (2.0 * h)
+            assert float(gradient[name]) == pytest.approx(difference, rel=1e-3), (signal, name)
+
+
 def test_without_a_separate_propeller_inertia():
     diagram, system, unit = _at_fixed_duty(
         0.6, propeller_inertia=None, capacity=1e4, polarisation=(1e-3, 100.0)

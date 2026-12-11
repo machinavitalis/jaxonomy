@@ -1004,12 +1004,12 @@ Each entry has the same shape:
 - **Status**: known limitation
 - **What works**: on the propulsion unit with a closed thrust loop, gradients
   within 3e-4 of finite differences on runs of up to 20 s, and on an 8 s
-  discharge at `rtol=1e-8` and at the default tolerances
+  discharge at `rtol=1e-8` and at the default tolerances; the gradients of
+  its battery and motor currents at 8.5 s match finite differences to 1e-3
+  (`test/acausal/test_electric_propulsion_unit.py`)
 - **What doesn't**: the same 8 s discharge at `rtol=1e-9`, `atol=1e-11` gives
   NaN; a 32 s discharge at `rtol=1e-8` gives a gradient 1 % off, or NaN with
-  a `max_major_step_length`; on the same unit the gradients of the battery
-  and motor currents are NaN on runs of 7.5 s to 8.5 s, where the battery
-  voltage's are finite; no error is raised
+  a `max_major_step_length`; no error is raised
 - **Workaround**: check against a finite difference; keep `rtol` at 1e-8 or
   looser and the horizon short
 
