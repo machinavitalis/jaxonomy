@@ -320,9 +320,12 @@ def test_gradients_of_hover_endurance():
     assert gradient["battery_R"] < 0.0 < gradient["propeller_D"]
 
 
-def test_gradients_of_the_currents_match_finite_differences():
+@pytest.mark.parametrize("end", [8.5, 17.25, 20.0])
+def test_gradients_of_the_currents_match_finite_differences(end):
     """A current is an algebraic unknown of the network: its gradient runs the
-    adjoint from a seed on algebraic rows only."""
+    adjoint from a seed on algebraic rows only. Past 10 s, the parameters'
+    quadratures once failed the backward solve's first error test at every
+    step size, at up to half the end times (17.25 s and 20 s among them)."""
     running, system, unit, _ = _holding_thrust(capacity=0.012)
     values = {"battery_R": R_BATTERY, "propeller_D": D}
     for signal in ("battery_current", "motor_current"):
@@ -333,7 +336,7 @@ def test_gradients_of_the_currents_match_finite_differences():
             results = jaxonomy.simulate(
                 running,
                 context,
-                (0.0, 8.5),
+                (0.0, end),
                 options=_options(enable_autodiff=autodiff, max_major_step_length=1.0),
             )
             return port.eval(results.context)
@@ -345,7 +348,7 @@ def test_gradients_of_the_currents_match_finite_differences():
                 float(current({**values, name: value + h}, False))
                 - float(current({**values, name: value - h}, False))
             ) / (2.0 * h)
-            assert float(gradient[name]) == pytest.approx(difference, rel=1e-3), (signal, name)
+            assert float(gradient[name]) == pytest.approx(difference, rel=1e-3), (signal, name, end)
 
 
 def test_the_start_solves_the_network_at_the_duty_it_is_given():

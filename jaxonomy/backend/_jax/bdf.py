@@ -135,6 +135,9 @@ class BDFState(ODESolverState):
 
     updated_jacobian: bool = False  # Whether the Jacobian has been updated
     n_equal_steps: int = 0  # Number of equal-length steps taken
+    # Each row's weight in the error test, ``None`` for every row: an
+    # adjoint's parameter quadratures are left out of it (``initialize_adjoint``)
+    E: Array = None
 
     # Aux data (note this should all come at the end)
     unravel: Callable = None  # Unravel the flattened vector to the original pytree
@@ -199,6 +202,7 @@ class BDFState(ODESolverState):
             self.U,
             self.updated_jacobian,
             self.n_equal_steps,
+            self.E,
             self.y_finite,
             self.t_finite,
             self.steps,
@@ -479,7 +483,9 @@ class BDFSolver(ODESolverImpl):
                 "to float32 (or disable JAX global x64)."
             )
 
-    def _initialize_state(self, func, t0, xc0, mass, unravel, *args, dt=None):
+    def _initialize_state(
+        self, func, t0, xc0, mass, unravel, *args, dt=None, error_weights=None
+    ):
         # Initialize the solver state using the first-order BDF method
         order = 1
         f0 = func(xc0, t0, *args)
@@ -517,6 +523,7 @@ class BDFSolver(ODESolverImpl):
             J=J,
             M=M,
             LU=LU,
+            E=None if error_weights is None else jnp.asarray(error_weights, dtype=xc0.dtype),
         )
 
         return state
@@ -849,6 +856,8 @@ class BDFSolver(ODESolverImpl):
         # the DAE form jaxonomy supports.
         dtype = state.y.dtype
         Md = d if self._reuse_jacobian else state.M @ d  # an ODE's mass is the identity
+        if state.E is not None:
+            Md = Md * state.E
         error = (_coefficient("error_const")[state.order] * Md).astype(dtype)
 
         error_norm = norm(error / scale)
@@ -988,19 +997,23 @@ class BDFSolver(ODESolverImpl):
         dtype = state.y.dtype
 
         scale = (self.atol + self.rtol * jnp.abs(y)).astype(dtype)
-        error = (_coefficient("error_const")[order] * d).astype(dtype)
+        # the rows the error test reads, as in the step
+        def weight(x):
+            return x if state.E is None else x * state.E
+
+        error = (_coefficient("error_const")[order] * weight(d)).astype(dtype)
         error_norm = norm(error / scale)
         safety = 0.9 * (2 * NEWTON_MAXITER + 1) / (2 * NEWTON_MAXITER + n_iter)
 
         # Optimal step size factor for order k-1 and k+1
         error_m_norm = jnp.where(
             order > 1,
-            norm((_coefficient("error_const")[order - 1] * D[order] / scale).astype(dtype)),
+            norm((_coefficient("error_const")[order - 1] * weight(D[order]) / scale).astype(dtype)),
             jnp.asarray(jnp.inf, dtype=dtype),
         )
         error_p_norm = jnp.where(
             order < MAX_ORDER,
-            norm((_coefficient("error_const")[order + 1] * D[order + 2] / scale).astype(dtype)),
+            norm((_coefficient("error_const")[order + 1] * weight(D[order + 2]) / scale).astype(dtype)),
             jnp.asarray(jnp.inf, dtype=dtype),
         )
 

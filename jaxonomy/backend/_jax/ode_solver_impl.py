@@ -572,16 +572,23 @@ class ODESolverImpl(ODESolverBase):
         init_adj_state, unravel = ravel_pytree(init_adj_state)
         from jax.api_util import debug_info
         adj_dynamics = ravel_first_arg(adj_dynamics, unravel, debug_info("adj_dynamics", adj_dynamics, (), {}))
+        kwargs = {}
         if self.mass is None:
             adj_mass = np.eye(len(init_adj_state))
         else:
             # The primal slot is a quadrature (identity), the costate takes
             # M.T, and the other quadratures the identity.
-            adj_mass = block_diag(
-                np.eye(n), self.mass.T, np.eye(len(init_adj_state) - 2 * n)
-            )
+            n_quad = len(init_adj_state) - 2 * n
+            adj_mass = block_diag(np.eye(n), self.mass.T, np.eye(n_quad))
+            # The parameters' quadratures are left out of the error test, as
+            # an equation-based solver leaves its quadratures by default: their
+            # rates read the algebraic costate, which the corrector holds only
+            # to its tolerance, so a large sensitivity makes them fail the test
+            # at every step size while the costate passes it.
+            if getattr(self, "supports_mass_matrix", False):
+                kwargs["error_weights"] = np.concatenate([np.ones(2 * n), np.zeros(n_quad)])
         adj_solver_state = self._initialize_state(
-            adj_dynamics, -tf, init_adj_state, adj_mass, unravel, args
+            adj_dynamics, -tf, init_adj_state, adj_mass, unravel, args, **kwargs
         )
         return adj_solver_state, adj_dynamics
 
