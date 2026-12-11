@@ -42,7 +42,10 @@ def _lambdify_with_diagnostics(sym_args, expr, modules, context: str, dp: Diagra
     try:
         return lambdify_used(sym_args, expr, modules)
     except Exception as err:
-        fcns = sorted({str(f.func) for f in expr.atoms(sp.Function)})
+        exprs = expr if isinstance(expr, (list, tuple)) else [expr]
+        fcns = sorted(
+            {str(f.func) for e in exprs for f in sp.sympify(e).atoms(sp.Function)}
+        )
         dp._update_dpd()
         raise AcausalCompilerError(
             message=(

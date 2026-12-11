@@ -1055,7 +1055,8 @@ Each entry has the same shape:
   `Capacitor` raises `AcausalCompilerError` ("equation RHS has no
   functions"), or `AcausalModelError` with its voltage from an input, in
   each order; a `SpeedSource` with `enable_speed_port=True` raises
-  `AttributeError` while compiling
+  `AcausalCompilerError` in each order, its load needing the input's
+  derivative (`test/acausal/test_a_prescribed_speed_in_any_order.py`)
 - **Workaround**: a resistance in series between the voltage source and
   the capacitor; for a speed from a signal, none tested
 

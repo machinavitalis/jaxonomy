@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import jaxonomy
-from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, EqnEnv
+from jaxonomy.acausal import AcausalCompiler, AcausalCompilerError, AcausalDiagram, EqnEnv
 from jaxonomy.acausal import rotational as rot
 from jaxonomy.acausal import translational as trans
 from jaxonomy.testing.markers import skip_if_not_jax
@@ -90,3 +90,27 @@ def test_a_speed_source_moves_its_load_at_its_speed(domain, relative):
         )
         x = np.asarray(results.outputs["x"])
         assert x[-1] == pytest.approx(expected, abs=1e-6), (order, drawn_back)
+
+
+@pytest.mark.parametrize("domain", ["rotational", "translational"])
+@pytest.mark.parametrize("relative", [True, False], ids=["relative", "absolute"])
+def test_a_speed_from_an_input_is_refused_by_name(domain, relative):
+    # The load would need the input's derivative; the compiler says so, naming
+    # it among the expression's functions, rather than failing in its own code.
+    ev = EqnEnv()
+    if domain == "rotational":
+        src = rot.SpeedSource(ev, name="src", enable_flange_b=relative, enable_speed_port=True)
+        body = rot.Inertia(ev, name="body", initial_angle=0.0, initial_angle_fixed=True)
+        ref = rot.FixedAngle(ev, name="ref")
+    else:
+        src = trans.SpeedSource(ev, name="src", enable_flange_b=relative, enable_speed_port=True)
+        body = trans.Mass(ev, name="body", initial_position=0.0, initial_position_fixed=True)
+        ref = trans.FixedPosition(ev, name="ref")
+    ad = AcausalDiagram()
+    if relative:
+        ad.connect(ref, "flange", src, "flange_a")
+        ad.connect(src, "flange_b", body, "flange")
+    else:
+        ad.connect(src, "flange_a", body, "flange")
+    with pytest.raises(AcausalCompilerError, match="d_Derivative"):
+        AcausalCompiler(ev, ad)(name="net")
