@@ -131,16 +131,16 @@ def test_the_motor_runs_to_its_answer(links):
 )
 @given(links=_orders())
 def test_the_motor_runs_to_its_answer_in_any_order(links):
-    _assert_the_answer(*_run(links))
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the motor reduces to equivalent forms in other orders, and its "
-    "solver takes other steps: the same answer by other bits",
-)
-def test_the_motor_runs_the_same_bits_in_another_order():
+    t, w = _run(links)
+    _assert_the_answer(t, w)
     t0, w0 = _as_declared()
-    t1, w1 = _run(SHUFFLED)
+    assert t0.tobytes() == t.tobytes() and w0.tobytes() == w.tobytes()
+
+
+@pytest.mark.parametrize("links", [SHUFFLED, SHUFFLED_AGAIN], ids=["shuffled", "shuffled_again"])
+def test_the_motor_runs_the_same_bits_in_another_order(links):
+    """Its parts' and ports' names, not the order they were connected in,
+    order its nodes, equations and unknowns."""
+    t0, w0 = _as_declared()
+    t1, w1 = _run(links)
     assert t0.tobytes() == t1.tobytes() and w0.tobytes() == w1.tobytes()

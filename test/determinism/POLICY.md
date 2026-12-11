@@ -46,8 +46,8 @@ the reference test matrix:
 An acausal model reduces to the same equations in every process, whatever
 `PYTHONHASHSEED` and wherever the interpreter puts its objects: where the
 reduction iterates over a set or picks among equal candidates, it orders them
-by something stable (a node's ports in the order the diagram connected them,
-a matching's nodes in the graph's own order). A set of SymPy symbols iterates
+by something stable (a node's ports by their parts' and ports' names, a
+matching's nodes in the graph's own order). A set of SymPy symbols iterates
 in their names' hash order, and a set of objects hashed by identity in their
 addresses' order; neither may decide a reduced form.
 `test_acausal_reduced_form_is_the_same_in_every_process.py` compiles the
@@ -82,12 +82,14 @@ rather than asserting bit-exactness.
 Listed the same way, an acausal network reruns the same bits, in one
 process and across processes (`test_an_rc_network_reruns_the_same_bits.py`).
 Listed in another order, or with a connection drawn from its other end, an
-RC network and the lowpass document reduce to the same equations and run the
-same bits (`test_an_acausal_network_runs_the_same_bits_in_any_order.py`). A
-larger network can still reduce to another, equivalent form and take other
-steps, agreeing with the first run to the solver's tolerance rather than bit
-for bit: the integrated motor does (a strict xfail in
-`test/acausal/test_an_integrated_motor_in_other_orders.py`).
+RC network, the lowpass document and the integrated motor reduce to the same
+equations and run the same bits
+(`test_an_acausal_network_runs_the_same_bits_in_any_order.py`,
+`test/acausal/test_an_integrated_motor_in_other_orders.py`): a node is
+numbered by its first port, its ports ordered by their parts' and ports'
+names, and the parts' equations and unknowns gathered in their names' order.
+The compiled system's ports keep the order the parts were first connected
+in.
 
 ### Unseeded stochastic blocks
 

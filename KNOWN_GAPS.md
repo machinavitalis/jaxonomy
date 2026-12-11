@@ -1065,25 +1065,23 @@ Each entry has the same shape:
 - **Workaround**: a resistance in series between the voltage source and
   the capacitor; for a speed from a signal, none tested
 
-### An acausal network's run follows the order it is listed in
+### An acausal network numbers its ports in the order it is listed in
 
-- **Area**: `AcausalCompiler`, `load_model`
+- **Area**: `AcausalCompiler`
 - **Status**: known limitation
-- **What works**: a network made the same way, its components and
-  connections listed in the same order, reruns bit for bit, in one process
-  and across processes under any hash seed
-  (`test/determinism/test_an_rc_network_reruns_the_same_bits.py`); an RC
-  network and the lowpass document run the same bits in any order of their
-  parts and links and either direction of each link
-  (`test/determinism/test_an_acausal_network_runs_the_same_bits_in_any_order.py`)
-- **What doesn't**: a larger network can still reduce to another,
-  equivalent form in another order and take other steps: the integrated
-  motor of `test_integrated_motor` runs to its answer in each of 48
-  shuffled orders, by ten different sets of bits. A tool that saves a
-  document's blocks and links in a different order each time can get a
-  different run each time
-- **Workaround**: save and build a network in one stable order (by its
-  parts' names, say)
+- **What works**: a network made the same way reruns bit for bit, in one
+  process and across processes under any hash seed
+  (`test/determinism/test_an_rc_network_reruns_the_same_bits.py`); listed
+  in another order, or with a link drawn from its other end, an RC network,
+  the lowpass document and the integrated motor run the same bits, their
+  nodes, equations and unknowns ordered by their parts' and ports' names
+  (`test/determinism/test_an_acausal_network_runs_the_same_bits_in_any_order.py`,
+  `test/acausal/test_an_integrated_motor_in_other_orders.py`)
+- **What doesn't**: the compiled system's input and output ports are
+  numbered in the order their parts were first connected, so the same
+  network listed in another order can give a port another index
+- **Workaround**: find a port by its symbol (`insym_to_portid`,
+  `outsym_to_portid`), not by its index
 
 ### Faults, runtime assurance and library parts — scope
 

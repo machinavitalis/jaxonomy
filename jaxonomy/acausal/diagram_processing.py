@@ -371,10 +371,11 @@ class DiagramProcessing:
         self.zcs = zcs_new
 
     def _in_order(self, ports):
-        """``ports``, (component, port) pairs, in the order the diagram declared
-        them: each port's first connection. A set of them iterates in its
-        components' addresses' order, which changes from one process to the next,
-        and the node's stream equations were made in that order."""
+        """``ports``, (component, port) pairs, in the order of their names: a
+        set of them iterates in its components' addresses' order, which changes
+        from one process to the next, and the order the diagram connected them
+        in changes from one listing of the same network to the next. The node's
+        equations are made in this order."""
         return sorted(ports, key=self._port_rank.__getitem__)
 
     def check_port_set_domain(self, port_set, node_id):
@@ -490,10 +491,16 @@ class DiagramProcessing:
         If workset empty, we are done.
         """
         # print("AcausalCompiler.identify_nodes()")
-        self._port_rank = {}
+        # each port ranked by its component's name and its own, the order of
+        # its first connection breaking a tie between two parts of one name
+        first_seen = {}
         for port_pair in self.diagram.connections:
             for port_tuple in port_pair:
-                self._port_rank.setdefault(port_tuple, len(self._port_rank))
+                first_seen.setdefault(port_tuple, len(first_seen))
+        by_name = sorted(
+            first_seen, key=lambda p: (p[0].name, str(p[1]), first_seen[p])
+        )
+        self._port_rank = {port_tuple: rank for rank, port_tuple in enumerate(by_name)}
         nodes = {
             id: set(port_pair) for id, port_pair in enumerate(self.diagram.connections)
         }
@@ -510,9 +517,19 @@ class DiagramProcessing:
 
             if not this_set_grouped:
                 nodes[this_id] = this_port_set
-                self.node_domains[this_id] = self.check_port_set_domain(
-                    this_port_set, this_id
+
+        # a node is numbered by its first port's rank, not by the connection
+        # that happened to gather it: the number names its potential
+        nodes = dict(
+            enumerate(
+                sorted(
+                    nodes.values(),
+                    key=lambda ports: min(self._port_rank[p] for p in ports),
                 )
+            )
+        )
+        for node_id, port_set in nodes.items():
+            self.node_domains[node_id] = self.check_port_set_domain(port_set, node_id)
 
         # print(f"self.node_domains={self.node_domains}")
         if self.verbose:
@@ -557,7 +574,10 @@ class DiagramProcessing:
         """
         dbg_print = self.verbose and False
         fprop_clss = (FluidProperties, HydraulicProperties)
-        fp_cmps = [c for c in self.diagram.comps if isinstance(c, fprop_clss)]
+        fp_cmps = sorted(
+            (c for c in self.diagram.comps if isinstance(c, fprop_clss)),
+            key=lambda c: c.name,
+        )
         if dbg_print:
             print(f"DiagramProcessing.identify_fluid_networks()\n{fp_cmps=}")
         fld_nodes = set()
@@ -633,6 +653,9 @@ class DiagramProcessing:
         """
         for cmp in self.diagram.comps:
             cmp.finalize(self.eqn_env)
+        # the equations and unknowns in the order of their parts' names, not
+        # the order the parts were first connected in
+        for cmp in sorted(self.diagram.comps, key=lambda c: c.name):
             self.diagram.add_cmp_sympy_syms(cmp)
             self.diagram.syms.update(cmp.syms)
             self.diagram.eqs.update(cmp.eqs)
@@ -1021,7 +1044,7 @@ class DiagramProcessing:
 
     def collect_zcs(self):
         idx = 0
-        for cmp in self.diagram.comps:
+        for cmp in sorted(self.diagram.comps, key=lambda c: c.name):
             for zc_tuple in cmp.zc.values():
                 self.zcs[idx] = zc_tuple
                 idx += 1
