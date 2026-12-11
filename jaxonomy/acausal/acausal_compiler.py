@@ -450,7 +450,14 @@ class AcausalSystem(LeafSystem):
                     port_idx = self.insym_to_portid[sym]
                     knowns_new[known] = u[port_idx]
 
-            knowns = sed.knowns.copy()
+            # A known computed from an input (a duty clipped to [0, 1]) is
+            # computed from the input's value here, as the run computes it,
+            # not held at the value it was given when the network compiled.
+            inputs = set(knowns_new)
+            knowns = {
+                k: v for k, v in sed.knowns.items()
+                if k in inputs or not (k.atoms(sp.core.function.AppliedUndef) & inputs)
+            }
             knowns.update(knowns_new)
 
             X_ic_mapping = compute_initial_conditions(

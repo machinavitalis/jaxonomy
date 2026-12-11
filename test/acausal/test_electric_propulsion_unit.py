@@ -348,9 +348,24 @@ def test_gradients_of_the_currents_match_finite_differences():
             assert float(gradient[name]) == pytest.approx(difference, rel=1e-3), (signal, name)
 
 
+def test_the_start_solves_the_network_at_the_duty_it_is_given():
+    """The supply's duty is an input clipped to [0, 1]: the network's start is
+    solved at the integrator's duty, not at the clip's value when compiled."""
+    running, system, _, duty = _holding_thrust(capacity=0.012)
+    context = running.create_context()
+    assert float(context[duty.system_id].continuous_state) == pytest.approx(0.56, abs=0.01)
+    residual = np.asarray(system.eval_time_derivatives(context))[system.n_ode :]
+    assert np.max(np.abs(residual)) < 1e-9
+
+
 @pytest.mark.parametrize(
     "end, rtol, atol, max_step",
-    [(8.0, 1e-9, 1e-11, 1.0), (32.0, 1e-8, 1e-10, 1.0), (32.0, 1e-8, 1e-10, None)],
+    [
+        (8.0, 1e-9, 1e-11, 1.0),
+        (8.0, 1e-9, 1e-11, None),
+        (32.0, 1e-8, 1e-10, 1.0),
+        (32.0, 1e-8, 1e-10, None),
+    ],
 )
 def test_the_voltage_gradient_holds_at_tight_tolerances_and_long_runs(
     end, rtol, atol, max_step
