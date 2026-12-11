@@ -1012,10 +1012,11 @@ Each entry has the same shape:
   (`test/acausal/test_electric_propulsion_unit.py`:
   `test_gradients_of_the_currents_match_finite_differences`,
   `test_the_voltage_gradient_holds_at_tight_tolerances_and_long_runs`)
-- **What doesn't**: other networks are not held by a test; the battery-pack
-  thermal example reports a gradient of the wrong sign on its eight-cell
-  network with heat ports (`docs/examples/battery_pack_thermal.ipynb`); no
-  error is raised
+- **What doesn't**: no other network is held by a test; at the default
+  tolerances, on the battery-pack thermal example's eight-cell network
+  (`docs/examples/battery_pack_thermal.ipynb`, its §6 objective), `jax.grad`
+  is 0.6 % to 3.1 % from a central difference at three points of its
+  optimisation, of the same sign; no error is raised
 - **Workaround**: check against a finite difference
 
 ### `Battery` with tabulated resistances does not compile
