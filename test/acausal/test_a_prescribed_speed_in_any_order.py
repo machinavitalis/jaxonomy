@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import jaxonomy
-from jaxonomy.acausal import AcausalCompiler, AcausalCompilerError, AcausalDiagram, EqnEnv
+from jaxonomy.acausal import AcausalCompiler, AcausalDiagram, AcausalModelError, EqnEnv
 from jaxonomy.acausal import rotational as rot
 from jaxonomy.acausal import translational as trans
 from jaxonomy.testing.markers import skip_if_not_jax
@@ -95,8 +95,8 @@ def test_a_speed_source_moves_its_load_at_its_speed(domain, relative):
 @pytest.mark.parametrize("domain", ["rotational", "translational"])
 @pytest.mark.parametrize("relative", [True, False], ids=["relative", "absolute"])
 def test_a_speed_from_an_input_is_refused_by_name(domain, relative):
-    # The load would need the input's derivative; the compiler says so, naming
-    # it among the expression's functions, rather than failing in its own code.
+    # The load would need the input's derivative, which an input does not
+    # give: the compiler refuses the network, naming the input and its part.
     ev = EqnEnv()
     if domain == "rotational":
         src = rot.SpeedSource(ev, name="src", enable_flange_b=relative, enable_speed_port=True)
@@ -112,5 +112,6 @@ def test_a_speed_from_an_input_is_refused_by_name(domain, relative):
         ad.connect(src, "flange_b", body, "flange")
     else:
         ad.connect(src, "flange_a", body, "flange")
-    with pytest.raises(AcausalCompilerError, match="d_Derivative"):
+    speed = "src_w_ref" if domain == "rotational" else "src_v_ref"
+    with pytest.raises(AcausalModelError, match=f"time derivative of the input `{speed}` \\(src\\).*cannot be given an input's derivative"):
         AcausalCompiler(ev, ad)(name="net")

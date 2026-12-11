@@ -550,6 +550,44 @@ class AcausalCompiler:
 
         build_recorder.create_acausal_compiler()
 
+    def _refuse_a_differentiated_input(self):
+        """An input the index reduction differentiated (a speed from a port,
+        prescribed on an inertia, whose torque is the speed's derivative) is
+        given to the network as a value at each instant, never its derivative:
+        refused here, naming the input and its part, and what to give instead."""
+        syms = {s.s: s for s in self.dp.diagram.input_syms}
+        needed = sorted(
+            {
+                d.expr
+                for e in (*self.sed.f, *self.sed.g)
+                for d in sp.sympify(e).atoms(sp.Derivative)
+                if d.expr in syms
+            },
+            key=str,
+        )
+        if not needed:
+            return
+        sym_to_cmp = getattr(self.dp.diagram, "sym_to_cmp", {}) or {}
+        cmps = [sym_to_cmp.get(syms[e]) for e in needed]
+        names = ", ".join(
+            f"`{e.func}` ({cmp.name})" if cmp is not None else f"`{e.func}`"
+            for e, cmp in zip(needed, cmps)
+        )
+        raise AcausalModelError(
+            message=(
+                f"The network needs the time derivative of the input {names}: "
+                "what it prescribes drives a part whose equation reads its "
+                "derivative (a speed on an inertia or a mass, a voltage on a "
+                "capacitor), and an input is given as a value only: a network "
+                "cannot be given an input's derivative. Give that value as a "
+                "parameter, prescribe the torque, force or current instead, or "
+                "join the source to the part through a compliance (a spring and "
+                "damper, a resistance)."
+            ),
+            components=[c for c in cmps if c is not None] or None,
+            dpd=self.dp.dpd,
+        )
+
     def diagram_processing(self):
         self.dp()
 
@@ -577,6 +615,7 @@ class AcausalCompiler:
             # NOTE: presently in from_model_json.py, self.index_reduction_done is set to True
             # this is only to temporarily skip index reduction when testing from json.
             self.index_reduction()
+        self._refuse_a_differentiated_input()
 
         with build_recorder.paused():
             system = AcausalSystem(self.dp, self.sed, name, leaf_backend)
