@@ -1005,15 +1005,20 @@ Each entry has the same shape:
 - **What works**: on the propulsion unit with a closed thrust loop, gradients
   within 3e-4 of finite differences on runs of up to 20 s, and on an 8 s
   discharge at `rtol=1e-8` and at the default tolerances; the gradients of
-  its battery and motor currents at 8.5 s match finite differences to 1e-3
-  (`test/acausal/test_electric_propulsion_unit.py`)
-- **What doesn't**: the same 8 s discharge at `rtol=1e-9`, `atol=1e-11` gives
-  NaN; a 32 s discharge at `rtol=1e-8` gives a gradient 1 % off, or NaN with
-  a `max_major_step_length`; with the reduction any `connect()` order now
-  gives, the battery current's gradient at an end time of exactly 20 s is
-  NaN, where 19, 19.5, 20.3 and 21 s are finite; no error is raised
-- **Workaround**: check against a finite difference; keep `rtol` at 1e-8 or
-  looser and the horizon short
+  its battery and motor currents at 8.5 s match finite differences to 1e-3;
+  its battery voltage's gradient matches them to 3e-4 at 8 s with
+  `rtol=1e-9`, `atol=1e-11` and a 1 s `max_major_step_length`, and at 32 s
+  with `rtol=1e-8`, with or without one
+  (`test/acausal/test_electric_propulsion_unit.py`:
+  `test_gradients_of_the_currents_match_finite_differences`,
+  `test_the_voltage_gradient_holds_at_tight_tolerances_and_long_runs`)
+- **What doesn't**: without a `max_major_step_length`, the 8 s discharge at
+  `rtol=1e-9`, `atol=1e-11` ends with a NaN voltage, the forward run
+  included; with the reduction any `connect()` order now gives, the battery
+  current's gradient at an end time of exactly 20 s is NaN, where 19, 19.5,
+  20.3 and 21 s are finite; no error is raised
+- **Workaround**: check against a finite difference; at an `rtol` tighter
+  than 1e-8, set a `max_major_step_length`
 
 ### `Battery` with tabulated resistances does not compile
 

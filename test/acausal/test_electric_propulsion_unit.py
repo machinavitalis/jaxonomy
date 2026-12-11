@@ -54,14 +54,14 @@ SIGNALS = ("thrust", "speed", "battery_current", "battery_voltage", "motor_curre
 
 
 def _options(**kwargs):
-    return SimulatorOptions(
+    defaults = dict(
         math_backend="jax",
         ode_solver_method="bdf",
         rtol=1e-8,
         atol=1e-10,
         max_major_steps=2000,
-        **kwargs,
     )
+    return SimulatorOptions(**{**defaults, **kwargs})
 
 
 def _network(
@@ -346,6 +346,43 @@ def test_gradients_of_the_currents_match_finite_differences():
                 - float(current({**values, name: value - h}, False))
             ) / (2.0 * h)
             assert float(gradient[name]) == pytest.approx(difference, rel=1e-3), (signal, name)
+
+
+@pytest.mark.parametrize(
+    "end, rtol, atol, max_step",
+    [(8.0, 1e-9, 1e-11, 1.0), (32.0, 1e-8, 1e-10, 1.0), (32.0, 1e-8, 1e-10, None)],
+)
+def test_the_voltage_gradient_holds_at_tight_tolerances_and_long_runs(
+    end, rtol, atol, max_step
+):
+    """Smaller steps and longer runs cross more steps the adjoint must start
+    consistent with the network's constraint."""
+    running, system, unit, _ = _holding_thrust(capacity=0.012)
+    port = unit.output_port(system, "battery_voltage")
+    values = {"battery_R": R_BATTERY, "propeller_D": D}
+    step_length = {} if max_step is None else {"max_major_step_length": max_step}
+
+    def voltage(params, autodiff=True):
+        context = _with_parameters(running, system, params)
+        options = _options(
+            rtol=rtol,
+            atol=atol,
+            max_major_steps=20000,
+            enable_autodiff=autodiff,
+            **step_length,
+        )
+        results = jaxonomy.simulate(running, context, (0.0, end), options=options)
+        return port.eval(results.context)
+
+    gradient = jax.grad(voltage)({k: jnp.array(v) for k, v in values.items()})
+    for name, value in values.items():
+        h = 1e-3 * value
+        difference = (
+            float(voltage({**values, name: value + h}, False))
+            - float(voltage({**values, name: value - h}, False))
+        ) / (2.0 * h)
+        assert math.isfinite(difference), name
+        assert float(gradient[name]) == pytest.approx(difference, rel=3e-4), name
 
 
 def test_without_a_separate_propeller_inertia():
