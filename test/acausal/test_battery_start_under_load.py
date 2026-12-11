@@ -179,12 +179,6 @@ def test_a_free_soc_start_stays_where_the_compiler_holds_it():
     assert signals["v"][0] == pytest.approx(12.5 - R * 10.0, abs=VOLTS_TOL)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="with initial_soc free the compiler may hold the terminal voltage's "
-    "open-circuit guess and move the state of charge instead",
-)
 def test_a_free_soc_start_is_not_moved_to_hide_the_series_drop():
     _, signals = _run(
         _battery((3.0, 4.2), soc_fixed=False), library.Constant(10.0), t_end=0.01
@@ -219,12 +213,6 @@ def test_an_ecm_cell_with_a_fixed_rc_start_reads_the_series_drop():
     assert signals["v"][0] == pytest.approx(15.0, abs=VOLTS_TOL)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="initial_v_rc_fixed defaults to False, and the compiler then holds "
-    "the terminal voltage's open-circuit guess instead",
-)
 def test_an_ecm_cell_with_default_starts_reads_the_series_drop():
     _, signals = _run(_ecm_cell(), library.Constant(10.0), t_end=0.01)
     assert signals["v"][0] == pytest.approx(15.0, abs=VOLTS_TOL)

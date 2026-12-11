@@ -1009,7 +1009,9 @@ Each entry has the same shape:
   (`test/acausal/test_electric_propulsion_unit.py`)
 - **What doesn't**: the same 8 s discharge at `rtol=1e-9`, `atol=1e-11` gives
   NaN; a 32 s discharge at `rtol=1e-8` gives a gradient 1 % off, or NaN with
-  a `max_major_step_length`; no error is raised
+  a `max_major_step_length`; with the reduction any `connect()` order now
+  gives, the battery current's gradient at an end time of exactly 20 s is
+  NaN, where 19, 19.5, 20.3 and 21 s are finite; no error is raised
 - **Workaround**: check against a finite difference; keep `rtol` at 1e-8 or
   looser and the horizon short
 
@@ -1026,46 +1028,36 @@ Each entry has the same shape:
 
 - **Area**: `electrical.Battery`, `battery.BatteryCellECM`
 - **Status**: known limitation
-- **What works**: `electrical.Battery(initial_soc_fixed=True)` reads its
-  series-resistance drop at `t = 0`; `BatteryCellECM` with
-  `initial_soc_fixed=True` and `initial_v_rc_fixed=True` does too
-  (`test/acausal/test_battery_start_under_load.py`)
-- **What doesn't**: with `Battery`'s default `initial_soc_fixed=False` the
-  network can be one starting value short, and the compiler may keep the
-  terminal voltage's open-circuit guess and move the state of charge to match
-  it. `BatteryCellECM`'s default
-  `initial_v_rc_fixed=False` can likewise give a cell that starts at open
-  circuit under load. `Battery` does not bound its state of charge: it runs
+- **What works**: `electrical.Battery` reads its series-resistance drop at
+  `t = 0` and keeps its state of charge's start, with `initial_soc_fixed`
+  set or not; `BatteryCellECM` reads it too, with `initial_v_rc_fixed` set
+  or not (`test/acausal/test_battery_start_under_load.py`)
+- **What doesn't**: `Battery` does not bound its state of charge: it runs
   below 0 and above 1 while the open-circuit table holds its end values. No
   acausal component clamps a state (the causal `BatteryCell` block does stop
   its own at 0 and 1)
-- **Workaround**: fix the starts as above and read
-  `AcausalSystem.chosen_starts` to see what the compiler held; watch the `soc`
-  output and stop the run where it must end at empty
+- **Workaround**: watch the `soc` output and stop the run where it must end
+  at empty; read `AcausalSystem.chosen_starts` to see what the compiler held
 
-### An acausal network compiles, or starts, only in some `connect()` orders
+### An ideal source straight across a capacitor, or a speed source driven by an input, does not compile
 
-- **Area**: `AcausalCompiler`, `electrical.CurrentSource`,
-  `electrical.IntegratedMotor`
+- **Area**: `AcausalCompiler`, `electrical.VoltageSource`,
+  `rotational.SpeedSource`, `translational.SpeedSource`
 - **Status**: known limitation
-- **What works**: a current source charging a capacitor, with or without a
-  `CurrentSensor` in series, when the ground is connected first
-  (`test/acausal/test_current_source_loop.py`); an integrated motor fed
-  from a voltage source, connected as `test_integrated_motor` connects it
-  (`test/acausal/test_an_integrated_motor_in_other_orders.py`)
-- **What doesn't**: alias elimination follows the order the equations are
-  visited in, so what it removes depends on the order the parts are
-  connected and which end each connection is drawn from. The current
-  source's loop raises `AcausalModelError` ("Inconsistent alias
-  declarations", or a system that is "purely algebraic") in 32 of its 48
-  orders and link directions, and in 272 of 384 with the sensor. The motor
-  compiles in each of 48 shuffled orders, but in 10 of them the source's
-  voltage is kept as an unknown that starts at zero, the motor's current
-  divides by it, and the run is not finite from its first step
-- **Workaround**: connect the ground first; a run that is not finite from
-  its first step, with a source's node voltage among the algebraic rows of
-  `AcausalSystem.continuous_state_layout()`, can be connected in another
-  order
+- **What works**: a network compiles and starts alike in every `connect()`
+  order and link direction: a current source charging a capacitor, with or
+  without a `CurrentSensor` in series
+  (`test/acausal/test_current_source_loop.py`), the integrated motor
+  (`test/acausal/test_an_integrated_motor_in_other_orders.py`), and a speed
+  source whose speed is a parameter, relative to a fixed flange or absolute
+  (`test/acausal/test_a_prescribed_speed_in_any_order.py`)
+- **What doesn't**: an ideal `VoltageSource` wired straight across a
+  `Capacitor` raises `AcausalCompilerError` ("equation RHS has no
+  functions"), or `AcausalModelError` with its voltage from an input, in
+  each order; a `SpeedSource` with `enable_speed_port=True` raises
+  `AttributeError` while compiling
+- **Workaround**: a resistance in series between the voltage source and
+  the capacitor; for a speed from a signal, none tested
 
 ### An acausal network's run follows the order it is listed in
 
@@ -1074,18 +1066,18 @@ Each entry has the same shape:
 - **What works**: a network made the same way, its components and
   connections listed in the same order, reruns bit for bit, in one process
   and across processes under any hash seed
-  (`test/determinism/test_an_rc_network_reruns_the_same_bits.py`)
-- **What doesn't**: the reduction follows the order the components are
-  added and connected, and which end each connection is drawn from (a
-  document's order of blocks and links), so the same network listed in
-  another order can reduce to another, equivalent form and take other
-  steps: an RC network listed in eight orders charges within 7e-7 V of the
-  closed form under each, by six different sets of bits. A tool that saves
-  a document's blocks and links in a different order each time gets a
+  (`test/determinism/test_an_rc_network_reruns_the_same_bits.py`); an RC
+  network and the lowpass document run the same bits in any order of their
+  parts and links and either direction of each link
+  (`test/determinism/test_an_acausal_network_runs_the_same_bits_in_any_order.py`)
+- **What doesn't**: a larger network can still reduce to another,
+  equivalent form in another order and take other steps: the integrated
+  motor of `test_integrated_motor` runs to its answer in each of 48
+  shuffled orders, by ten different sets of bits. A tool that saves a
+  document's blocks and links in a different order each time can get a
   different run each time
 - **Workaround**: save and build a network in one stable order (by its
-  parts' names, say); the order also decides whether some networks compile
-  or start (see the entry above)
+  parts' names, say)
 
 ### Faults, runtime assurance and library parts — scope
 

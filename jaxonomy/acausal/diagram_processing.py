@@ -138,6 +138,29 @@ class DiagramProcessing:
         for eq_idx, eq in self.eqs.items():
             print(tabs + f"\t{eq_idx}: {eq}")
 
+    def _unknown_atoms(self, expr):
+        """The atoms of ``expr`` that are neither a parameter nor an input."""
+        atoms = expr.atoms(sp.Symbol, sp.core.function.AppliedUndef)
+        atoms.discard(self.eqn_env.t)
+        given = (SymKind.param, SymKind.inp)
+        return {a for a in atoms if a not in self.syms_map or self.syms_map[a].kind not in given}
+
+    def _fixes_the_rate_of_an_unknown(self, alias_sym, eq_symbols):
+        """Whether eliminating ``alias_sym`` would replace it by given values
+        while what it is the derivative of is still unknown."""
+        if any(self._unknown_atoms(a) for a in eq_symbols if a != alias_sym):
+            return False
+        int_sym = self.syms_map[alias_sym].int_sym
+        if int_sym is None:
+            return False
+        expr = int_sym.s
+        for _ in range(len(self.alias_map) + 1):
+            subs = {a: self.alias_map[a] for a in expr.atoms(sp.Symbol, sp.Function) if a in self.alias_map}
+            if not subs:
+                break
+            expr = expr.xreplace(subs)
+        return bool(self._unknown_atoms(expr))
+
     def sanitize_solve(self, s, eq):
         if isinstance(eq.e, sp.Equality):
             # An equation between `s` and another unknown or symbol: the other
@@ -1307,7 +1330,12 @@ class DiagramProcessing:
             conflict_pair = None
             for p_entry in pos:
                 for n_entry in neg:
-                    if p_entry[3] != n_entry[3]:
+                    # Two flows of one source differ in sign by design; a
+                    # conflict needs a given value on one side.
+                    if p_entry[3] != n_entry[3] and (
+                        p_entry[1].kind in (SymKind.param, SymKind.inp)
+                        or n_entry[1].kind in (SymKind.param, SymKind.inp)
+                    ):
                         conflict_pair = (p_entry, n_entry)
                         break
                 if conflict_pair:
@@ -1474,6 +1502,7 @@ class DiagramProcessing:
 
         workset = list(self.eqs.keys())
         rebuilt = set()  # the equations a substitution rebuilt unevaluated
+        deferred = set()  # see _fixes_the_rate_of_an_unknown
         while workset:
             eq_idx = workset.pop()
             eq = self.eqs[eq_idx]
@@ -1551,9 +1580,21 @@ class DiagramProcessing:
 
                 # alias elimination
                 if is_type0 or is_type1 or is_type2 or is_type3 or is_type4:
-                    self.alias_eqs.append(eq_idx)
                     eq_symbols = lhs_symbols | rhs_symbols | lhs_fcns | rhs_fcns
                     alias_sym = alias_priorities(eq_symbols)
+                    if self.syms_map[alias_sym].kind in (SymKind.inp, SymKind.param):
+                        # an equation between given values fixes no unknown,
+                        # and a given value is never replaced
+                        alias_sym = None
+                    elif self._fixes_the_rate_of_an_unknown(alias_sym, eq_symbols):
+                        # a speed source's speed, its angle free: replaced by
+                        # given values, the speed would leave the angle's
+                        # derivative relation without the unknown it defines.
+                        # Kept until the angle is given too.
+                        deferred.add(eq_idx)
+                        alias_sym = None
+                    else:
+                        self.alias_eqs.append(eq_idx)
 
             if alias_sym is not None:
                 # print(f"alias_sym={alias_sym} eqn {eq.e}. ")
@@ -1629,9 +1670,14 @@ class DiagramProcessing:
                 for _idx, _eq in self.eqs.items():
                     if isinstance(_eq.e, sp_bool_types):
                         changed_idxs.add(_idx)
-                    elif _idx in touched and alias_sym in _eq.expr.atoms():
-                        # an untouched equation does not contain alias_sym
+                    elif _idx in touched:
+                        # the substitution removed alias_sym from it, and may
+                        # have left an alias equation
                         changed_idxs.add(_idx)
+                deferred.discard(eq_idx)
+                if not self._unknown_atoms(alias_sub_expr):
+                    # alias_sym is given now: a rate kept for it may go
+                    changed_idxs |= deferred & self.eqs.keys()
                 workset = list(set(workset) | changed_idxs)
 
         # T-036f-followup-cross-component-aliases-architecture:
@@ -1858,6 +1904,19 @@ class DiagramProcessing:
         # get a list of eqn syms and their relatives. no duplicates, so use set1.union(set2).
         eqs_syms = list(set(eqs_syms) | syms_relatives)
         eqs_syms = set([s.s for s in eqs_syms])
+        # A relative aliased away (a capacitor's V to its node's potential)
+        # is present as what replaced it, through every alias on the way.
+        todo = [rel.s for rel in syms_relatives]
+        seen = set(todo)
+        while todo:
+            sub = self.alias_map.get(todo.pop())
+            if sub is None:
+                continue
+            for f in sub.atoms(sp.Function):
+                eqs_syms.add(f)
+                if f not in seen:
+                    seen.add(f)
+                    todo.append(f)
         # print(f"eqs_syms={eqs_syms}")
 
         # iterate over the derivative relation equations, and identify all those which are

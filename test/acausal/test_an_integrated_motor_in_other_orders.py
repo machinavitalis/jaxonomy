@@ -1,18 +1,18 @@
 # SPDX-License-Identifier: MIT
 
-"""An integrated motor fed from a voltage source, connected in other orders.
+"""An integrated motor fed from a voltage source runs to its answer whatever
+order its parts are connected in and whichever end each link is drawn from.
 
-Connected as ``test_electrical.test_integrated_motor`` connects it, the motor
-runs to its answer. In some other orders alias elimination leaves the
-source's voltage as an unknown that starts at zero, the motor's current
-divides by it, and the run is not finite from its first step: strict xfails,
-so we notice the moment they start working.
+The motor and its answer are ``test_electrical.test_integrated_motor``'s.
 """
 
+import functools
 import os
 
 import numpy as np
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 import jaxonomy
 from jaxonomy import library as lib
@@ -21,7 +21,6 @@ from jaxonomy.acausal import electrical as elec
 from jaxonomy.acausal import rotational as rot
 from jaxonomy.acausal import thermal as ht
 
-# The motor of test_electrical.test_integrated_motor, and its answer.
 _ANSWER = os.path.join(os.path.dirname(__file__), "integrated_motor_pass_conditions.npz")
 
 AS_DECLARED = (
@@ -31,8 +30,8 @@ AS_DECLARED = (
     "jj.flange dd.flange_a", "dd.flange_b FixedAngle.flange",
     "IntegratedMotor.heat hc.port", "IntegratedMotor.heat ts.port_a",
 )
-# Two orders in which the source's voltage is left as an unknown starting
-# at zero, so the motor's current divides by it.
+# Two orders in which the source's voltage was once kept as an unknown
+# starting at zero, so the motor's current divided by it.
 SHUFFLED = (
     "jj.flange dd.flange_a", "IntegratedMotor.heat ts.port_a", "gnd.p v1.n",
     "rotSpd.flange_a IntegratedMotor.shaft", "IntegratedMotor.neg v1.n",
@@ -74,23 +73,8 @@ def _motor(links):
     return ev, ad, by_name
 
 
-_ORDER_MATTERS = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="alias elimination follows the order equations are visited, and in "
-    "this order keeps the source's voltage as an unknown starting at zero",
-)
-
-
-@pytest.mark.parametrize(
-    "links",
-    [
-        pytest.param(AS_DECLARED, id="as_declared"),
-        pytest.param(SHUFFLED, id="shuffled", marks=_ORDER_MATTERS),
-        pytest.param(SHUFFLED_AGAIN, id="shuffled_again", marks=_ORDER_MATTERS),
-    ],
-)
-def test_the_motor_runs_to_its_answer(links):
+def _run(links):
+    """The motor's speed over 4 s under a step in its demand: (t, w)."""
     ev, ad, parts = _motor(links)
     net = AcausalCompiler(ev, ad)()
     builder = jaxonomy.DiagramBuilder()
@@ -102,7 +86,61 @@ def test_the_motor_runs_to_its_answer(links):
     results = jaxonomy.simulate(
         diagram, diagram.create_context(), (0.0, 4.0), recorded_signals={"speed": speed}
     )
-    t, w = np.asarray(results.time), np.asarray(results.outputs["speed"])
+    return np.asarray(results.time), np.asarray(results.outputs["speed"])
+
+
+def _assert_the_answer(t, w):
     answer = np.load(_ANSWER)
     assert np.isfinite(w).all()
     assert np.allclose(w, np.interp(t, answer["t"], answer["rotSpd"]), rtol=1e-2, atol=1)
+
+
+@functools.lru_cache(maxsize=1)
+def _as_declared():
+    return _run(AS_DECLARED)
+
+
+@st.composite
+def _orders(draw):
+    """The motor's links in any order, each drawn from either end."""
+    links = draw(st.permutations(AS_DECLARED))
+    back = draw(st.lists(st.booleans(), min_size=len(links), max_size=len(links)))
+    return tuple(
+        " ".join(reversed(link.split())) if flip else link for link, flip in zip(links, back)
+    )
+
+
+@pytest.mark.parametrize(
+    "links",
+    [
+        pytest.param(AS_DECLARED, id="as_declared"),
+        pytest.param(SHUFFLED, id="shuffled"),
+        pytest.param(SHUFFLED_AGAIN, id="shuffled_again"),
+    ],
+)
+def test_the_motor_runs_to_its_answer(links):
+    _assert_the_answer(*_run(links))
+
+
+@settings(
+    max_examples=6,
+    deadline=None,
+    derandomize=True,
+    database=None,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+@given(links=_orders())
+def test_the_motor_runs_to_its_answer_in_any_order(links):
+    _assert_the_answer(*_run(links))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the motor reduces to equivalent forms in other orders, and its "
+    "solver takes other steps: the same answer by other bits",
+)
+def test_the_motor_runs_the_same_bits_in_another_order():
+    t0, w0 = _as_declared()
+    t1, w1 = _run(SHUFFLED)
+    assert t0.tobytes() == t1.tobytes() and w0.tobytes() == w1.tobytes()

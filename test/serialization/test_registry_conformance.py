@@ -439,8 +439,7 @@ def _rot_wheel(ev):
 
 
 def _rot_speed(ev):
-    # a relative speed source between a reference and an inertia (an absolute
-    # one, enable_flange_b=False, does not compile today)
+    # a relative speed source between a reference and an inertia
     src = rot.SpeedSource(ev, name="src", w_ref=1.0, enable_flange_b=True)
     j1 = rot.Inertia(ev, name="j1", initial_angle=0.0, initial_angle_fixed=True)
     ref = rot.FixedAngle(ev, name="ref")

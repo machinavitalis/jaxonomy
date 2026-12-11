@@ -79,13 +79,15 @@ rather than asserting bit-exactness.
 
 ### An acausal network listed in another order
 
-An acausal network's reduction follows the order its components are added
-and connected and which end each connection is drawn from, so the same
-network listed in another order is another input: it can reduce to another,
-equivalent form and take other steps, agreeing with the first run to the
-solver's tolerance rather than bit for bit. Listed the same way, it reruns
-the same bits, in one process and across processes
-(`test_an_rc_network_reruns_the_same_bits.py`).
+Listed the same way, an acausal network reruns the same bits, in one
+process and across processes (`test_an_rc_network_reruns_the_same_bits.py`).
+Listed in another order, or with a connection drawn from its other end, an
+RC network and the lowpass document reduce to the same equations and run the
+same bits (`test_an_acausal_network_runs_the_same_bits_in_any_order.py`). A
+larger network can still reduce to another, equivalent form and take other
+steps, agreeing with the first run to the solver's tolerance rather than bit
+for bit: the integrated motor does (a strict xfail in
+`test/acausal/test_an_integrated_motor_in_other_orders.py`).
 
 ### Unseeded stochastic blocks
 

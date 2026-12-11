@@ -816,7 +816,18 @@ _ROOT_FUNCTIONS = {}
 
 def _get_root_function(t, eqs, X, ics, ics_weak, knowns):
     assert set({**ics_weak, **ics}.keys()) == set(X)
-    knowns_symbols, knowns_vals = zip(*knowns.items())
+    # A known that is an expression of an unknown (an ideal diode's mode on its
+    # own s, a cell's table read at its SOC) is computed from the unknowns, as
+    # the run computes it, not held at its placeholder: passed as an argument,
+    # lambdify held it or not by how many unknowns and knowns there were.
+    from sympy.core.function import AppliedUndef
+
+    unknowns = set(X)
+    knowns = {
+        k: v for k, v in knowns.items()
+        if not any(a in unknowns for a in k.atoms(AppliedUndef, sp.Derivative))
+    }
+    knowns_symbols, knowns_vals = tuple(knowns), tuple(knowns.values())
 
     x, x_0 = zip(*ics.items())
     y, y_0 = zip(*ics_weak.items())
