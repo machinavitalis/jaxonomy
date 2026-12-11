@@ -677,6 +677,21 @@ def scipy_roots(f, x_0, method="lm", tol=None, f_and_jac=None):
     return res.x
 
 
+def _knowns_apart_from(knowns, unknowns):
+    """``knowns`` without those that are an expression of an unknown (an ideal
+    diode's mode on its own s, a cell's table read at its SOC): such a known is
+    computed from the unknowns, as the run computes it, not held at its
+    placeholder. Passed as an argument, lambdify held it or not by how many
+    unknowns and knowns there were."""
+    from sympy.core.function import AppliedUndef
+
+    unknowns = set(unknowns)
+    return {
+        k: v for k, v in knowns.items()
+        if not any(a in unknowns for a in k.atoms(AppliedUndef, sp.Derivative))
+    }
+
+
 def _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False):
     """
     For a set of `n` symbolic equations in `m` variables (`X`) representing
@@ -692,9 +707,8 @@ def _get_jacoboian_at_t0(t, eqs, X, ics, ics_weak, knowns, full_X=False):
     ics_all = {**ics_weak, **ics}
     assert set(ics_all.keys()) == set(X)
 
-    # Equivalent to knowns.keys()/knowns.values(); zip(*items()) makes the
-    # key/value pairing explicit.
-    knowns_symbols, knowns_vals = zip(*knowns.items())
+    knowns = _knowns_apart_from(knowns, X)
+    knowns_symbols, knowns_vals = tuple(knowns), tuple(knowns.values())
 
     if full_X:
         sym_args = (t, X, knowns_symbols)
@@ -745,6 +759,7 @@ def _symbolic_jacobian_at_t0(t, eqs, ics, ics_weak, knowns):
     y = list(ics_weak)
     column = {v: j for j, v in enumerate(y)}
     values = {t: sp.Float(0.0)}
+    knowns = _knowns_apart_from(knowns, {**ics, **ics_weak})
     for source in (knowns, ics, ics_weak):
         for k, v in source.items():
             if np.ndim(v) == 0:  # a table (an array) stays a symbol: a derivative reading it falls back
@@ -816,17 +831,7 @@ _ROOT_FUNCTIONS = {}
 
 def _get_root_function(t, eqs, X, ics, ics_weak, knowns):
     assert set({**ics_weak, **ics}.keys()) == set(X)
-    # A known that is an expression of an unknown (an ideal diode's mode on its
-    # own s, a cell's table read at its SOC) is computed from the unknowns, as
-    # the run computes it, not held at its placeholder: passed as an argument,
-    # lambdify held it or not by how many unknowns and knowns there were.
-    from sympy.core.function import AppliedUndef
-
-    unknowns = set(X)
-    knowns = {
-        k: v for k, v in knowns.items()
-        if not any(a in unknowns for a in k.atoms(AppliedUndef, sp.Derivative))
-    }
+    knowns = _knowns_apart_from(knowns, X)
     knowns_symbols, knowns_vals = tuple(knowns), tuple(knowns.values())
 
     x, x_0 = zip(*ics.items())
