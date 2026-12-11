@@ -1005,20 +1005,18 @@ Each entry has the same shape:
 - **What works**: on the propulsion unit with a closed thrust loop, gradients
   within 3e-4 of finite differences on runs of up to 20 s, and on an 8 s
   discharge at `rtol=1e-8` and at the default tolerances; the gradients of
-  its battery and motor currents at 8.5 s match finite differences to 1e-3;
-  its battery voltage's gradient matches them to 3e-4 at 8 s with
-  `rtol=1e-9`, `atol=1e-11` and a 1 s `max_major_step_length`, and at 32 s
-  with `rtol=1e-8`, with or without one
+  its battery and motor currents at 8.5, 17.25 and 20 s match finite
+  differences to 1e-3; its battery voltage's gradient matches them to 3e-4
+  at 8 s with `rtol=1e-9`, `atol=1e-11`, with or without a 1 s
+  `max_major_step_length`, and at 32 s with `rtol=1e-8`, with or without one
   (`test/acausal/test_electric_propulsion_unit.py`:
   `test_gradients_of_the_currents_match_finite_differences`,
   `test_the_voltage_gradient_holds_at_tight_tolerances_and_long_runs`)
-- **What doesn't**: without a `max_major_step_length`, the 8 s discharge at
-  `rtol=1e-9`, `atol=1e-11` ends with a NaN voltage, the forward run
-  included; with the reduction any `connect()` order now gives, the battery
-  current's gradient at an end time of exactly 20 s is NaN, where 19, 19.5,
-  20.3 and 21 s are finite; no error is raised
-- **Workaround**: check against a finite difference; at an `rtol` tighter
-  than 1e-8, set a `max_major_step_length`
+- **What doesn't**: other networks are not held by a test; the battery-pack
+  thermal example reports a gradient of the wrong sign on its eight-cell
+  network with heat ports (`docs/examples/battery_pack_thermal.ipynb`); no
+  error is raised
+- **Workaround**: check against a finite difference
 
 ### `Battery` with tabulated resistances does not compile
 
@@ -1059,9 +1057,10 @@ Each entry has the same shape:
 - **What doesn't**: an ideal `VoltageSource` wired straight across a
   `Capacitor` raises `AcausalCompilerError` ("equation RHS has no
   functions"), or `AcausalModelError` with its voltage from an input, in
-  each order; a `SpeedSource` with `enable_speed_port=True` raises
-  `AcausalCompilerError` in each order, its load needing the input's
-  derivative (`test/acausal/test_a_prescribed_speed_in_any_order.py`)
+  each order; a `SpeedSource` with `enable_speed_port=True` on an inertia
+  or a mass raises `AcausalModelError` in each order, naming the input whose
+  derivative its load would need
+  (`test/acausal/test_a_prescribed_speed_in_any_order.py`)
 - **Workaround**: a resistance in series between the voltage source and
   the capacitor; for a speed from a signal, none tested
 
