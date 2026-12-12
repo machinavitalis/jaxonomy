@@ -7,6 +7,7 @@ Wrappers for PySINDy
 import warnings
 import numpy as np
 import json
+import re
 from typing import TYPE_CHECKING
 
 from ..backend import numpy_api as npa
@@ -26,7 +27,116 @@ else:
 
 __all__ = [
     "Sindy",
+    "SindyFeatureError",
 ]
+
+
+class SindyFeatureError(ValueError):
+    """A SINDy feature name outside the feature grammar."""
+
+
+# The feature grammar: what pysindy's polynomial and Fourier libraries write,
+# alone or tensored. A feature is factors joined by single spaces; a factor is
+# the constant ``1``, a base name with an optional integer power (``x0^2``), or
+# ``sin(k name)`` / ``cos(k name)`` with an integer frequency ``k``. A base
+# name is an identifier listed in ``base_feature_names``.
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_POWER = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\^([0-9]{1,2}))?\Z")
+_TRIG = re.compile(r"(sin|cos)\(([0-9]{1,3}) ([A-Za-z_][A-Za-z0-9_]*)\)\Z")
+_FEATURE_GRAMMAR = (
+    "factors joined by single spaces, each the constant 1, a base name with "
+    "an optional integer power (x0^2), or sin(k x0) / cos(k x0) with an "
+    "integer k"
+)
+
+
+def _base_names(names, what) -> list[str]:
+    """A list of names as the document or a caller gives it: a list, a tuple
+    or an array of strings (the permissive loader gives an array)."""
+    if isinstance(names, (str, bytes)) or not hasattr(names, "__iter__"):
+        raise ValueError(f"SINDy {what} must be a list of strings, not {names!r}")
+    out = [str(n) for n in np.asarray(names, dtype=object).ravel().tolist()]
+    return out
+
+
+def parse_feature(name: str, base_feature_names) -> tuple:
+    """Parse one SINDy feature name from the closed feature grammar.
+
+    Returns its factors, each ``("pow", i, p)`` for ``x_i ** p``,
+    ``("sin", i, k)`` / ``("cos", i, k)`` for ``sin(k x_i)`` / ``cos(k x_i)``,
+    where ``i`` indexes ``base_feature_names``; the constant ``1`` has no
+    factors. Anything else raises :class:`SindyFeatureError` naming the name.
+    Nothing is evaluated.
+    """
+    index = {n: i for i, n in enumerate(base_feature_names)}
+
+    def refuse(why):
+        raise SindyFeatureError(
+            f"SINDy feature {name!r} is outside the feature grammar ({why}); "
+            f"a feature is {_FEATURE_GRAMMAR}, over the base names "
+            f"{list(base_feature_names)}"
+        )
+
+    if not isinstance(name, str) or not name or len(name) > 256:
+        refuse("not a short, non-empty string")
+    if name.strip() != name or "  " in name:
+        refuse("stray spaces")
+    # A trig factor holds one space itself; split on the others.
+    tokens = re.findall(r"(?:sin|cos)\([^()]*\)|[^ ]+", name)
+    if " ".join(tokens) != name:
+        refuse("it does not split into factors")
+    factors = []
+    for token in tokens:
+        if token == "1":
+            continue
+        trig = _TRIG.match(token)
+        if trig:
+            fn, k, base = trig.groups()
+            if base not in index:
+                refuse(f"{base!r} is not a base name")
+            factors.append((fn, index[base], int(k)))
+            continue
+        power = _POWER.match(token)
+        if power:
+            base, p = power.groups()
+            if base not in index:
+                refuse(f"{base!r} is not a base name")
+            factors.append(("pow", index[base], 1 if p is None else int(p)))
+            continue
+        refuse(f"factor {token!r}")
+    return tuple(factors)
+
+
+def _features_from_grammar(feature_names, base_feature_names):
+    """The features as a function of ``[x, u]``, from the feature grammar."""
+    for base in base_feature_names:
+        if not _IDENTIFIER.match(base):
+            raise SindyFeatureError(
+                f"SINDy base feature name {base!r} is not an identifier"
+            )
+    if len(set(base_feature_names)) != len(base_feature_names):
+        raise SindyFeatureError(
+            f"SINDy base feature names repeat: {list(base_feature_names)}"
+        )
+    parsed = [parse_feature(name, base_feature_names) for name in feature_names]
+
+    def features(x_and_u):
+        out = []
+        for factors in parsed:
+            value = npa.ones_like(x_and_u[0])
+            for fn, i, k in factors:
+                v = x_and_u[i]
+                if fn == "pow":
+                    term = v if k == 1 else v**k
+                elif fn == "sin":
+                    term = npa.sin(k * v)
+                else:
+                    term = npa.cos(k * v)
+                value = value * term
+            out.append(value)
+        return npa.stack(out)
+
+    return features
 
 
 def _reduce(base_feature_names, feature_names, coefficients):
@@ -261,10 +371,38 @@ def _validate_ui_pretrained_data(coefficients, feature_names, base_feature_names
     return all_ui_pretrained_data_is_not_none
 
 
+def _check_literal_shapes(
+    coefficients, feature_names, base_feature_names, has_control_input, name
+):
+    """Literal coefficients agree with their names: one row per state, one
+    column per feature, and the base names the states (then the inputs)."""
+    if coefficients.ndim != 2:
+        raise ValueError(
+            f"SINDy block {name}: coefficients must be a matrix (one row per "
+            f"state, one column per feature), not shape {coefficients.shape}"
+        )
+    nx, nf = coefficients.shape
+    if nf != len(feature_names):
+        raise ValueError(
+            f"SINDy block {name}: {nf} coefficient columns for "
+            f"{len(feature_names)} feature names"
+        )
+    nb = len(base_feature_names)
+    if nb < nx or (not has_control_input and nb != nx):
+        raise ValueError(
+            f"SINDy block {name}: {nb} base feature names for {nx} states"
+            + ("" if has_control_input else " and no input")
+        )
+
+
 class Sindy(LeafSystem):
-    """
-    This class implements System Identification (SINDy) algorithm with or without
-    control inputs for contiuous-time and discrete-time systems.
+    """A model identified from data by SINDy, with or without an input.
+
+    This class implements the SINDy (sparse identification of nonlinear
+    dynamics) algorithm with or without control inputs for continuous-time
+    and discrete-time systems. A block holds its fit as coefficients and
+    feature names, given literally or fitted from a CSV file or a
+    pretrained file.
 
     The learned continuous-time dynamical system model will be of the form:
 
@@ -470,26 +608,40 @@ class Sindy(LeafSystem):
     ):
         super().__init__(**kwargs)
 
-        _validate_leafsystem_inputs(
-            pretrained,
-            pretrained_file_path,
-            dt,
-            time_column,
-            poly_order,
-            fourier_n_frequencies,
-        )
-
         ui_is_providing_pretrained_data = _validate_ui_pretrained_data(
             coefficients, feature_names, base_feature_names, self.name
         )
 
+        # Literal coefficients need no training settings.
+        if not ui_is_providing_pretrained_data:
+            _validate_leafsystem_inputs(
+                pretrained,
+                pretrained_file_path,
+                dt,
+                time_column,
+                poly_order,
+                fourier_n_frequencies,
+            )
+
         if ui_is_providing_pretrained_data:
-            self.equations = equations
-            self.base_feature_names = base_feature_names.tolist()
-            self.feature_names = feature_names.tolist()
-            self.coefficients = npa.array(coefficients)
-            self.has_control_input = has_control_input
+            # Literal coefficients, as a document holds them: lists or arrays.
+            self.equations = (
+                None if equations is None else _base_names(equations, "equations")
+            )
+            self.base_feature_names = _base_names(
+                base_feature_names, "base_feature_names"
+            )
+            self.feature_names = _base_names(feature_names, "feature_names")
+            self.coefficients = npa.array(np.asarray(coefficients, dtype=float))
+            self.has_control_input = bool(has_control_input)
             self.custom_basis_functions = None
+            _check_literal_shapes(
+                self.coefficients,
+                self.feature_names,
+                self.base_feature_names,
+                self.has_control_input,
+                self.name,
+            )
 
         elif pretrained:
             with open(pretrained_file_path, "r") as f:
@@ -589,9 +741,23 @@ class Sindy(LeafSystem):
             )
             self.declare_continuous_state_output()  # output of the state in ODE
 
-        # SymPy parsing to compute $f(x,u)$
-        # For continuous-time systems $\dot{x} = f(x,u)$
-        # For discrete-time systems $x_{k+1} = f(x_k, u_k)$
+        # The features $\Theta(x, u)$, so that
+        # for continuous-time systems $\dot{x} = \xi \Theta(x,u)$ and
+        # for discrete-time systems $x_{k+1} = \xi \Theta(x_k, u_k)$.
+        # Names from the polynomial and Fourier libraries are parsed by the
+        # feature grammar and nothing is evaluated. Literal coefficients (a
+        # document's) take the grammar only; a pretrained file or a CSV fit
+        # may fall back to SymPy for names outside it (custom basis functions).
+        try:
+            self.features_func = _features_from_grammar(
+                self.feature_names, self.base_feature_names
+            )
+        except SindyFeatureError:
+            if ui_is_providing_pretrained_data:
+                raise
+            self.features_func = self._features_from_sympy()
+
+    def _features_from_sympy(self):
         sympy_base_features = sp.symbols(self.base_feature_names)
 
         # Convert feature names to sympy expressions
@@ -608,7 +774,7 @@ class Sindy(LeafSystem):
             if self.custom_basis_functions
             else None
         )
-        self.features_func = sp.lambdify(
+        return sp.lambdify(
             (x_and_u_vec,),
             sympy_feature_expressions,
             modules=[custom_functions_dict, "jax"] if custom_functions_dict else "jax",

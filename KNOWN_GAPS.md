@@ -511,8 +511,9 @@ Each entry has the same shape:
   a reason each); a `StateMachine` block exports with its states,
   transitions, guards and actions, and a compiled acausal network as the
   component nodes and links it was built from; exporting is
-  deterministic; the strict loader accepts 152 kinds (a `StateMachine` whose guards and
-  actions fit the literal-only grammar among them) and refuses the 15
+  deterministic; the strict loader accepts 158 kinds (a `StateMachine` whose guards and
+  actions fit the literal-only grammar among them, and a `core.SINDy`
+  that holds its coefficients) and refuses the 14
   that run code or open files named by the document
   (`block_interface.STRICT_EXCLUDED`), and builds kinds its caller
   supplies in code (`kinds=`) from literal parameters; an acausal component
@@ -586,6 +587,12 @@ Each entry has the same shape:
     entry action reads only names it has already assigned. A machine
     that uses one loads permissively only; the refusal names the state,
     transition and text
+  - a `core.SINDy` node loads strictly only from the model it holds:
+    its feature names must fit the feature grammar (pysindy's polynomial
+    and Fourier libraries, alone or tensored, over identifier base
+    names); a model fitted with custom basis functions or another pysindy
+    library (PDE, weak, SINDy-PI) loads permissively, from its pretrained
+    file or CSV only
   - the original parameter text is not kept on a loaded block: neither
     `SystemBase` nor `Parameter` has a display-only field for it
   - options that add ports or units are not written: `enable_output_integrator`

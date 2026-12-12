@@ -1805,7 +1805,6 @@ STRICT_EXCLUDED = MappingProxyType(
         "core.VideoSource": "reads a file named by the document",
         "core.Ros2Publisher": "imports a module named by the document and talks to ROS 2",
         "core.Ros2Subscriber": "imports a module named by the document and talks to ROS 2",
-        "core.SINDy": "reads a data file or a pretrained model named by the document",
         "quanser.QuanserHAL": "hardware I/O",
     }
 )

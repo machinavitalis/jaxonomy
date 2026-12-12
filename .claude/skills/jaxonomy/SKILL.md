@@ -369,7 +369,9 @@ gradient through a long closed loop against a finite difference, and keep
 - Identify a model from data with `jaxonomy.library.dmdc`, `edmd` or SINDy:
   `jaxonomy.library.sindy.train` fits arrays and `sindy.train_from_csv` a CSV
   (it reads the file as data and runs nothing from it), and the `Sindy` block
-  runs a fit in a diagram. `refine_output_error` and
+  runs a fit in a diagram: `Sindy(coefficients=..., feature_names=...,
+  base_feature_names=...)` with the fit's last three values, which a model
+  document holds and `load_model_strict` loads. `refine_output_error` and
   `jaxonomy.optimization.validation_report` refine and score a discrete fit
   on held-out data. `jaxonomy/cli/run_fit_sindy.py` is a job entry point that
   unpickles its arguments: give it only files you wrote yourself.

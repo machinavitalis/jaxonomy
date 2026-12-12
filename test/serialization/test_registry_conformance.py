@@ -981,19 +981,14 @@ def _video_source(tmp_path):
 
 
 def _sindy(tmp_path):
-    pytest.importorskip("pysindy")
-    t = np.linspace(0.0, 2.0, 41)
-    csv = tmp_path / "decay.csv"
-    csv.write_text(
-        "t,x\n" + "\n".join(f"{a},{np.exp(-a)}" for a in t) + "\n"
-    )
+    # The model it holds, as a document does: literal coefficients and the
+    # feature names pysindy writes (a fit from a CSV is test_sindy's).
     return _wire(
         library.Sindy(
-            file_name=str(csv),
-            header_as_first_row=True,
-            state_columns="x",
-            time_column="t",
-            has_control_input=False,
+            coefficients=[[0.0, 1.0, 0.0], [-9.8, 0.0, 1.0]],
+            feature_names=["x1", "sin(1 x0)", "u0"],
+            base_feature_names=["x0", "x1", "u0"],
+            initial_state=[0.5, 0.0],
             name="sindy",
         ),
         "core.SINDy",

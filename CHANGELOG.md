@@ -15,6 +15,10 @@ Pure internal refactors live in commits, not here.
 
 ## [Unreleased]
 
+### Added
+
+- **A SINDy model loads from the coefficients it holds** (`library.Sindy(coefficients=..., feature_names=..., base_feature_names=...)`, `core.SINDy`): coefficients and names given as lists, as a model document holds them, build the block; they failed with `'list' object has no attribute 'tolist'`. Feature names are read by a closed grammar (pysindy's polynomial and Fourier names, alone or tensored: `1`, `x0^2 u0`, `sin(2 x1)`, `x0 cos(1 x1)`) and never evaluated; a name outside it raises `SindyFeatureError` naming it. `load_model_strict` takes a `core.SINDy` node that holds its coefficients, and still refuses one that names a data file, a pretrained file or custom basis functions. Gradients pass through the block to its input and its start.
+
 ### Changed
 
 - **An ill-posed acausal network is read from its structure** (`AcausalCompiler`, `AcausalModelError`): before any alias is eliminated, the network's equations are matched against its unknowns and split into over- and under-determined blocks (Dulmage–Mendelsohn), so two grounds on one node, voltage sources in parallel or two opposed sources raise the same error whatever order they were connected in. The error lists both blocks, what the over-determined one holds only if (`vs1_v = vs3_v`), and the parts in parallel; voltage sources in parallel read "structurally singular" where they read a count mismatch. A speed from an input prescribed on an inertia or a mass, whose torque or force would be that speed's derivative, raises `AcausalModelError` naming the input and its part, and what to give instead, where the compiler failed in its own printer.

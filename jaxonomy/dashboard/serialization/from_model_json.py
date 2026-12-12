@@ -321,6 +321,11 @@ def load_model_strict(
       / ``not``, a conditional expression and a fixed list of math
       functions); anything else is refused naming the node, then the
       syntax and its column. Both loaders read it so, never evaluating it.
+    - a ``core.SINDy`` node loads when it holds its coefficients and feature
+      names and names no file (no ``file_name`` or
+      ``pretrained_file_path``) and no ``custom_basis_functions``; its
+      feature names are read by the block's feature grammar
+      (``jaxonomy.library.sindy.parse_feature``), never by SymPy.
     - a node carrying a ``file_path``, ``class_name``, ``source_code``,
       ``init_script``, ``user_statements`` or ``finalize_script`` field is
       refused whatever its kind.
@@ -786,8 +791,16 @@ _FORBIDDEN_FIELDS = (
 )
 
 # Fields of one kind that only code fills: a RuntimeAssurance's barrier
-# function ``h`` (the document form is the box).
-_FORBIDDEN_KIND_FIELDS = {"core.RuntimeAssurance": ("h",)}
+# function ``h`` (the document form is the box), a SINDy block's custom basis
+# functions.
+_FORBIDDEN_KIND_FIELDS = {
+    "core.RuntimeAssurance": ("h",),
+    "core.SINDy": ("custom_basis_functions",),
+}
+
+# Fields of one kind that name a file when not left empty (``file_name`` is
+# checked on every kind): a SINDy block's pretrained model.
+_FILE_KIND_FIELDS = {"core.SINDy": ("pretrained_file_path",)}
 
 
 def _dotted_name(node: ast.AST) -> str | None:
@@ -959,9 +972,9 @@ def _check_strict_fields(
     # A file name is refused when it names a file; the exporter writes an
     # empty one for a block that loads nothing (an MLP built from its seed
     # or its literal ``weights``).
-    named = parameters.get("file_name")
-    if named is not None and str(getattr(named, "value", named)).strip() not in ("", "None", '""', "''"):
-        forbidden.append("file_name")
+    for field in ("file_name", *_FILE_KIND_FIELDS.get(block_spec.type, ())):
+        if _names_something(parameters.get(field)):
+            forbidden.append(field)
     if forbidden:
         raise StrictLoadError(
             f"block {'.'.join(name_path)!r} carries {forbidden}; "
@@ -969,6 +982,36 @@ def _check_strict_fields(
             name_path=name_path,
             ui_id_path=ui_id_path,
             parameter_name=forbidden[0],
+        )
+    if block_spec.type == "core.SINDy":
+        _check_strict_sindy(parameters, name_path, ui_id_path)
+
+
+def _names_something(parameter) -> bool:
+    """A parameter that is present and not left empty."""
+    if parameter is None:
+        return False
+    value = getattr(parameter, "value", parameter)
+    return str(value).strip() not in ("", "None", '""', "''")
+
+
+def _check_strict_sindy(parameters, name_path, ui_id_path):
+    """A SINDy block loads strictly from the model it holds: its coefficients
+    and feature names, which the block reads by its feature grammar. One that
+    would train from a file, or names a pretrained file, is refused above."""
+    missing = [
+        f
+        for f in ("coefficients", "feature_names", "base_feature_names")
+        if not _names_something(parameters.get(f))
+    ]
+    if missing:
+        raise StrictLoadError(
+            f"block {'.'.join(name_path)!r} is a core.SINDy without {missing}: "
+            f"load_model_strict takes a SINDy block that holds its "
+            f"coefficients and feature names, not one that trains from a file",
+            name_path=name_path,
+            ui_id_path=ui_id_path,
+            parameter_name=missing[0],
         )
 
 
