@@ -17,6 +17,7 @@ Pure internal refactors live in commits, not here.
 
 ### Added
 
+- **A triggered subsystem whose submodel holds discrete state** (`TriggeredSubsystem(submodel_diagram, ...)` with a `UnitDelay`, `ZeroOrderHold` or similar inside): the container holds the state and advances it once per trigger event, whatever the blocks' own periods, and holds it between events; the latched output is the submodel's output after that tick.
 - **A memory that updates at each major step** (`jaxonomy.library.Memory`, kind `core.Memory`; `LeafSystem.declare_step_update`): with no sample time, the output is the input at the previous major step (`initial_value` over the first); a major step is the span between two events or `max_major_step_length`, so the result depends on the step sequence of the run, and is exact on a fixed `max_major_step_length`. A previous-value comparison or edge detector is the input compared with the output.
 - **A merge of conditionally executed signals** (`jaxonomy.library.Merge(n_in, initial_output)`, kind `core.Merge`): `n_in` signals with a run flag each; the output is the flagged signal (the highest index if several) and holds its value, stored at each major step, when none is flagged.
 - **A reshape block** (`jaxonomy.library.Reshape`, kind `core.Reshape`): a signal to a stated shape (`Reshape((3, 2))`, one `-1` allowed) or to `"column"`, `"row"` or `"vector"`, keeping the element order and count; a count that does not fit raises `ShapeMismatchError`.

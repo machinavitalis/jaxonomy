@@ -383,6 +383,21 @@ class _SubmodelContainer:
             xdot = self.submodel_diagram.eval_time_derivatives(context)
         return ravel_pytree(xdot)[0]
 
+    def _submodel_tick(self, time, submodel_discrete, user_inputs):
+        """The submodel's discrete state after one tick: every periodic update
+        runs once at ``time``, whatever its period, as one instant of them."""
+        updates = self._submodel_updates.activate(lambda data: True)
+        context = self._submodel_context_at(time, None, submodel_discrete)
+        with ExitStack() as stack:
+            for port, value in zip(self.submodel_diagram.input_ports, user_inputs):
+                value = jnp.asarray(value)
+                if jnp.issubdtype(value.dtype, jnp.floating):
+                    # A float input at the working precision, as the state is.
+                    value = value.astype(jnp.result_type(float))
+                stack.enter_context(port.fixed(value))
+            context = self.submodel_diagram.handle_discrete_update(updates, context)
+        return self._discrete_of(context)
+
     def _submodel_discrete_update(
         self, time, submodel_state, submodel_discrete, user_inputs
     ):
@@ -799,6 +814,16 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
             detected. Defines output shape/dtype.
         name: Optional block name.
 
+    A submodel ``Diagram`` may hold discrete state (a ``UnitDelay``, a
+    ``ZeroOrderHold``, ...).  The container holds it as its own and advances
+    it once per trigger event, not at the blocks' own periods: on an edge,
+    every periodic update of the submodel runs once, with the user inputs
+    as they are at that sample, and the latched output is the submodel's
+    output after that tick.  So a ``UnitDelay`` in the submodel delays by one
+    trigger event.  Its blocks' periods and offsets are not used, and need not
+    agree.  Between events the state is held.  Continuous state is not
+    supported.
+
     Limitations (phase 1):
         - Trigger detection runs on the periodic sample grid, not on
           continuous-time zero crossings. Trigger pulses shorter than
@@ -810,6 +835,12 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
           non-triggered steps should use ``jax.lax.cond`` at the
           application level.
     """
+
+    class DiscreteStateType(NamedTuple):
+        """The discrete state of a block whose submodel holds discrete state."""
+
+        held: object  # [previous trigger, latched output...], flat
+        submodel: tuple  # (discrete state, held outputs) of each submodel block
 
     @parameters(static=["n_inputs", "edge", "sample_period", "initial_value"])
     def __init__(
@@ -838,7 +869,8 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
                 f"TriggeredSubsystem: n_inputs must be >= 0, got {n_inputs}"
             )
 
-        self._set_submodel(submodel, n_inputs)
+        self._set_submodel(submodel, n_inputs, advances_discrete_state=True)
+        self._holds_submodel_discrete = self.submodel_discrete0 is not None
         self._edge = edge
         self._sample_period = float(sample_period)
         self._initial = jnp.asarray(initial_value)
@@ -870,18 +902,45 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
         )
         self._latch_shape = self._initial.shape
         self._latch_size = int(jnp.atleast_1d(self._initial).reshape(-1).size)
-        self.declare_discrete_state(default_value=flat_init)
+        if self._holds_submodel_discrete:
+            self.declare_discrete_state(
+                default_value=self.DiscreteStateType(
+                    held=flat_init, submodel=self.submodel_discrete0
+                ),
+                as_array=False,
+            )
+        else:
+            self.declare_discrete_state(default_value=flat_init)
         self.declare_periodic_update(
             self._latch_update,
             period=self._sample_period,
             offset=0.0,
         )
+        prerequisites = [port.ticket for port in self.input_ports]
+        if self._holds_submodel_discrete:
+            prerequisites.append(DependencyTicket.xd)
         self.declare_output_port(
             self._compute_output,
-            prerequisites_of_calc=[port.ticket for port in self.input_ports],
+            prerequisites_of_calc=prerequisites,
         )
 
     # ── helpers ───────────────────────────────────────────────────────────
+
+    def _held(self, ds):
+        return ds.held if self._holds_submodel_discrete else ds
+
+    def _tick(self, time, ds, inputs):
+        """``(output, submodel state)`` after one trigger event."""
+        user_inputs = inputs[1:]
+        if not self._holds_submodel_discrete:
+            return jnp.asarray(self._call_submodel(time, user_inputs)), None
+        new = self._submodel_tick(time, ds.submodel, user_inputs)
+        # An input's dtype can differ from the state's: keep the state's.
+        new = jax.tree_util.tree_map(
+            lambda n, o: jnp.asarray(n, dtype=jnp.asarray(o).dtype), new, ds.submodel
+        )
+        y = jnp.asarray(self._call_submodel(time, user_inputs, None, new))
+        return y, new
 
     def _unpack(self, ds):
         prev_trig = ds[0]
@@ -915,15 +974,23 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
 
     def _latch_update(self, time, state, *inputs, **params):
         ds = state.discrete_state
-        prev_trig, latch = self._unpack(ds)
+        held = self._held(ds)
+        prev_trig, latch = self._unpack(held)
         cur_trig = jnp.asarray(inputs[0])
         edge = self._edge_detected(prev_trig, cur_trig)
-        y_sub = self._submodel_output(time, inputs)
+        y_sub, new_xd = self._tick(time, ds, inputs)
         new_latch = jnp.where(edge, y_sub, latch)
         # Store the current trigger sample (cast to the same dtype as
         # the rest of the discrete-state vector).
-        new_prev = jnp.asarray(cur_trig).astype(ds.dtype).reshape(())
-        return self._pack(new_prev, new_latch)
+        new_prev = jnp.asarray(cur_trig).astype(held.dtype).reshape(())
+        packed = self._pack(new_prev, new_latch)
+        if not self._holds_submodel_discrete:
+            return packed
+        # The submodel advances once per event; between events it is held.
+        new_xd = jax.tree_util.tree_map(
+            lambda n, o: jnp.where(edge, n, o), new_xd, ds.submodel
+        )
+        return ds._replace(held=packed, submodel=new_xd)
 
     def _compute_output(self, time, state, *inputs, **params):
         # Output reads the latched value. The submodel is *also* invoked
@@ -931,10 +998,10 @@ class TriggeredSubsystem(_SubmodelContainer, LeafSystem):
         # additionally consult the current trigger so a same-step rising
         # edge surfaces immediately rather than one sample later.
         ds = state.discrete_state
-        prev_trig, latch = self._unpack(ds)
+        prev_trig, latch = self._unpack(self._held(ds))
         cur_trig = jnp.asarray(inputs[0])
         edge = self._edge_detected(prev_trig, cur_trig)
-        y_sub = self._submodel_output(time, inputs)
+        y_sub, _ = self._tick(time, ds, inputs)
         return jnp.where(edge, y_sub, latch)
 
 
