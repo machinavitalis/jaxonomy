@@ -78,12 +78,11 @@ class TestDelayBlocks:
         )
         
         ys = res.outputs["delay"]
-        # Output should be [0,0,0] up to 0.02 (first update at 0.01 pushing it through), 
-        # then [1,2,3] starting at 0.03
+        # u(0) enters at t=0 and reaches the output two steps later, at 0.02.
         assert np.allclose(ys[0], [0., 0., 0.])
-        assert np.allclose(ys[1], [0., 0., 0.]) # t=0.01, output uses pre-update state [0,0]
-        assert np.allclose(ys[2], [0., 0., 0.]) # t=0.02, output uses pre-update state [vec, 0]
-        assert np.allclose(ys[3], [1., 2., 3.]) # t=0.03, output uses pre-update state [vec, vec]
+        assert np.allclose(ys[1], [0., 0., 0.])
+        assert np.allclose(ys[2], [1., 2., 3.])
+        assert np.allclose(ys[3], [1., 2., 3.])
 
     def test_shift_register_gradient(self):
         """Gradient flows through the buffer."""

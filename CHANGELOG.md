@@ -25,12 +25,14 @@ Pure internal refactors live in commits, not here.
 - **Index assignment** (`jaxonomy.library.IndexAssignment`, kind `core.IndexAssignment`): a value written into chosen elements of a vector, or rows and columns of a matrix.
 - **Buffer and unbuffer** (`jaxonomy.library.Buffer`, `Unbuffer`, kinds `core.Buffer`, `core.Unbuffer`): samples collected into frames of a set size and overlap, and frames spread back into samples.
 - **An `Integrator` that wraps, resets on either edge and starts from a port** (`Integrator(enable_wrap=True, lower_limit=..., upper_limit=...)`, `reset_edge="rising" | "falling" | "either" | "level"`, `enable_external_initial_state=True`): the state re-enters at the lower bound on reaching the upper (an angle, a phase); the reset acts on the trigger's chosen edge, or holds the state at the reset value while the trigger is high; the starting state is read from an input port.
+- **Reset and enable on the N-step delays** (`ShiftRegister(..., enable_reset=True, enable_enable=True)`, `MaskedDelayBuffer(max_steps, initial_value=..., enable_reset=True, enable_enable=True)`): a reset input refills the line with `initial_value`; an enable input shifts it only while true; `MaskedDelayBuffer` takes its length (up to `max_steps`) from an input port and a fill value.
 
 ### Changed
 
 - **An ill-posed acausal network is read from its structure** (`AcausalCompiler`, `AcausalModelError`): before any alias is eliminated, the network's equations are matched against its unknowns and split into over- and under-determined blocks (Dulmage–Mendelsohn), so two grounds on one node, voltage sources in parallel or two opposed sources raise the same error whatever order they were connected in. The error lists both blocks, what the over-determined one holds only if (`vs1_v = vs3_v`), and the parts in parallel; voltage sources in parallel read "structurally singular" where they read a count mismatch. A speed from an input prescribed on an inertia or a mass, whose torque or force would be that speed's derivative, raises `AcausalModelError` naming the input and its part, and what to give instead, where the compiler failed in its own printer.
 - **A unit delay takes its first input at `t0`** (`UnitDelay`): the output is `initial_state` on `[0, dt)`, `u(0)` on `[dt, 2dt)`, `u(dt)` on `[2dt, 3dt)`; `initial_state` used to hold to `2dt` and `u(0)` was never taken. A signal that differs from `initial_state` at `t0` reaches the output one period earlier, and a loop counting samples through a `UnitDelay` counts one more.
 - **`Saturate` takes one limit** (`Saturate(upper_limit=1.0)`, `Saturate(lower_limit=-1.0)`): the side left unset is unbounded.
+- **`ShiftRegister` and `MaskedDelayBuffer` take their first input at `t0`**, as `UnitDelay` does: `y(k dt) = u((k - n) dt)`, so `u(0)` reaches the output at `n dt` where it was dropped for `initial_value`.
 
 ### Fixed
 
