@@ -355,6 +355,7 @@ _BUILDERS = {
     "VonKarmanTurbulence": lambda dt: library.VonKarmanTurbulence(
         sample_time=dt, airspeed=50.0, sigma_u=1.0, sigma_v=1.0, sigma_w=1.0
     ),
+    "Buffer": lambda dt: library.Buffer(4, dt=dt),
     "EdgeDetection": lambda dt: library.EdgeDetection(dt=dt, edge_detection="rising"),
     "EnabledSubsystem": lambda dt: library.EnabledSubsystem(
         _submodel, mode="hold", hold_period=dt
@@ -407,6 +408,7 @@ _BUILDERS = {
     ),
     "TransportDelay": lambda dt: library.TransportDelay(dt=dt, delay_seconds=3 * dt),
     "UniformRandomNumber": lambda dt: library.UniformRandomNumber(sample_time=dt),
+    "Unbuffer": lambda dt: library.Unbuffer(4, dt=dt),
     "UnitDelay": lambda dt: library.UnitDelay(dt=dt, initial_state=0.0),
     "UnscentedKalmanFilter": lambda dt: library.UnscentedKalmanFilter(
         dt=dt, forward=_fwd, observation=_obs, G_func=lambda t: _I1,

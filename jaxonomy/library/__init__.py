@@ -125,6 +125,16 @@ from .atmosphere import (
     isa_temperature,
 )
 from .wind import WindShear, wind_shear, dryden_low_altitude
+from .second_order import SecondOrderIntegrator
+from .crossing import CrossingDetector
+from .indexing import DirectLookupTable, IndexAssignment
+from .buffering import Buffer, Unbuffer
+from .complex_ops import (
+    ComplexToMagnitudeAngle,
+    ComplexToRealImag,
+    MagnitudeAngleToComplex,
+    RealImagToComplex,
+)
 from .turbulence import VonKarmanTurbulence
 from .battery_cell import BatteryCell
 from .battery_pack import BatteryPack
@@ -479,6 +489,16 @@ __all__ = [
     "isa_speed_of_sound",
     "isa_temperature",
     "WindShear",
+    "SecondOrderIntegrator",
+    "CrossingDetector",
+    "DirectLookupTable",
+    "IndexAssignment",
+    "Buffer",
+    "Unbuffer",
+    "ComplexToMagnitudeAngle",
+    "ComplexToRealImag",
+    "MagnitudeAngleToComplex",
+    "RealImagToComplex",
     "wind_shear",
     "VonKarmanTurbulence",
     "dryden_low_altitude",

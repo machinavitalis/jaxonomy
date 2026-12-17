@@ -195,6 +195,46 @@ assert res.outputs["wind"][-1, 0] > 8.0        # from the west: blowing east
 assert res.outputs["gust"].shape[1] == res.outputs["rough"].shape[1] == 3
 ```
 
+### Signal-processing and indexing blocks
+
+`SecondOrderIntegrator` (`core.SecondOrderIntegrator`) integrates an
+acceleration to a position and a velocity, each optionally limited
+(`position_lower`/`position_upper`, `velocity_lower`/`velocity_upper`); a
+position limit also removes the velocity into it. `CrossingDetector`
+(`core.CrossingDetector`) locates a signal crossing `offset` (`direction`
+"rising", "falling" or "either") and reports `crossed` (true at that instant),
+`count` and `last_time`; bound `max_major_step_length` when no block has
+continuous state. `RealImagToComplex`, `ComplexToRealImag`,
+`MagnitudeAngleToComplex` and `ComplexToMagnitudeAngle` convert complex
+signals. `DirectLookupTable` selects an element, row or sub-table by zero-based
+integer index (`out_of_range` "clip" or "error"); `IndexAssignment` writes a
+value into chosen `indices` of a vector or `rows`/`cols` of a matrix. `Buffer`
+collects samples into frames of `frame_size` with `overlap`, and `Unbuffer`
+spreads frames back into samples. `Integrator` also takes `enable_wrap` (wrap
+between `lower_limit` and `upper_limit`), `reset_edge` ("rising", "falling",
+"either", "level") and `enable_external_initial_state`.
+
+```python
+import numpy as np
+import jaxonomy as jx
+from jaxonomy import library as lib
+
+b = jx.DiagramBuilder()
+accel = b.add(lib.Constant(1.0, name="accel"))
+mass = b.add(lib.SecondOrderIntegrator(velocity_upper=2.0, name="mass"))
+b.connect(accel.output_ports[0], mass.input_ports[0])
+frames = b.add(lib.Buffer(4, overlap=2, dt=0.5, name="frames"))
+b.connect(mass.output_ports[1], frames.input_ports[0])
+diagram = b.build()
+res = jx.simulate(
+    diagram, diagram.create_context(), (0.0, 4.0),
+    options=jx.SimulatorOptions(max_major_step_length=0.1),
+    recorded_signals={"v": mass.output_ports[1], "frame": frames.output_ports[0]},
+)
+assert abs(float(np.max(res.outputs["v"])) - 2.0) < 1e-6   # held at the limit
+assert res.outputs["frame"].shape[1:] == (4,)
+```
+
 ### Electric propulsion
 
 `jaxonomy.acausal.rotational.Propeller` (kind `acausal.rotational.Propeller`)
