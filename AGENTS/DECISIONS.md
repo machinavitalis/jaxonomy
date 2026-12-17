@@ -25,7 +25,7 @@ format.
 
 ## DEC-038: A state machine's chart form is one masked update, read through a grammar
 
-**Status**: Proposed (landed with the code; for the maintainer to accept)
+**Status**: Accepted
 
 ### Context
 
