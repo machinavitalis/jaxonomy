@@ -43,7 +43,7 @@ pytestmark = pytest.mark.minimal
 # the ``sha256(repr(...))`` implementation this form replaced. The legacy
 # path must keep reproducing it byte for byte.
 LEGACY_MINIMAL_DIAGRAM_HASH = (
-    "7099f1c0384f39908df5a5fb509694d1fd9365a8cd1163c8a630793934c5af04"
+    "5b0a2e17cad1e097a42064e2570a382a151cf64ee5134edf5d6947fba7013daa"
 )
 
 
@@ -133,6 +133,7 @@ def test_pinned_fingerprint_of_the_minimal_diagram():
         "enable_limits": False,
         "enable_reset": False,
         "enable_wrap": False,
+        "hold_during_reset": True,
         "initial_state": {"$nd": {"dtype": "<f8", "shape": [], "values": ["0.0"]}},
         "reset_edge": "rising",
         "reset_on_enter_zeno": False,

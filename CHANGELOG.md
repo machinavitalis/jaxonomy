@@ -31,6 +31,7 @@ Pure internal refactors live in commits, not here.
 - **Element-wise blocks** (`Modulus`, `Remainder`, `Hypotenuse`, `ComplexConjugate`, `Atan2`, `SineCosine`, `Sign`, kinds `core.<name>`): `Modulus` has the sign of the divisor (`mod(-7, 3) = 2`) and `Remainder` that of the dividend (`rem(-7, 3) = -1`); `Atan2(y, x)` is the four-quadrant angle in `[-pi, pi]`; `SineCosine` has a sine and a cosine output; `Sign` declares its crossing of zero. `Power(None)` takes its exponent from a second input port and `Exponent("10")` is ten to the input.
 - **A dead zone with separate edges** (`DeadZone(lower_value=-1.0, upper_value=3.0)`): the band need not be symmetric about zero; the output is zero strictly inside it, and with `output_shifted` it is measured from the edge it passed. A band given by `half_range` is unchanged.
 - **A demultiplexer with stated widths** (`Demux(widths=[1, 3, 2])`): the input is cut into consecutive pieces of those lengths, which may differ; each output is a vector of its width. Without `widths`, one element per output, as before.
+- **Integrator reset from a numeric trigger, without a hold** (`Integrator(enable_reset=True, hold_during_reset=False)`): a reset trigger may be a float signal (non-zero is true) in the rising and level modes; with `hold_during_reset=False` a rising reset sets the state at the edge and it integrates on while the trigger stays high. The default holds, as before.
 
 ### Changed
 

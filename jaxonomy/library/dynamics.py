@@ -598,6 +598,12 @@ class Integrator(LeafSystem):
             or "level" (the state is held at the reset value, and the output
             reads it, while the trigger is high).  The Zeno handling applies to
             "rising" and "level" only.
+        hold_during_reset:
+            With `reset_edge="rising"`, whether the state is held while the
+            trigger stays high (default True, as before).  If False the state is
+            reset at the edge and then integrates on, whatever the trigger does
+            afterwards; the Zeno hold still applies.  "level" always holds.  The
+            trigger may be boolean or numeric (non-zero is true).
         enable_external_initial_state:
             If True, the state at the start of the simulation is read from an
             input port instead of `initial_state`, which a reset without an
@@ -635,6 +641,7 @@ class Integrator(LeafSystem):
             "enable_wrap",
             "reset_edge",
             "enable_external_initial_state",
+            "hold_during_reset",
         ],
         dynamic=["zeno_tolerance", "lower_limit", "upper_limit", "initial_state"],
     )
@@ -652,10 +659,12 @@ class Integrator(LeafSystem):
         enable_wrap=False,
         reset_edge="rising",
         enable_external_initial_state=False,
+        hold_during_reset=True,
         dtype=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        self.hold_during_reset = hold_during_reset
         if reset_edge not in ("rising", "falling", "either", "level"):
             raise BlockParameterError(
                 message=f"Integrator reset_edge must be 'rising', 'falling', "
@@ -801,6 +810,7 @@ class Integrator(LeafSystem):
         enable_wrap=False,
         reset_edge="rising",
         enable_external_initial_state=False,
+        hold_during_reset=True,
     ):
         if self.enable_reset != enable_reset:
             raise ValueError("enable_reset cannot be changed after initialization")
@@ -812,6 +822,10 @@ class Integrator(LeafSystem):
             raise ValueError("enable_hold cannot be changed after initialization")
         if self.reset_edge != reset_edge:
             raise ValueError("reset_edge cannot be changed after initialization")
+        if self.hold_during_reset != hold_during_reset:
+            raise ValueError(
+                "hold_during_reset cannot be changed after initialization"
+            )
         if self.enable_wrap != enable_wrap:
             raise ValueError("enable_wrap cannot be changed after initialization")
 
@@ -929,9 +943,11 @@ class Integrator(LeafSystem):
         # However, if the reset trigger is high or the integrator is in the Zeno state,
         # then the integrator should hold
         if self.enable_reset and self.reset_edge in ("rising", "level"):
-            trigger = inputs[self.reset_trigger_index]
-            in_zeno_state = state.discrete_state.zeno
-            xdot = npa.where((trigger | in_zeno_state), npa.zeros_like(xdot), xdot)
+            held = state.discrete_state.zeno
+            if self.hold_during_reset or self.reset_edge == "level":
+                # a numeric trigger counts as true where it is non-zero
+                held = npa.asarray(inputs[self.reset_trigger_index]).astype(bool) | held
+            xdot = npa.where(held, npa.zeros_like(xdot), xdot)
 
         # Additionally, if the limits are enabled, the derivative is set to zero if
         # either limit is presnetly violated.
@@ -965,7 +981,10 @@ class Integrator(LeafSystem):
     def _output(self, _time, state, *inputs, **params):
         xc = state.continuous_state
         if self.enable_reset and self.reset_edge == "level":
-            held = inputs[self.reset_trigger_index] & ~state.discrete_state.zeno
+            held = (
+                npa.asarray(inputs[self.reset_trigger_index]).astype(bool)
+                & ~state.discrete_state.zeno
+            )
             xc = npa.where(held, self._reset_value(inputs, params, xc), xc)
         if self.enable_limits:
             lower_limit = params["lower_limit"] if self.has_lower_limit else -np.inf
