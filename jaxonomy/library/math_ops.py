@@ -792,12 +792,29 @@ class ProductOfElements(FeedthroughBlock):
     Input ports:
         (0) The input signal.
 
+    With `axis` the product runs along that one dimension of the signal and the
+    others are kept (`axis=0` multiplies down each column of a matrix, `axis=1`
+    along each row); without it every element is multiplied to a scalar.
+
     Output ports:
-        (0) The product of the elements of the input signal.
+        (0) The product of the elements of the input signal, along `axis` if given.
+
+    Parameters:
+        axis:
+            The dimension to multiply along (negative counts from the last), or
+            None for all elements.  Static.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(npa.prod, *args, **kwargs)
+    @parameters(static=["axis"])
+    def __init__(self, *args, axis=None, **kwargs):
+        super().__init__(None, *args, **kwargs)
+
+    def initialize(self, axis=None):
+        self.axis = None if axis is None else int(axis)
+        self.replace_op(self._reduce)
+
+    def _reduce(self, u):
+        return npa.prod(u, axis=self.axis)
 
 
 
@@ -916,15 +933,33 @@ class SumOfElements(FeedthroughBlock):
     Dispatches to `jax.numpy.sum`, so see the JAX docs for details:
     https://jax.readthedocs.io/en/latest/_autosummary/jax.numpy.sum.html
 
+    With `axis` the sum runs along that one dimension of the signal and the
+    others are kept: for a matrix, `axis=0` sums down each column and `axis=1`
+    along each row.  Without it (the default) every element is summed to a
+    scalar.
+
     Input ports:
         (0) The input signal.
 
     Output ports:
-        (0) The sum of the elements of the input signal.
+        (0) The sum of the elements of the input signal, along `axis` if given.
+
+    Parameters:
+        axis:
+            The dimension to sum along (negative counts from the last), or None
+            for all elements.  Static.
     """
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(npa.sum, *args, **kwargs)
+    @parameters(static=["axis"])
+    def __init__(self, *args, axis=None, **kwargs):
+        super().__init__(None, *args, **kwargs)
+
+    def initialize(self, axis=None):
+        self.axis = None if axis is None else int(axis)
+        self.replace_op(self._reduce)
+
+    def _reduce(self, u):
+        return npa.sum(u, axis=self.axis)
 
 
 class Trigonometric(FeedthroughBlock):
