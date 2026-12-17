@@ -1107,6 +1107,10 @@ class Integrator(LeafSystem):
         )
 
 
+_DISCRETE_INTEGRATOR_METHODS = ("forward_euler", "backward_euler", "trapezoidal")
+_DISCRETE_RESET_EDGES = ("level", "rising", "falling", "either")
+
+
 class IntegratorDiscrete(LeafSystem):
     """Discrete first-order integrator.
 
@@ -1132,12 +1136,28 @@ class IntegratorDiscrete(LeafSystem):
     Unlike the continuous-time integrator, the discrete integrator does not detect
     Zeno behavior, since this is not a concern in discrete-time systems.
 
+    The `method` selects how the input enters, with `g = gain` and the state
+    `x` holding the integral up to the previous sample (`x[0] = initial_state`):
+    ```
+        forward_euler   (default)  y[k] = x[k]                  x[k+1] = x[k] + g dt u[k]
+        backward_euler             y[k] = x[k] + g dt u[k]      x[k+1] = y[k]
+        trapezoidal                y[k] = x[k] + g dt/2 u[k]    x[k+1] = y[k] + g dt/2 u[k]
+    ```
+    so `y[k] - y[k-1] = g dt u[k]` for backward Euler and
+    `g dt (u[k] + u[k-1]) / 2` for the trapezoidal rule (`k >= 1`); the first
+    output is `initial_state + g dt u[0]` and `initial_state + g dt u[0] / 2`.
+    The implicit methods read the present input in the output, so the block is
+    then feedthrough.  Reset, limits and hold act on `y` and on `x[k+1]`
+    alike; a hold zeroes the input that sample.
+
     Input ports:
         (0) The input signal.  Must match the shape and dtype of the initial
             state.
         (1) The reset trigger.  Optional, only if `enable_reset` is True.
         (2) The reset value.  Optional, only if `enable_external_reset` is True.
         (3) The hold trigger. Optional, only if 'enable_hold' is True.
+        (4) The initial state. Optional, only if `enable_external_initial_state`
+            is True (the port after the last of the others that is present).
 
     Output ports:
         (0) The current state of the integrator.
@@ -1146,6 +1166,21 @@ class IntegratorDiscrete(LeafSystem):
         initial_state:
             The initial value of the integrator state.  Can be any array, or even
             a nested structure of arrays, but the data type should be floating-point.
+        method:
+            "forward_euler" (default), "backward_euler" or "trapezoidal"; see above.
+        gain:
+            Scalar or array multiplying the input before it is integrated.
+            Default 1.0.
+        reset_edge:
+            When the reset acts: "level" (default; the state is the reset value at
+            every sample the trigger is true), or on a "rising", "falling" or
+            "either" edge of the trigger, seen as a change of the trigger from its
+            value at the previous sample (taken as false at the first).  The
+            trigger may be boolean or numeric (non-zero is true); edges need a
+            scalar trigger.
+        enable_external_initial_state:
+            If True, the initial state is read from an input port and
+            `initial_state` is ignored.
         enable_reset:
             If True, the integrator will reset its state to the initial value
             when the reset trigger is True.  Adds an additional input port for
@@ -1165,6 +1200,12 @@ class IntegratorDiscrete(LeafSystem):
             True.
     """
 
+    class DiscreteStateType(NamedTuple):
+        # Used only with an edge-triggered reset, which must remember the
+        # trigger's previous value; otherwise the state is the plain array.
+        x: Array
+        prev_trigger: Array
+
     @parameters(
         static=[
             "dt",
@@ -1172,8 +1213,11 @@ class IntegratorDiscrete(LeafSystem):
             "enable_external_reset",
             "enable_limits",
             "enable_hold",
+            "method",
+            "reset_edge",
+            "enable_external_initial_state",
         ],
-        dynamic=["lower_limit", "upper_limit", "initial_state"],
+        dynamic=["lower_limit", "upper_limit", "initial_state", "gain"],
     )
     def __init__(
         self,
@@ -1186,10 +1230,34 @@ class IntegratorDiscrete(LeafSystem):
         upper_limit=None,
         enable_external_reset=False,
         dtype=None,
+        method="forward_euler",
+        gain=1.0,
+        reset_edge="level",
+        enable_external_initial_state=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        if method not in _DISCRETE_INTEGRATOR_METHODS:
+            raise BlockParameterError(
+                message=(
+                    f"IntegratorDiscrete block {self.name}: method must be one "
+                    f"of {_DISCRETE_INTEGRATOR_METHODS}, got {method!r}."
+                ),
+                system=self,
+                parameter_name="method",
+            )
+        if reset_edge not in _DISCRETE_RESET_EDGES:
+            raise BlockParameterError(
+                message=(
+                    f"IntegratorDiscrete block {self.name}: reset_edge must be "
+                    f"one of {_DISCRETE_RESET_EDGES}, got {reset_edge!r}."
+                ),
+                system=self,
+                parameter_name="reset_edge",
+            )
         self.dt = dt
+        self.method = method
+        self.reset_edge = reset_edge
         # T-038a-followup-mixed-precision-cascade: when no explicit
         # ``dtype=`` kwarg was passed, fall back to the active
         # ``precision_policy`` context manager's dtype, if any.
@@ -1201,6 +1269,9 @@ class IntegratorDiscrete(LeafSystem):
 
         self.enable_reset = enable_reset
         self.enable_external_reset = enable_external_reset
+        self.enable_external_initial_state = enable_external_initial_state
+        # An edge needs the trigger's previous value, kept in the state.
+        self._edge_state = enable_reset and reset_edge != "level"
 
         self.xdot_index = self.declare_input_port(
             name="in_0"
@@ -1224,6 +1295,12 @@ class IntegratorDiscrete(LeafSystem):
                 name="hold_trigger"
             )  # Boolean input for triggering hold
 
+        self.initial_state_index = None
+        if enable_external_initial_state:
+            self.initial_state_index = self.declare_input_port(
+                name="initial_state"
+            )
+
         self.state_output_index = self.declare_output_port(name="out_0")
 
     def initialize(
@@ -1236,6 +1313,10 @@ class IntegratorDiscrete(LeafSystem):
         upper_limit=None,
         enable_external_reset=False,
         dt=None,
+        method="forward_euler",
+        gain=1.0,
+        reset_edge="level",
+        enable_external_initial_state=False,
     ):
         if self.enable_reset != enable_reset:
             raise ValueError("enable_reset cannot be changed after initialization")
@@ -1245,25 +1326,40 @@ class IntegratorDiscrete(LeafSystem):
             )
         if self.enable_hold != enable_hold:
             raise ValueError("enable_hold cannot be changed after initialization")
+        if self.method != method:
+            raise ValueError("method cannot be changed after initialization")
+        if self.reset_edge != reset_edge:
+            raise ValueError("reset_edge cannot be changed after initialization")
+        if self.enable_external_initial_state != enable_external_initial_state:
+            raise ValueError(
+                "enable_external_initial_state cannot be changed after "
+                "initialization"
+            )
 
         # Default initial condition unless modified in context
         x0 = npa.array(initial_state, dtype=self.dtype)
         self.dtype = self.dtype if self.dtype is not None else x0.dtype
-        self.declare_discrete_state(default_value=x0)
+        self.declare_discrete_state(
+            default_value=self._state_from(x0), as_array=not self._edge_state
+        )
         self.configure_periodic_update(
             self._periodic_update_idx, self._update, period=self.dt, offset=0.0
         )
 
         # Since the reset is applied to the output port, having this
         # active makes the block feedthrough with respect to related
-        # input ports.
-        self.is_feedthrough = enable_reset
+        # input ports.  The implicit methods also read the present input.
+        self.is_feedthrough = enable_reset or method != "forward_euler"
 
         self.enable_limits = enable_limits
         self.has_lower_limit = lower_limit is not None
         self.has_upper_limit = upper_limit is not None
 
         prereqs = [DependencyTicket.xd]
+        if method != "forward_euler":
+            prereqs.append(self.input_ports[self.xdot_index].ticket)
+            if self.enable_hold:
+                prereqs.append(self.input_ports[self.hold_trigger_index].ticket)
         if enable_reset:
             prereqs.append(self.input_ports[self.reset_trigger_index].ticket)
             if enable_external_reset:
@@ -1278,9 +1374,20 @@ class IntegratorDiscrete(LeafSystem):
             prerequisites_of_calc=prereqs,
         )
 
+    def _state_from(self, x0):
+        if self._edge_state:
+            return self.DiscreteStateType(x=x0, prev_trigger=npa.array(False))
+        return x0
+
+    def _x(self, state):
+        xd = state.discrete_state
+        return xd.x if self._edge_state else xd
+
     def reset_default_values(self, **dynamic_parameters):
         x0 = npa.array(dynamic_parameters["initial_state"], dtype=self.dtype)
-        self.configure_discrete_state_default_value(default_value=x0)
+        self.configure_discrete_state_default_value(
+            default_value=self._state_from(x0), as_array=not self._edge_state
+        )
         self.configure_output_port_default_value(self.state_output_index, x0)
 
     def _reset(self, *inputs, **params):
@@ -1288,14 +1395,31 @@ class IntegratorDiscrete(LeafSystem):
             return inputs[self.reset_value_index]
         return npa.array(params["initial_state"], dtype=self.dtype)
 
-    def _apply_reset_and_limits(self, x_new, *inputs, **params):
+    def _reset_now(self, state, *inputs):
+        # Whether the reset acts at this sample: the trigger's level, or its
+        # chosen edge against the value it had at the previous update.
+        trigger = inputs[self.reset_trigger_index]
+        if not self._edge_state:
+            return trigger
+        trig = npa.asarray(trigger, dtype=bool)
+        prev = state.discrete_state.prev_trigger
+        if self.reset_edge == "rising":
+            return trig & ~prev
+        if self.reset_edge == "falling":
+            return ~trig & prev
+        return trig != prev
+
+    def _apply_reset_and_limits(self, x_new, state, *inputs, **params):
         # Reset and limits are applied to both the update and outputs
         # so that they respond to the discontinuities simultaneously.
 
         if self.enable_reset:
             # If the reset is high, then return the reset value
-            trigger = inputs[self.reset_trigger_index]
-            x_new = npa.where(trigger, self._reset(*inputs, **params), x_new)
+            x_new = npa.where(
+                self._reset_now(state, *inputs),
+                self._reset(*inputs, **params),
+                x_new,
+            )
 
         if self.enable_limits:
             lower_limit = params["lower_limit"] if self.has_lower_limit else -npa.inf
@@ -1304,31 +1428,47 @@ class IntegratorDiscrete(LeafSystem):
 
         return x_new
 
-    def _apply_hold(self, x, x_new, *inputs, **_params):
-        # Hold is only applied to the update, but not the output
-
+    def _held_input(self, *inputs):
+        # The input as integrated: zero while the hold trigger is high.
+        u = inputs[self.xdot_index]
         if self.enable_hold:
-            # If the reset is high, then return the reset value
-            trigger = inputs[self.hold_trigger_index]
-            x_new = npa.where(trigger, x, x_new)
+            u = npa.where(inputs[self.hold_trigger_index], npa.zeros_like(u), u)
+        return u
 
-        return x_new
+    def _integrated(self, x, *inputs, **params):
+        # The value of the integral at this sample, before reset and limits.
+        # Forward Euler reads the state; the implicit methods add the part of
+        # this step's input that has already been integrated.
+        if self.method == "forward_euler":
+            return x
+        weight = 1.0 if self.method == "backward_euler" else 0.5
+        return x + weight * params["gain"] * self.dt * self._held_input(*inputs)
 
     def _update(self, _time, state, *inputs, **params):
-        x = state.discrete_state
-        xdot = inputs[self.xdot_index]
-        x_new = x + self.dt * xdot
-        x_new = self._apply_hold(x, x_new, *inputs, **params)
-        x_new = self._apply_reset_and_limits(x_new, *inputs, **params)
-        return x_new.astype(x.dtype)
+        x = self._x(state)
+        y = self._integrated(x, *inputs, **params)
+        if self.method == "forward_euler":
+            x_new = x + params["gain"] * self.dt * inputs[self.xdot_index]
+            if self.enable_hold:
+                x_new = npa.where(inputs[self.hold_trigger_index], x, x_new)
+        elif self.method == "backward_euler":
+            x_new = y
+        else:  # trapezoidal: the other half of this step's input
+            x_new = y + 0.5 * params["gain"] * self.dt * self._held_input(*inputs)
+        x_new = self._apply_reset_and_limits(x_new, state, *inputs, **params)
+        x_new = x_new.astype(x.dtype)
+        if self._edge_state:
+            prev = npa.asarray(inputs[self.reset_trigger_index], dtype=bool)
+            return self.DiscreteStateType(x=x_new, prev_trigger=prev)
+        return x_new
 
     def _output(self, _time, state, *inputs, **params):
-        x = state.discrete_state
+        x = self._x(state)
         # To ensure that the discontinuities happen simultaneously with
         # the input signal, also apply the reset and limits to the outputs.
         # this makes the block feedthrough.
-        y = self._apply_reset_and_limits(x, *inputs, **params)
-        return y
+        y = self._integrated(x, *inputs, **params)
+        return self._apply_reset_and_limits(y, state, *inputs, **params)
 
     def check_types(
         self,
@@ -1337,12 +1477,38 @@ class IntegratorDiscrete(LeafSystem):
     ):
         u = self.eval_input(context)
         xd = context[self.system_id].discrete_state
+        if self._edge_state:
+            xd = xd.x
         check_state_type(
             self,
             inp_data=u,
             state_data=xd,
             error_collector=error_collector,
         )
+
+    def initialize_static_data(self, context):
+        """Set the initial state from the input port, if specified via config"""
+        if self.initial_state_index is not None:
+            try:
+                x0 = npa.array(
+                    self.eval_input(context, self.initial_state_index),
+                    dtype=self.dtype,
+                )
+                default_value = self._state_from(x0)
+                self._default_discrete_state = default_value
+                local_context = context[self.system_id].with_discrete_state(
+                    default_value
+                )
+                context = context.with_subcontext(self.system_id, local_context)
+            except UpstreamEvalError:
+                # The diagram has only been partially created; the port is
+                # read again when the root context is created.
+                logger.debug(
+                    "IntegratorDiscrete.initialize_static_data: "
+                    "UpstreamEvalError. Continuing without default value "
+                    "initialization."
+                )
+        return super().initialize_static_data(context)
 
 
 
