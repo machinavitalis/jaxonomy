@@ -1937,6 +1937,10 @@ class UnitDelay(LeafSystem):
     The first update is at `t0`, so the output is `initial_state` on
     `[0, dt)`, `u(0)` on `[dt, 2dt)`, `u(dt)` on `[2dt, 3dt)`, and so on.
 
+    The state has the shape of `initial_state`.  A scalar input is broadcast
+    to a vector `initial_state`; a vector input with a scalar `initial_state`
+    is a shape mismatch.
+
     Input ports:
         (0) The input signal.
 
@@ -2007,6 +2011,9 @@ class UnitDelay(LeafSystem):
         # every step, regardless of upstream promotion.
         if self._dtype is not None:
             u = npa.asarray(u).astype(self._dtype)
+        # A scalar input fills a vector state.
+        if npa.ndim(u) == 0 and npa.ndim(_state.discrete_state) > 0:
+            u = npa.broadcast_to(u, npa.shape(_state.discrete_state))
         return u
 
     def _output(self, _time, state, **parameters):
@@ -2019,6 +2026,9 @@ class UnitDelay(LeafSystem):
     ):
         inp_data = self.eval_input(context)
         xd = context[self.system_id].discrete_state
+        if npa.ndim(inp_data) == 0 and npa.ndim(xd) > 0:
+            # Same reading as ``_update``: a scalar input fills the state.
+            inp_data = npa.broadcast_to(npa.asarray(inp_data), npa.shape(xd))
         check_state_type(
             self,
             inp_data=inp_data,

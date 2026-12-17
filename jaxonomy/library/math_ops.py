@@ -515,11 +515,19 @@ class MatrixTransposition(FeedthroughBlock):
         super().__init__(npa.transpose, *args, **kwargs)
 
 
+def _stacked(inputs):
+    """Stack the inputs on a new first axis, a scalar broadcast to a vector."""
+    return npa.stack(npa.broadcast_arrays(*[npa.asarray(u) for u in inputs]))
+
+
 class MinMax(ReduceBlock):
     """Return the extremum of the input signals.
 
     With one input (`n_in=1`) the output is the scalar minimum or maximum over
-    the elements of that signal.
+    the elements of that signal.  With several, it is the extremum over all
+    elements of all of them; inputs of different shapes are broadcast against
+    each other first (a scalar against a vector counts as a vector of that
+    scalar).
 
     Input ports:
         (0..n_in-1) The input signals.
@@ -569,16 +577,16 @@ class MinMax(ReduceBlock):
         self._guard = guard_lookup[operator]
 
     def _min(self, inputs):
-        return npa.min(npa.array(inputs))
+        return npa.min(_stacked(inputs))
 
     def _max(self, inputs):
-        return npa.max(npa.array(inputs))
+        return npa.max(_stacked(inputs))
 
     def _min_guard(self, _time, _state, *inputs, **_params):
-        return npa.argmin(npa.array(inputs)).astype(float)
+        return npa.argmin(_stacked(inputs)).astype(float)
 
     def _max_guard(self, _time, _state, *inputs, **_params):
-        return npa.argmax(npa.array(inputs)).astype(float)
+        return npa.argmax(_stacked(inputs)).astype(float)
 
     def initialize_static_data(self, context):
         # Add a zero-crossing event so ODE solvers can't try to integrate
@@ -743,7 +751,7 @@ class Product(ReduceBlock):
             )
 
             def _func(inputs):
-                ain = npa.array(inputs)
+                ain = _stacked(inputs)
                 num = npa.take(ain, num_indices, axis=0)
                 den = npa.take(ain, den_indices, axis=0)
                 return npa.prod(num, axis=0) / npa.prod(den, axis=0)
@@ -751,7 +759,7 @@ class Product(ReduceBlock):
         else:
 
             def _func(inputs):
-                return npa.prod(npa.array(inputs), axis=0)
+                return npa.prod(_stacked(inputs), axis=0)
 
         self.replace_op(_func)
 
