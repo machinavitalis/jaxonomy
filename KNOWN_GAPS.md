@@ -447,7 +447,11 @@ Each entry has the same shape:
 - **What works, chart form** (`StateMachine.from_chart`,
   `docs/state_charts.md`): regions active together and updated in a
   stated order, states inside states with memory of the last child,
-  junctions with a bounded loop, local and output events, a wake on an
+  junctions with a bounded loop whose traced size does not follow its
+  paths or its bound, local and output events, events that run the
+  chart again at once (`"broadcast": true`), actions on an event (`on`),
+  the updates and seconds a state has been active, inner transitions to
+  a state's own edge or its holder's, a wake on an
   edge of an input (sampled or located in time), at every major step,
   or on its guards, an update at the start time, several transitions per
   update, declared data (integer types
@@ -469,13 +473,19 @@ Each entry has the same shape:
   `simulate_distributed` and the optimization runners) only once the
   run ends. In the chart form: `"wake": "step"` updates at the run's
   major steps, not at each of the ODE solver's own accepted steps, so its
-  result depends on the step sequence; a sent event is a flag for the rest of the update, it does not
-  run the receiving states at once; no transition between two regions
+  result depends on the step sequence; a broadcast event is not sent
+  from an exit or a transition action, runs no `during` action, and
+  nests to `broadcast_depth` (default 2) with one copy of the chart's
+  test traced per send and depth; a junction loop's bound is in the
+  document, not an input, and a search that backs up more than
+  `4 * junction_visits * junctions + 4` moves is held; a loop of more
+  than 8 moves runs its full count when the run is differentiated; no
+  `on` action in a chart woken by its guards; history remembers the
+  last child only; no transition between two regions
   of one parallel state; no fixed-point, enumerated or structured data,
   and integer arithmetic saturates or wraps on assignment, not at each
   operation; every guard and action is evaluated in every update with
-  the ones not taken masked out, so a junction loop is traced once per
-  allowed visit; no coverage recording, `check_structure` or
+  the ones not taken masked out; no coverage recording, `check_structure` or
   `exit_transitions`; `StateMachineBuilder` builds flat machines only;
   no chart was checked against an independent implementation. No
   messages between machines in either form (they communicate through

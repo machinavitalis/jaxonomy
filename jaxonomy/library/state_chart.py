@@ -14,7 +14,10 @@ Design, in short:
   boolean, every write is ``where(mask, new, old)``. Guards and actions
   therefore run in execution order, each seeing the writes before it, and the
   update stays one pure function of (state, inputs) that ``jit``, ``vmap`` and
-  ``grad`` take as they take any block's update.
+  ``grad`` take as they take any block's update. Two things are not
+  unrolled: the passes of an update that takes several transitions, and
+  the search through junctions that loop with too many paths to walk, which
+  runs as a loop of moves (:meth:`ChartProgram._loop_flow`).
 * **Guards and actions are read through a grammar**, never run as source:
   the text is parsed with ``ast``, checked, and compiled to closures, for the
   permissive and the strict loader alike (DEC-035's rule, with a wider
@@ -64,6 +67,20 @@ DEFAULT_GUARD_PASSES = 1000
 
 ACTIVE_FIELD = "chart_active"
 LAST_FIELD = "chart_last"
+UPDATES_FIELD = "chart_updates_in"
+ENTERED_FIELD = "chart_entered_at"
+FAULT_FIELD = "chart_fault"
+
+# A search through looping junctions is walked path by path while its paths
+# come to a junction this often at most, and run as a loop of moves beyond.
+_WALKED_VISITS = 32
+
+# ``chart_fault`` values.
+FAULT_BROADCAST_DEPTH = 1
+
+# Most sends of a broadcast event nested in the handling of another, unless
+# the document states another bound.
+DEFAULT_BROADCAST_DEPTH = 2
 RESERVED_PREFIXES = ("chart_", "unsettled_")
 
 _MAX_SOURCE_LENGTH = 4000
@@ -146,8 +163,9 @@ CHART_FUNCTIONS: dict[str, tuple[Callable, int, int]] = {
     "any": (_lib("any"), 1, 1),
 }
 
-# ``active(State)`` in an expression and ``send(event)`` as a statement.
-_SPECIAL_CALLS = ("active", "send")
+# ``active(State)``, ``updates_in(State)`` and ``seconds_in(State)`` in an
+# expression, and ``send(event)`` as a statement.
+_SPECIAL_CALLS = ("active", "send", "updates_in", "seconds_in")
 
 _BINARY = {
     ast.Add: operator.add,
@@ -171,7 +189,9 @@ _COMPARE = {
 class _Run:
     """What one traced update threads through the chart."""
 
-    __slots__ = ("env", "act", "last")
+    __slots__ = (
+        "env", "act", "last", "ticks", "since", "time", "fault", "bound", "depth",
+    )
 
 
 def _event_key(name: str) -> str:
@@ -236,11 +256,15 @@ class _Compiler:
     """Checks parsed guards and actions and compiles them to closures over a
     :class:`_Run`."""
 
-    def __init__(self, inputs, data, events, states):
+    def __init__(self, inputs, data, events, states, broadcast=None):
         self.inputs = set(inputs)
         self.data = data  # name -> _Datum
         self.events = set(events)  # the events an action may send
         self.states = states  # name -> index, the states ``active`` may name
+        # event name -> ``broadcast(rt, mask)``, for the events that run the
+        # chart again when they are sent
+        self.broadcast = broadcast or {}
+        self.timed: dict[int, int] = {}  # state index -> its slot in the timers
 
     # -- expressions --------------------------------------------------------
 
@@ -357,12 +381,33 @@ class _Compiler:
                 raise ChartError(f"active({state}): the chart has no state {state!r}")
             index = self.states[state]
             return lambda rt: rt.act[index]
+        if name in ("updates_in", "seconds_in"):
+            if len(node.args) != 1 or not isinstance(node.args[0], ast.Name):
+                raise ChartError(f"{name}() takes one state name")
+            state = node.args[0].id
+            if state not in self.states:
+                raise ChartError(f"{name}({state}): the chart has no state {state!r}")
+            index = self.states[state]
+            slot = self.timed.setdefault(index, len(self.timed))
+            if name == "updates_in":
+                return lambda rt: npa.where(rt.act[index], _wide(rt.ticks[slot]), 0)
+
+            def seconds_in(rt):
+                if rt.time is None:
+                    raise ChartError(
+                        f"seconds_in({state}) needs the time of the update, and "
+                        "this update was given none"
+                    )
+                return npa.where(rt.act[index], rt.time - rt.since[slot], 0.0)
+
+            return seconds_in
         if name == "send":
             raise ChartError("send() is a statement of an action, not a value")
         if name not in CHART_FUNCTIONS:
             raise ChartError(
                 f"{name!r} is not a function a guard or action can call "
-                f"(those are {', '.join(sorted(CHART_FUNCTIONS))}, and active)"
+                f"(those are {', '.join(sorted(CHART_FUNCTIONS))}, and active, "
+                "updates_in, seconds_in)"
             )
         fn, fewest, most = CHART_FUNCTIONS[name]
         if not fewest <= len(node.args) <= most:
@@ -390,13 +435,22 @@ class _Compiler:
 
         return guard
 
-    def action(self, source: Any, where: str) -> list[Callable]:
-        """The statements of one action, each ``run(rt, mask)``."""
+    def action(self, source: Any, where: str, broadcast: bool = True) -> list[Callable]:
+        """The statements of one action, each ``run(rt, mask)``. With
+        ``broadcast`` false the action may not send a broadcast event."""
         tree = _parse(source, "exec", where)
         steps = []
         for statement in tree.body:
             try:
-                steps.append(self._statement(statement, f"{where} {source!r}"))
+                step = self._statement(statement, f"{where} {source!r}")
+                if getattr(step, "sends", False) and not broadcast:
+                    raise ChartError(
+                        "a broadcast event is sent from an entry, during or on "
+                        "action or a condition action; in an exit or transition "
+                        "action the chart is between two configurations and has "
+                        "none to run for the event"
+                    )
+                steps.append(step)
             except ChartError as error:
                 raise ChartError(f"{where} {source!r}: {error}") from None
         return steps
@@ -415,6 +469,14 @@ class _Compiler:
                 if event not in self.events:
                     raise ChartError(f"send({event}): the chart has no event {event!r}")
                 key = _event_key(event)
+                if event in self.broadcast:
+                    run_chart = self.broadcast[event]
+
+                    def broadcast(rt, mask):
+                        run_chart(rt, mask)
+
+                    broadcast.sends = True
+                    return broadcast
 
                 def send(rt, mask):
                     rt.env[key] = npa.logical_or(rt.env[key], mask)
@@ -518,6 +580,7 @@ class _State:
         self.entry: list[Callable] = []
         self.during: list[Callable] = []
         self.exit: list[Callable] = []
+        self.on: list[tuple[str, list[Callable]]] = []  # (event key, steps)
         self.has_during = False
 
 
@@ -532,6 +595,7 @@ class _Segment:
         self.condition_actions: list[Callable] = []
         self.actions: list[Callable] = []
         self.where = ""
+        self.order = 0  # its place in the document
 
 
 def _fields(obj, where, allowed, required=()):
@@ -579,6 +643,7 @@ class ChartProgram:
                 "version", "inputs", "data", "events", "triggers", "wake",
                 "at_start", "transitions_per_update", "junction_visits",
                 "decomposition", "states", "transitions", "active_state_outputs",
+                "broadcast_depth", "bound_output",
             ),
             required=("version", "states"),
         )
@@ -588,6 +653,9 @@ class ChartProgram:
                 f"{CHART_VERSION})"
             )
         self._names: dict[str, str] = {}
+        # What the compiler accepted and set aside, for whoever wrote the
+        # document.
+        self.notes: list[str] = []
 
         self.inputs = [self._name(n, "input") for n in _list(doc.get("inputs"), "inputs")]
         self._read_data(doc)
@@ -596,20 +664,28 @@ class ChartProgram:
         self._read_states(doc)
         self._read_active_outputs(doc)
 
+        self.bound_output = None
+        if doc.get("bound_output") is not None:
+            self.bound_output = self._name(doc["bound_output"], "bound output")
+
         compiler = _Compiler(
             self.inputs,
             self.data,
             self.local_events + self.output_events,
             {s.name: s.index for s in self.states[1:] if not s.junction},
+            {name: self._broadcaster(name) for name in self.broadcast_events},
         )
         self._compile_states(doc, compiler)
         self._read_transitions(doc, compiler)
         self._check_paths()
+        self.timed = dict(compiler.timed)  # state index -> timer slot
+        self._loops: dict[int, Any] = {}
 
         self.outputs = (
             [d.name for d in self.data.values() if d.scope == "output"]
             + self.output_events
             + [o["name"] for o in self.active_outputs]
+            + ([self.bound_output] if self.bound_output else [])
         )
 
     # -- reading ------------------------------------------------------------
@@ -663,15 +739,23 @@ class ChartProgram:
 
     def _read_events(self, doc):
         self.local_events, self.output_events, self.event_form = [], [], {}
+        self.broadcast_events = []
         for item in _list(doc.get("events"), "events"):
             where = f"event {item.get('name')!r}" if isinstance(item, dict) else "events"
-            _fields(item, where, ("name", "scope", "form"), ("name",))
+            _fields(item, where, ("name", "scope", "form", "broadcast"), ("name",))
             name = self._name(item["name"], "event")
             scope = _choice(item.get("scope"), f"{where}, scope", ("local", "output"), "local")
+            broadcast = item.get("broadcast", False)
+            if type(broadcast) is not bool:
+                raise ChartError(f"{where}: broadcast is true or false")
+            if broadcast and scope != "local":
+                raise ChartError(f"{where}: broadcast is for a local event")
             if scope == "local":
                 if item.get("form") is not None:
                     raise ChartError(f"{where}: form is for an output event")
                 self.local_events.append(name)
+                if broadcast:
+                    self.broadcast_events.append(name)
             else:
                 self.output_events.append(name)
                 self.event_form[name] = _choice(
@@ -688,6 +772,13 @@ class ChartProgram:
                 item.get("edge"), f"{where}, edge", ("rising", "falling", "either"), "rising"
             )
             self.triggers.append((name, item["input"], edge))
+        depth = doc.get("broadcast_depth")
+        if depth is not None and not self.broadcast_events:
+            raise ChartError("broadcast_depth: the chart has no broadcast event")
+        depth = DEFAULT_BROADCAST_DEPTH if depth is None else depth
+        if type(depth) is not int or depth < 1:
+            raise ChartError("broadcast_depth: must be a whole number, 1 or more")
+        self.broadcast_depth = depth
 
     def _read_wake(self, doc):
         discrete = self.time_mode == "discrete"
@@ -732,7 +823,8 @@ class ChartProgram:
             where = f"state {item.get('name')!r}" if isinstance(item, dict) else "states"
             _fields(
                 item, where,
-                ("name", "parent", "kind", "decomposition", "history", "entry", "during", "exit"),
+                ("name", "parent", "kind", "decomposition", "history", "entry", "during",
+                 "exit", "on"),
                 ("name",),
             )
             name = self._name(item["name"], "state")
@@ -742,7 +834,8 @@ class ChartProgram:
                 == "junction"
             )
             if state.junction and any(
-                item.get(k) for k in ("decomposition", "history", "entry", "during", "exit")
+                item.get(k)
+                for k in ("decomposition", "history", "entry", "during", "exit", "on")
             ):
                 raise ChartError(f"{where}: a junction has no actions, history or decomposition")
             state.parallel = (
@@ -782,24 +875,42 @@ class ChartProgram:
             raise ChartError("states: the chart has no state")
 
     def _compile_states(self, doc, compiler):
+        flags = set(self.local_events) | {name for name, _, _ in self.triggers}
         for item, state in zip(_list(doc.get("states"), "states"), self.states[1:]):
             for kind in ("entry", "during", "exit"):
                 steps = []
                 for text in _list(item.get(kind), f"state {state.name!r}, {kind}"):
-                    steps += compiler.action(text, f"state {state.name!r}, {kind} action")
+                    steps += compiler.action(
+                        text, f"state {state.name!r}, {kind} action", kind != "exit"
+                    )
                 setattr(state, kind, steps)
+            for k, entry in enumerate(_list(item.get("on"), f"state {state.name!r}, on")):
+                where = f"state {state.name!r}, on {k}"
+                _fields(entry, where, ("event", "actions"), ("event", "actions"))
+                if entry["event"] not in flags:
+                    raise ChartError(
+                        f"{where}: {entry['event']!r} is not a trigger or a local "
+                        "event of the chart"
+                    )
+                steps = []
+                for text in _list(entry["actions"], f"{where}, actions"):
+                    steps += compiler.action(
+                        text, f"state {state.name!r}, on {entry['event']} action"
+                    )
+                state.on.append((_event_key(entry["event"]), steps))
             state.has_during = bool(state.during)
-            if state.has_during and self.wake == "guard":
+            if (state.has_during or state.on) and self.wake == "guard":
+                kind = "during" if state.has_during else "on"
                 raise ChartError(
                     f"state {state.name!r}: a chart woken by its guards has no "
-                    "update between transitions, so no during action can run"
+                    f"update between transitions, so no {kind} action can run"
                 )
 
     def _read_active_outputs(self, doc):
         self.active_outputs = []
         for item in _list(doc.get("active_state_outputs"), "active_state_outputs"):
             where = "active_state_outputs"
-            _fields(item, where, ("name", "of", "numbers", "inactive"), ("name", "numbers"))
+            _fields(item, where, ("name", "of", "numbers", "inactive"), ("name",))
             name = self._name(item["name"], "active state output")
             of = item.get("of")
             if of is not None and (of not in self.index or self.states[self.index[of]].junction):
@@ -810,8 +921,11 @@ class ChartProgram:
                     f"{where} {name!r}: the output numbers the children of an "
                     "exclusive state (or of an exclusive chart)"
                 )
-            numbers = item["numbers"]
             children = [self.states[c].name for c in owner.children]
+            numbers = item.get("numbers")
+            if numbers is None:
+                # the engine's numbering: the children in document order, from 1
+                numbers = {child: k for k, child in enumerate(children, start=1)}
             if not isinstance(numbers, dict) or sorted(numbers) != sorted(children):
                 raise ChartError(
                     f"{where} {name!r}: numbers must give one number to each of "
@@ -864,6 +978,7 @@ class ChartProgram:
                     raise ChartError(f"{where}: its source {item.get('source')!r} is not a state")
                 seg.source = self.index[item["source"]]
                 seg.inner = bool(item.get("inner", False))
+                seg.order = k
                 seg.where = f"transition {item['source']} -> {item['dest']}"
                 if seg.inner and self.states[seg.source].junction:
                     raise ChartError(f"{seg.where}: a junction has no inner transition")
@@ -882,7 +997,7 @@ class ChartProgram:
             for text in _list(item.get("condition_actions"), f"{seg.where}, condition_actions"):
                 seg.condition_actions += compiler.action(text, f"{seg.where}, condition action")
             for text in _list(item.get("actions"), f"{seg.where}, actions"):
-                seg.actions += compiler.action(text, f"{seg.where}, action")
+                seg.actions += compiler.action(text, f"{seg.where}, action", False)
 
         for state in self.states:
             if state.junction:
@@ -893,10 +1008,15 @@ class ChartProgram:
                     "exclusive state names the child it enters with "
                     '{"default": true, "parent": ..., "dest": ...}'
                 )
-            if self.defaults[state.index] and (state.parallel or not state.children):
+            if self.defaults[state.index] and not state.children:
                 raise ChartError(
                     f"{state.name or 'the chart'} has a default transition and no "
                     "exclusive children to choose from"
+                )
+            if self.defaults[state.index] and state.parallel:
+                self.notes.append(
+                    f"{state.name or 'the chart'} is parallel, so all its children "
+                    "are entered and its default transition is never taken"
                 )
 
     # -- structure ----------------------------------------------------------
@@ -923,54 +1043,150 @@ class ChartProgram:
                 return scope, self._chain(scope, source)[0]
         raise ChartError("no state holds both ends of a transition")
 
+    def _within(self, origin: int, dest: int) -> bool:
+        return dest == origin or self._chain(origin, dest) is not None
+
+    def _reach(self, first) -> list:
+        """The states a path that starts with ``first`` can end at, whatever
+        its guards."""
+        dests, seen, todo = [], set(), [first]
+        while todo:
+            seg = todo.pop(0)
+            if not self.states[seg.dest].junction:
+                if seg.dest not in dests:
+                    dests.append(seg.dest)
+            elif seg.dest not in seen:
+                seen.add(seg.dest)
+                todo.extend(self.outer[seg.dest])
+        return dests
+
+    def _has_loop(self, segments) -> bool:
+        """Whether the junctions ``segments`` lead to close a loop."""
+        done, walk = set(), []
+        for start in segments:
+            if not self.states[start.dest].junction or start.dest in done:
+                continue
+            walk.append((start.dest, iter(self.outer[start.dest])))
+            on_walk = {start.dest}
+            while walk:
+                junction, exits = walk[-1]
+                for seg in exits:
+                    if not self.states[seg.dest].junction or seg.dest in done:
+                        continue
+                    if seg.dest in on_walk:
+                        return True
+                    on_walk.add(seg.dest)
+                    walk.append((seg.dest, iter(self.outer[seg.dest])))
+                    break
+                else:
+                    walk.pop()
+                    on_walk.discard(junction)
+                    done.add(junction)
+        return False
+
+    def _junctions(self, segments) -> list:
+        """The junctions with an exit that ``segments`` lead to."""
+        found, todo = [], list(segments)
+        while todo:
+            dest = todo.pop(0).dest
+            if self.states[dest].junction and self.outer[dest] and dest not in found:
+                found.append(dest)
+                todo.extend(self.outer[dest])
+        return found
+
+    def _many_paths(self, segments) -> bool:
+        """Whether the paths from ``segments`` are too many to walk one by
+        one: whether, over all of them, a junction is come to more often than
+        one path may (``junction_visits`` for each junction), or more than
+        ``_WALKED_VISITS`` times."""
+        room = [min(self.junction_visits * len(self._junctions(segments)), _WALKED_VISITS)]
+
+        def walk(segs, visits):
+            for seg in segs:
+                dest = seg.dest
+                if not (self.states[dest].junction and self.outer[dest]):
+                    continue
+                count = visits.get(dest, 0)
+                if count >= self.junction_visits:
+                    continue
+                room[0] -= 1
+                if room[0] < 0 or walk(self.outer[dest], {**visits, dest: count + 1}):
+                    return True
+            return False
+
+        return walk(segments, {})
+
     def _check_paths(self):
         """Every path through the junctions ends where its first segment can
-        lead; a loop needs a stated bound."""
-        cyclic = [False]
-
-        def walk(first, seg, visits):
-            dest = self.states[seg.dest]
-            if dest.junction:
-                count = visits.get(seg.dest, 0)
-                if count:
-                    cyclic[0] = True
-                if count >= self.junction_visits:
-                    return
-                for nxt in self.outer[seg.dest]:
-                    walk(first, nxt, {**visits, seg.dest: count + 1})
-                return
-            if first.source is None:
-                if self._chain(first.parent, seg.dest) is None:
-                    raise ChartError(
-                        f"{first.where}: it ends at {dest.name!r}, outside the "
-                        "state it belongs to"
-                    )
-            elif first.inner:
-                if self._chain(first.source, seg.dest) is None:
-                    raise ChartError(
-                        f"{first.where}: an inner transition ends inside its "
-                        f"source, and {dest.name!r} is not"
-                    )
-            else:
-                scope, _ = self._scope(first.source, seg.dest)
-                if self.states[scope].parallel:
-                    raise ChartError(
-                        f"{first.where}: it leaves one region of "
-                        f"{self.states[scope].name or 'the chart'} for another; "
-                        "regions that are active together talk through data "
-                        "and events"
-                    )
-
+        lead; a loop needs a stated bound. An inner transition that ends at a
+        state holding its source is filed with the source's outer ones: it
+        leaves the source, and not the holder."""
+        cyclic = False
         for state in self.states:
             if state.junction:
                 continue
-            for seg in self.outer[state.index] + self.inner[state.index] + self.defaults[state.index]:
-                walk(seg, seg, {})
-        if cyclic[0] and not self._visits_stated:
+            index = state.index
+            for first in self.defaults[index]:
+                for dest in self._reach(first):
+                    if self._chain(first.parent, dest) is None:
+                        raise ChartError(
+                            f"{first.where}: it ends at {self.states[dest].name!r}, "
+                            "outside the state it belongs to"
+                        )
+            for first in self.outer[index]:
+                for dest in self._reach(first):
+                    scope, _ = self._scope(index, dest)
+                    if self.states[scope].parallel:
+                        raise ChartError(
+                            f"{first.where}: it leaves one region of "
+                            f"{self.states[scope].name or 'the chart'} for another; "
+                            "regions that are active together talk through data "
+                            "and events"
+                        )
+            kept = []
+            for first in self.inner[index]:
+                dests = self._reach(first)
+                inside = [self._within(index, dest) for dest in dests]
+                holder = [self._chain(dest, index) is not None for dest in dests]
+                for dest, a, b in zip(dests, inside, holder):
+                    if not (a or b):
+                        raise ChartError(
+                            f"{first.where}: an inner transition ends at its "
+                            "source, inside it, or at a state that holds it, and "
+                            f"{self.states[dest].name!r} is none of these"
+                        )
+                if all(inside):
+                    kept.append(first)
+                elif all(holder):
+                    self.outer[index].append(first)
+                else:
+                    raise ChartError(
+                        f"{first.where}: its paths end both inside its source and "
+                        "at a state that holds it; write two transitions"
+                    )
+            self.inner[index] = kept
+            self.outer[index].sort(key=lambda seg: seg.order)
+            for segments in (self.outer[index], self.inner[index], self.defaults[index]):
+                cyclic = cyclic or self._has_loop(segments)
+        if cyclic and not self._visits_stated:
             raise ChartError(
                 "junction_visits: the transitions loop through a junction; state "
                 "how many times one path may visit a junction"
             )
+
+    def _plan(self, first, origin: int, dest: int):
+        """How a path from ``origin`` that starts with ``first`` and ends at
+        ``dest`` is taken: the state that stays active around it, the states
+        left, the states entered below it, and whether all the children of
+        the first are entered anew."""
+        if first.source is None:
+            return first.parent, (), self._chain(first.parent, dest), False
+        if first.inner:
+            top = origin if self._within(origin, dest) else dest
+            exits = tuple(reversed(self.states[top].children))
+            return top, exits, self._chain(top, dest) or (), True
+        top, below = self._scope(origin, dest)
+        return top, (below,), self._chain(top, dest), False
 
     # -- state --------------------------------------------------------------
 
@@ -981,8 +1197,15 @@ class ChartProgram:
             fields[name] = np.asarray(False)
         for out in self.active_outputs:
             fields[out["name"]] = np.asarray(out["inactive"], dtype=np.int32)
+        if self.bound_output:
+            fields[self.bound_output] = np.asarray(False)
         fields[ACTIVE_FIELD] = np.zeros(len(self.states), dtype=bool)
         fields[LAST_FIELD] = np.full(len(self.states), -1, dtype=np.int32)
+        if self.timed:
+            fields[UPDATES_FIELD] = np.zeros(len(self.timed), dtype=np.int32)
+            fields[ENTERED_FIELD] = np.zeros(len(self.timed), dtype=np.float64)
+        if self.broadcast_events:
+            fields[FAULT_FIELD] = np.asarray(0, dtype=np.int32)
         return fields
 
     @property
@@ -998,11 +1221,15 @@ class ChartProgram:
 
     # -- one update ---------------------------------------------------------
 
-    def update(self, fields: dict, inputs: dict, woke: dict = None, run=True, passes=None):
+    def update(
+        self, fields: dict, inputs: dict, woke: dict = None, run=True, passes=None,
+        time=None,
+    ):
         """The fields after one update.
 
         ``woke`` gives the triggers that woke the chart (name -> bool) and
         ``run`` whether it woke at all; with ``run`` false nothing changes.
+        ``time`` is the time of the update, which ``seconds_in`` reads.
         Returns the new fields and whether a transition was taken in the
         first pass.
         """
@@ -1019,35 +1246,39 @@ class ChartProgram:
             rt.env[_event_key(name)] = npa.logical_and(run, npa.asarray(flag, dtype=bool))
         rt.act = npa.asarray(fields[ACTIVE_FIELD])
         rt.last = npa.asarray(fields[LAST_FIELD])
+        if self.timed:
+            rt.ticks = npa.asarray(fields[UPDATES_FIELD])
+            rt.since = npa.asarray(fields[ENTERED_FIELD])
+        else:
+            rt.ticks = npa.zeros(0, dtype=np.int32)
+            rt.since = npa.zeros(0, dtype=np.float64)
+        rt.time = None if time is None else npa.asarray(time, dtype=np.float64)
+        rt.fault = npa.asarray(0, dtype=np.int32)
+        rt.bound = false
+        rt.depth = 0
 
         entered = rt.act[0]
-        self._enter(rt, 0, npa.logical_and(run, npa.logical_not(entered)), ())
         was_running = npa.logical_and(run, entered)
+        if self.timed:
+            # one more update for each timed state that was already active
+            timed = np.array(sorted(self.timed, key=self.timed.get))
+            counted = npa.logical_and(was_running, npa.take(rt.act, timed))
+            top = np.iinfo(np.int32).max - 1
+            rt.ticks = npa.where(counted, npa.minimum(rt.ticks, top) + 1, rt.ticks)
+        self._enter(rt, 0, npa.logical_and(run, npa.logical_not(entered)), ())
         test = run if self.at_start == "enter_and_test" else was_running
-        first = self._step(rt, 0, test, was_running)
+        first = self._step(rt, 0, test, was_running, was_running)
 
         passes = self.passes if passes is None else passes
         if passes > 1:
-            keys = list(rt.env)
 
-            def again(carry):
-                values, act, last, took, n = carry
-                rt.env, rt.act, rt.last = dict(zip(keys, values)), act, last
-                took = self._step(rt, 0, took, false)
-                return tuple(rt.env[k] for k in keys), rt.act, rt.last, took, n + 1
+            def again(extra):
+                return (npa.asarray(self._step(rt, 0, extra[0], false, false), dtype=bool),)
 
-            carry = (
-                tuple(npa.asarray(rt.env[k]) for k in keys),
-                rt.act, rt.last, npa.asarray(first, dtype=bool), npa.asarray(1),
+            self._repeat(
+                rt, passes - 1, again, (npa.asarray(first, dtype=bool),),
+                lambda extra: extra[0],
             )
-            if _event._SEVER_DISCRETE_COTANGENTS[0] or passes <= 8:
-                carry = npa.fori_loop(1, passes, lambda _, c: again(c), carry)
-            else:
-                carry = npa.while_loop(
-                    lambda c: npa.logical_and(c[3], c[4] < passes), again, carry
-                )
-            values, rt.act, rt.last, _, _ = carry
-            rt.env = dict(zip(keys, values))
 
         new = dict(fields)
         for name in self.data:
@@ -1063,14 +1294,54 @@ class ChartProgram:
             for child, value in out["numbers"]:
                 number = npa.where(rt.act[child], npa.asarray(value, dtype=np.int32), number)
             new[out["name"]] = npa.where(run, number, npa.asarray(fields[out["name"]]))
+        if self.bound_output:
+            old = npa.asarray(fields[self.bound_output])
+            new[self.bound_output] = npa.where(run, rt.bound, old)
         new[ACTIVE_FIELD] = rt.act
         new[LAST_FIELD] = rt.last
+        if self.timed:
+            new[UPDATES_FIELD] = rt.ticks
+            new[ENTERED_FIELD] = rt.since
+        if self.broadcast_events:
+            old = npa.asarray(fields[FAULT_FIELD])
+            new[FAULT_FIELD] = npa.where(old > 0, old, rt.fault)
         return new, first
 
-    def can_fire(self, fields: dict, inputs: dict):
+    def can_fire(self, fields: dict, inputs: dict, time=None):
         """Whether an update now would enter the chart or take a transition."""
-        _, first = self.update(fields, inputs, passes=1)
+        _, first = self.update(fields, inputs, passes=1, time=time)
         return npa.logical_or(first, npa.logical_not(npa.asarray(fields[ACTIVE_FIELD])[0]))
+
+    def _repeat(self, rt, count: int, body, extra, live):
+        """Run ``body(extra) -> extra`` ``count`` times as a loop of the
+        backend, the run threaded through it; where the loop need not be
+        differentiated it stops once ``live(extra)`` is false."""
+        keys = list(rt.env)
+
+        def pack(extra, n):
+            return (
+                tuple(npa.asarray(rt.env[k]) for k in keys),
+                rt.act, rt.last, rt.ticks, rt.since, rt.fault, rt.bound,
+                tuple(extra), n,
+            )
+
+        def unpack(carry):
+            values, rt.act, rt.last, rt.ticks, rt.since, rt.fault, rt.bound, extra, n = carry
+            rt.env = dict(zip(keys, values))
+            return extra, n
+
+        def step(carry):
+            extra, n = unpack(carry)
+            return pack(body(extra), n + 1)
+
+        carry = pack(tuple(npa.asarray(e) for e in extra), npa.asarray(0))
+        if _event._SEVER_DISCRETE_COTANGENTS[0] or count <= 8:
+            carry = npa.fori_loop(0, count, lambda _, c: step(c), carry)
+        else:
+            carry = npa.while_loop(
+                lambda c: npa.logical_and(live(c[7]), c[8] < count), step, carry
+            )
+        return unpack(carry)[0]
 
     def _run_steps(self, rt, steps, mask):
         for step in steps:
@@ -1080,55 +1351,138 @@ class ChartProgram:
         here = np.arange(len(self.states)) == index
         rt.act = npa.where(npa.logical_and(mask, here), value, rt.act)
 
-    def _step(self, rt, index: int, mask, during):
+    def _still(self, rt, index: int, mask):
+        """``mask`` where state ``index`` is still active: a broadcast event
+        sent by the action just run may have left it."""
+        if not self.broadcast_events:
+            return mask
+        return npa.logical_and(mask, rt.act[index])
+
+    def _still_empty(self, rt, index: int, mask):
+        """``mask`` where state ``index`` is still active with no child
+        entered, as a default transition and an entry expect."""
+        if not self.broadcast_events:
+            return mask
+        mask = npa.logical_and(mask, rt.act[index])
+        for child in self.states[index].children:
+            mask = npa.logical_and(mask, npa.logical_not(rt.act[child]))
+        return mask
+
+    def _broadcaster(self, name: str):
+        return lambda rt, mask: self._broadcast(rt, name, mask)
+
+    def _broadcast(self, rt, name: str, mask):
+        """Run the chart for the event ``name`` where ``mask`` holds: its
+        transitions and on actions are tested from the top with this event
+        alone set, before the sending action goes on."""
+        if rt.depth >= self.broadcast_depth:
+            beyond = npa.logical_and(mask, rt.fault == 0)
+            rt.fault = npa.where(
+                beyond, npa.asarray(FAULT_BROADCAST_DEPTH, dtype=np.int32), rt.fault
+            )
+            return
+        false = npa.asarray(False)
+        flags = [_event_key(n) for n in self.local_events]
+        flags += [_event_key(n) for n, _, _ in self.triggers]
+        saved = {key: rt.env[key] for key in flags}
+        for key in flags:
+            rt.env[key] = false
+        sent = _event_key(name)
+        rt.env[sent] = npa.asarray(mask, dtype=bool)
+        rt.depth += 1
+        try:
+            self._step(rt, 0, mask, false, mask)
+        finally:
+            rt.depth -= 1
+        for key in flags:
+            # the event is over; flags raised while it was handled stay up
+            rt.env[key] = saved[key] if key == sent else npa.logical_or(saved[key], rt.env[key])
+
+    def _step(self, rt, index: int, mask, during, on):
         """Test state ``index`` where ``mask`` holds; returns where a
-        transition was taken from it or from a state inside it."""
+        transition was taken from it or from a state inside it. During
+        actions run where ``during`` holds and on actions where ``on`` does."""
         state = self.states[index]
         mask = npa.logical_and(mask, rt.act[index])
-        _, took = self._flow(rt, index, self.outer[index], mask, (), {})
-        rest = npa.logical_and(mask, npa.logical_not(took))
+        _, took = self._search(rt, index, self.outer[index], mask)
+        rest = self._still(rt, index, npa.logical_and(mask, npa.logical_not(took)))
         if state.has_during:
             self._run_steps(rt, state.during, npa.logical_and(rest, during))
+            rest = self._still(rt, index, rest)
+        for key, steps in state.on:
+            seen = npa.logical_and(npa.logical_and(rest, on), rt.env[key])
+            self._run_steps(rt, steps, seen)
+            rest = self._still(rt, index, rest)
         if self.inner[index]:
-            _, took_inner = self._flow(rt, index, self.inner[index], rest, (), {})
+            _, took_inner = self._search(rt, index, self.inner[index], rest)
             rest = npa.logical_and(rest, npa.logical_not(took_inner))
+            rest = self._still(rt, index, rest)
             took = npa.logical_or(took, took_inner)
         before = [rt.act[child] for child in state.children]
         for child, was_active in zip(state.children, before):
             took = npa.logical_or(
-                took, self._step(rt, child, npa.logical_and(rest, was_active), during)
+                took, self._step(rt, child, npa.logical_and(rest, was_active), during, on)
             )
         return took
 
+    def _search(self, rt, origin: int, segments, mask):
+        """Try ``segments`` in order where ``mask`` holds and take the first
+        path that reaches a state. Returns where the search ended (a state
+        reached, or a junction with no exit) and where a state was reached."""
+        if not segments:
+            return npa.asarray(False), npa.asarray(False)
+        key = id(segments)
+        if key not in self._loops:
+            self._loops[key] = self._has_loop(segments) and self._many_paths(segments)
+        if self._loops[key]:
+            return self._loop_flow(rt, origin, segments, mask)
+        return self._flow(rt, origin, segments, mask, (), {})
+
+    def _passes(self, rt, seg, mask):
+        """``mask`` where the segment's trigger woke the chart and its guard
+        holds."""
+        if seg.triggers:
+            woke = rt.env[_event_key(seg.triggers[0])]
+            for name in seg.triggers[1:]:
+                woke = npa.logical_or(woke, rt.env[_event_key(name)])
+            mask = npa.logical_and(mask, woke)
+        if seg.guard is not None:
+            mask = npa.logical_and(mask, seg.guard(rt))
+        return mask
+
+    def _valid(self, rt, origin: int, default: bool, mask):
+        """``mask`` where the search from ``origin`` still stands after a
+        condition action that may have sent a broadcast event."""
+        if default:
+            return self._still_empty(rt, origin, mask)
+        return self._still(rt, origin, mask)
+
     def _flow(self, rt, origin, segments, mask, path, visits):
-        """Try ``segments`` in order where ``mask`` holds, through junctions,
-        backing up from one whose exits all fail. Returns where the search
-        ended (a state reached, or a junction with no exit) and where a state
-        was reached."""
+        """The search of :meth:`_search` with its paths walked one by one,
+        backing up from a junction whose exits all fail: for the charts whose
+        paths are few."""
         stopped = took = npa.asarray(False)
         remaining = mask
         for seg in segments:
             junction = self.states[seg.dest].junction
             count = visits.get(seg.dest, 0)
             if junction and count >= self.junction_visits:
-                continue  # the bound on visits: the segment is not tried
-            test = remaining
-            if seg.triggers:
-                woke = rt.env[_event_key(seg.triggers[0])]
-                for name in seg.triggers[1:]:
-                    woke = npa.logical_or(woke, rt.env[_event_key(name)])
-                test = npa.logical_and(test, woke)
-            if seg.guard is not None:
-                test = npa.logical_and(test, seg.guard(rt))
+                # the bound on visits: the segment is not tried
+                if self.bound_output:
+                    rt.bound = npa.logical_or(rt.bound, self._passes(rt, seg, remaining))
+                continue
+            test = self._passes(rt, seg, remaining)
             self._run_steps(rt, seg.condition_actions, test)
+            whole = path + (seg,)
+            test = self._valid(rt, origin, whole[0].source is None, test)
             if not junction:
-                self._commit(rt, origin, path + (seg,), test)
+                self._commit(rt, origin, whole, test)
                 ended = reached = test
             elif not self.outer[seg.dest]:
                 ended, reached = test, npa.asarray(False)
             else:
                 ended, reached = self._flow(
-                    rt, origin, self.outer[seg.dest], test, path + (seg,),
+                    rt, origin, self.outer[seg.dest], test, whole,
                     {**visits, seg.dest: count + 1},
                 )
             stopped = npa.logical_or(stopped, ended)
@@ -1136,23 +1490,155 @@ class ChartProgram:
             remaining = npa.logical_and(remaining, npa.logical_not(ended))
         return stopped, took
 
+    def _loop_flow(self, rt, origin, segments, mask):
+        """The search of :meth:`_search` where the junctions close a loop.
+
+        The paths are too many to walk one by one, so the search is run as
+        its moves: it stands at a junction (or at the start), tries the
+        segments it has not tried there in order, and either goes down the
+        first that passes or, when none does, backs up to where it came from.
+        Each move costs one test of every segment, and the moves are bounded
+        by the visits a path may make, so the cost follows ``junction_visits``
+        and not the number of paths.
+        """
+        # node 0 is the start; the others are the junctions with an exit
+        node_of = {j: k for k, j in enumerate(self._junctions(segments), start=1)}
+        nodes = [segments] + [self.outer[j] for j in node_of]
+        flat = [(j, k, seg) for j, segs in enumerate(nodes) for k, seg in enumerate(segs)]
+        visits = self.junction_visits
+        deepest = visits * (len(nodes) - 1)  # most junctions on one path
+        size = deepest + 1
+        moves = 4 * deepest + 4  # down every path once and back, twice over
+        levels, ids = np.arange(size), np.arange(len(nodes))
+        dest_state = np.array(
+            [-1 if self.states[seg.dest].junction else seg.dest for _, _, seg in flat],
+            dtype=np.int32,
+        )
+        dest_node = np.array(
+            [node_of.get(seg.dest, -1) for _, _, seg in flat], dtype=np.int32
+        )
+        default = segments[0].source is None
+        false = npa.asarray(False)
+
+        def i32(value):
+            return npa.asarray(value, dtype=np.int32)
+
+        def at_level(values, level):
+            return npa.sum(npa.where(levels == level, values, 0))
+
+        def move(extra):
+            depth, node, cursor, taken, counts, live, reached, stopped, dest = extra
+            top, tried = at_level(node, depth), at_level(cursor, depth)
+            chosen, which, after = false, i32(-1), i32(0)
+            for g, (j, k, seg) in enumerate(flat):
+                test = npa.logical_and(live, npa.logical_not(chosen))
+                test = npa.logical_and(test, npa.logical_and(top == j, tried <= k))
+                test = self._passes(rt, seg, test)
+                if dest_node[g] >= 0:
+                    room = counts[int(dest_node[g])] < visits
+                    rt.bound = npa.logical_or(
+                        rt.bound, npa.logical_and(test, npa.logical_not(room))
+                    )
+                    test = npa.logical_and(test, room)
+                self._run_steps(rt, seg.condition_actions, test)
+                test = self._valid(rt, origin, default, test)
+                chosen = npa.logical_or(chosen, test)
+                which = npa.where(test, i32(g), which)
+                after = npa.where(test, i32(k + 1), after)
+            index = npa.maximum(which, 0)
+            state = npa.take(npa.asarray(dest_state), index)
+            junction = npa.take(npa.asarray(dest_node), index)
+            to_state = npa.logical_and(chosen, state >= 0)
+            down = npa.logical_and(chosen, junction >= 0)
+            # a junction with no exit ends the search where it stands
+            end = npa.logical_and(chosen, npa.logical_and(state < 0, junction < 0))
+            back = npa.logical_and(live, npa.logical_not(chosen))
+            up = npa.logical_and(back, depth > 0)
+            here = npa.logical_and(levels == depth, chosen)
+            cursor = npa.where(here, after, cursor)
+            taken = npa.where(here, which, taken)
+            below = npa.logical_and(levels == depth + 1, down)
+            node = npa.where(below, junction, node)
+            cursor = npa.where(below, 0, cursor)
+            counts = (
+                counts
+                + npa.where(npa.logical_and(ids == junction, down), 1, 0)
+                - npa.where(npa.logical_and(ids == top, up), 1, 0)
+            )
+            reached = npa.logical_or(reached, to_state)
+            stopped = npa.logical_or(stopped, npa.logical_or(to_state, end))
+            dest = npa.where(to_state, state, dest)
+            live = npa.logical_and(
+                live,
+                npa.logical_not(
+                    npa.logical_or(
+                        npa.logical_or(to_state, end), npa.logical_and(back, depth == 0)
+                    )
+                ),
+            )
+            depth = npa.where(down, depth + 1, npa.where(up, depth - 1, depth))
+            return (
+                i32(depth), i32(node), i32(cursor), i32(taken), i32(counts),
+                npa.asarray(live, dtype=bool), npa.asarray(reached, dtype=bool),
+                npa.asarray(stopped, dtype=bool), i32(dest),
+            )
+
+        start = (
+            i32(0), npa.zeros(size, dtype=np.int32), npa.zeros(size, dtype=np.int32),
+            i32(np.full(size, -1)), npa.zeros(len(nodes), dtype=np.int32),
+            npa.asarray(mask, dtype=bool), false, false, i32(-1),
+        )
+        depth, _, _, taken, _, live, reached, stopped, dest = self._repeat(
+            rt, moves, move, start, lambda extra: extra[5]
+        )
+        # out of moves with the search still going: it holds, and says so
+        rt.bound = npa.logical_or(rt.bound, live)
+
+        first_taken = taken[0]
+        plans = []
+        for g, first in enumerate(segments):
+            for state in self._reach(first):
+                where = npa.logical_and(
+                    reached, npa.logical_and(first_taken == g, dest == state)
+                )
+                plans.append((self._plan(first, origin, state), where))
+        for plan, where in plans:
+            self._leave(rt, plan, where)
+        acting = [(g, seg) for g, (_, _, seg) in enumerate(flat) if seg.actions]
+        if acting:
+
+            def replay(extra):
+                (level,) = extra
+                which = at_level(taken, level)
+                on_path = npa.logical_and(reached, level <= depth)
+                for g, seg in acting:
+                    self._run_steps(rt, seg.actions, npa.logical_and(on_path, which == g))
+                return (i32(level + 1),)
+
+            self._repeat(rt, size, replay, (i32(0),), lambda extra: extra[0] <= depth)
+        for plan, where in plans:
+            self._arrive(rt, plan, where)
+        return stopped, reached
+
     def _commit(self, rt, origin, path, mask):
         """Take the transition made of ``path`` where ``mask`` holds: exit
         actions, the path's transition actions, entry actions."""
-        first, dest = path[0], path[-1].dest
-        if first.source is None:
-            top, exits = first.parent, ()
-        elif first.inner:
-            top, exits = origin, tuple(reversed(self.states[origin].children))
-        else:
-            top, below = self._scope(origin, dest)
-            exits = (below,)
-        for index in exits:
-            self._exit(rt, index, mask)
+        plan = self._plan(path[0], origin, path[-1].dest)
+        self._leave(rt, plan, mask)
         for seg in path:
             self._run_steps(rt, seg.actions, mask)
-        chain = self._chain(top, dest)
-        self._enter(rt, chain[0], mask, chain[1:])
+        self._arrive(rt, plan, mask)
+
+    def _leave(self, rt, plan, mask):
+        for index in plan[1]:
+            self._exit(rt, index, mask)
+
+    def _arrive(self, rt, plan, mask):
+        top, _, chain, anew = plan
+        if anew:
+            self._descend(rt, top, mask, chain)
+        else:
+            self._enter(rt, chain[0], mask, chain[1:])
 
     def _exit(self, rt, index: int, mask):
         state = self.states[index]
@@ -1171,12 +1657,35 @@ class ChartProgram:
         ``chain`` below it, or its default (or remembered) children."""
         state = self.states[index]
         self._mark(rt, index, mask, True)
+        slot = self.timed.get(index)
+        if slot is not None:
+            here = npa.logical_and(mask, np.arange(len(self.timed)) == slot)
+            rt.ticks = npa.where(here, 0, rt.ticks)
+            if rt.time is not None:
+                rt.since = npa.where(here, rt.time, rt.since)
         self._run_steps(rt, state.entry, mask)
+        if state.children:
+            self._descend(rt, index, self._still_empty(rt, index, mask), chain)
+
+    def _descend(self, rt, index: int, mask, chain):
+        """Enter the children of the active state ``index`` where ``mask``
+        holds: all of a parallel state's, else the one ``chain`` names, the
+        one remembered, or the one the default transitions choose."""
+        state = self.states[index]
         if not state.children:
             return
         if state.parallel:
             for child in state.children:
-                self._enter(rt, child, mask, chain[1:] if chain and chain[0] == child else ())
+                here = mask
+                if self.broadcast_events:
+                    # an entry action's event may have left the state, or
+                    # entered this child already
+                    here = npa.logical_and(
+                        self._still(rt, index, mask), npa.logical_not(rt.act[child])
+                    )
+                self._enter(
+                    rt, child, here, chain[1:] if chain and chain[0] == child else ()
+                )
         elif chain:
             self._enter(rt, chain[0], mask, chain[1:])
         else:
@@ -1184,7 +1693,7 @@ class ChartProgram:
                 for child in state.children:
                     self._enter(rt, child, npa.logical_and(mask, rt.last[index] == child), ())
                 mask = npa.logical_and(mask, rt.last[index] < 0)
-            self._flow(rt, index, self.defaults[index], mask, (), {})
+            self._search(rt, index, self.defaults[index], mask)
 
 
 def compile_chart(document: dict, time_mode: str = "discrete") -> ChartProgram:

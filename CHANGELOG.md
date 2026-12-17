@@ -45,6 +45,10 @@ Pure internal refactors live in commits, not here.
 - **A chart woken by an input's edge, and updated at the start time** (`triggers`, `wake`, `at_start`): rising, falling or either edge, sampled at the chart's period or located in time, with transitions guarded by the trigger that woke it; a periodic chart is entered at `t = 0` on the inputs of that instant; `"wake": "guard"` locates guards as zero crossings, and `"wake": "step"` updates a chart with no period at every major step.
 - **Declared chart data** (`data`): integer types that saturate or wrap, vectors and matrices with assignment to one element, internal data that is no port (`"scope": "local"`), and math functions in guards and actions (`abs`, `min`, `max`, `mod`, `rem`, the elementary functions).
 - **The active state as a numbered output, and several transitions per update** (`active_state_outputs`, `transitions_per_update`).
+- **Chart events that run the chart at once** (`"broadcast": true` on a local event, `broadcast_depth`): `send` tests the chart for the event before the sending action goes on, so a region tested before its sender reacts in the same update; nesting beyond the bound ends the run with an error naming it.
+- **Junction loops whose cost does not follow their paths** (`junction_visits`, `bound_output`): a loop with many paths is searched as a loop of moves, so the traced update is the same size whatever the bound and a generous bound serves a loop counted by an input; a path the bound holds sets the `bound_output` port.
+- **Time in a state, actions on an event, inner transitions to an edge** (`updates_in(S)`, `seconds_in(S)`, a state's `on`, `"inner": true`): the updates and seconds since a state was entered, in guards and actions; actions on an event while the state stays active; an inner transition to its own source or to the state that holds it leaves neither.
+- **Chart defaults the engine chooses** (`active_state_outputs` without `numbers`, `ChartProgram.notes`): children are numbered from 1 in document order; a parallel state's default transition is accepted, never taken, and noted.
 
 ### Changed
 

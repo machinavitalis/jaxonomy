@@ -772,3 +772,573 @@ def test_coverage_and_the_transition_table_are_for_flat_machines():
         block.check_structure()
     with pytest.raises(Exception, match="flat machine only"):
         StateMachine.from_chart(COUNT_TO_TWO, dt=0.1, record_coverage=True)
+
+
+# ---------------------------------------------------------------------------
+# an event that runs the chart again at once
+# ---------------------------------------------------------------------------
+
+N_OUT = {"name": "n", "scope": "output", "dtype": "float64", "initial": 0.0}
+
+
+def _timed_rows(chart, steps, columns, time_mode="discrete"):
+    """The named fields after each update, update ``k`` made at time ``k``."""
+    program = compile_chart(chart, time_mode)
+    fields = program.initial_fields()
+    rows = []
+    for k, inputs in enumerate(steps):
+        fields, _ = program.update(fields, inputs, time=float(k))
+        rows.append(tuple(np.asarray(fields[c]).tolist() for c in columns))
+    return rows, program, fields
+
+
+def _sender_after_listener(broadcast):
+    event = {"name": "e", "broadcast": True} if broadcast else {"name": "e"}
+    return {
+        "version": 1,
+        "inputs": ["u"],
+        "data": [N_OUT],
+        "events": [event],
+        "decomposition": "parallel",
+        "states": [
+            {"name": "R1"},
+            {"name": "X", "parent": "R1"},
+            {"name": "Y", "parent": "R1", "entry": ["n = 1"]},
+            {"name": "R2", "during": ["send(e)"]},
+        ],
+        "transitions": [
+            {"default": True, "parent": "R1", "dest": "X"},
+            {"source": "X", "dest": "Y", "trigger": "e"},
+        ],
+    }
+
+
+def test_a_broadcast_event_reaches_a_region_tested_before_its_sender():
+    # R1 is tested before R2 sends. As a flag the event is over when the
+    # update ends, so X never sees it.
+    rows, _, _ = _rows(_sender_after_listener(False), [{"u": 0}] * 3, ("n",))
+    assert rows == [(0.0,), (0.0,), (0.0,)]
+    # Broadcast: update 0 enters the chart; in update 1 R2's during action
+    # sends e and the chart is run for it at once, so X -> Y is taken there.
+    rows, program, fields = _rows(_sender_after_listener(True), [{"u": 0}] * 3, ("n",))
+    assert rows == [(0.0,), (1.0,), (1.0,)]
+    assert program.active_names(fields["chart_active"]) == ["R1", "Y", "R2"]
+
+
+def test_an_event_sent_while_a_state_is_entered_can_take_the_chart_out_of_it():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "data": [N_OUT],
+        "events": [{"name": "e", "broadcast": True}],
+        "states": [
+            {"name": "A"},
+            {"name": "P", "entry": ["send(e)"]},
+            {"name": "C", "parent": "P", "entry": ["n = n + 100"]},
+        ],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"default": True, "parent": "P", "dest": "C"},
+            {"source": "A", "dest": "P", "guard": "u > 0"},
+            {"source": "P", "dest": "A", "trigger": "e", "actions": ["n = n + 1"]},
+        ],
+    }
+    # u > 0: A is left and P entered; P's entry action sends e, the chart is
+    # run for it and P -> A is taken (n = 1). Back in the entry of P, P is no
+    # longer active, so its child C is not entered.
+    rows, program, fields = _rows(chart, [{"u": 0}, {"u": 1}], ("n",))
+    assert rows == [(0.0,), (1.0,)]
+    assert program.active_names(fields["chart_active"]) == ["A"]
+
+
+PING_PONG = {
+    "version": 1,
+    "inputs": ["u"],
+    "data": [N_OUT],
+    "events": [{"name": "a", "broadcast": True}, {"name": "b", "broadcast": True}],
+    "decomposition": "parallel",
+    "states": [
+        {
+            "name": "P",
+            "during": ["send(a)"],
+            "on": [{"event": "a", "actions": ["n = n + 1; send(b)"]}],
+        },
+        {"name": "Q", "on": [{"event": "b", "actions": ["n = n + 10; send(a)"]}]},
+    ],
+}
+
+
+def test_events_sent_deeper_than_the_bound_are_an_error_naming_it():
+    # P sends a (depth 1): P's on action adds 1 and sends b (depth 2): Q's on
+    # action adds 10 and sends a, a third event nested in two: beyond the
+    # default broadcast_depth of 2, so it is not handled and the chart faults.
+    rows, _, _ = _rows(PING_PONG, [{"u": 0}] * 2, ("n", "chart_fault"))
+    assert rows == [(0.0, 0), (11.0, 1)]
+    with pytest.raises(Exception, match="broadcast_depth is 2"):
+        _simulate(PING_PONG, [library.Constant(0.0)], 0.3, dt=0.1, columns=["n"])
+    # One more level: the third event is handled (P adds 1, sends b) and the
+    # fourth is the one beyond the bound.
+    rows, _, _ = _rows({**PING_PONG, "broadcast_depth": 3}, [{"u": 0}] * 2, ("n",))
+    assert rows == [(0.0,), (12.0,)]
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"states": [{"name": "A", "exit": ["send(e)"]}]}, "between two configurations"),
+        (
+            {"transitions": [{"default": True, "dest": "A"},
+                             {"source": "A", "dest": "A", "actions": ["send(e)"]}]},
+            "between two configurations",
+        ),
+        ({"events": [{"name": "e", "scope": "output", "broadcast": True}]}, "local event"),
+        ({"events": [{"name": "e"}], "broadcast_depth": 3}, "no broadcast event"),
+    ],
+)
+def test_where_a_broadcast_event_cannot_be_sent(change, reason):
+    chart = {
+        "version": 1,
+        "events": [{"name": "e", "broadcast": True}],
+        "states": [{"name": "A"}],
+        "transitions": [{"default": True, "dest": "A"}],
+        **change,
+    }
+    with pytest.raises(ChartError, match=reason):
+        compile_chart(chart)
+
+
+# ---------------------------------------------------------------------------
+# loops through junctions whose paths are many
+# ---------------------------------------------------------------------------
+
+
+def _two_loops(visits):
+    return {
+        "version": 1,
+        "inputs": ["u"],
+        "junction_visits": visits,
+        "bound_output": "held",
+        "data": [
+            {"name": "i", "scope": "local", "dtype": "int32"},
+            {"name": "k", "scope": "local", "dtype": "int32"},
+            {"name": "s", "dtype": "int32"},
+        ],
+        "states": [
+            {"name": "J", "kind": "junction"},
+            {"name": "K", "kind": "junction"},
+            {"name": "A"},
+        ],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "J", "condition_actions": ["i = 0; k = 0; s = 0"]},
+            {"source": "J", "dest": "J", "guard": "i < 2",
+             "condition_actions": ["s = s + 1; i = i + 1"]},
+            {"source": "J", "dest": "J", "guard": "k < 2",
+             "condition_actions": ["s = s + 10; k = k + 1"]},
+            {"source": "J", "dest": "K"},
+        ],
+    }
+
+
+def _equations(jaxpr) -> int:
+    """The equations of a traced function, those of its loops' bodies too."""
+    total = 0
+    for equation in jaxpr.eqns:
+        total += 1
+        for value in equation.params.values():
+            for item in value if isinstance(value, (tuple, list)) else [value]:
+                inner = getattr(item, "jaxpr", item)
+                if hasattr(inner, "eqns"):
+                    total += _equations(inner)
+    return total
+
+
+def test_two_loops_at_one_junction_and_the_bound_that_holds_them():
+    # J is come to five times: from A, after each of two first-loop turns
+    # (s = 1, 2) and after each of two second-loop turns (s = 12, 22); then
+    # J -> K ends the search and A stays.
+    for visits in (5, 26, 1000):
+        rows, program, fields = _rows(_two_loops(visits), [{"u": 0}] * 2, ("s", "held"))
+        assert rows == [(0, False), (22, False)], visits
+        assert program.active_names(fields["chart_active"]) == ["A"]
+    # Three visits: the first loop turns twice (J come to three times), the
+    # second loop's segment passes its guard and is not taken: the bound
+    # holds the path there and the chart says so.
+    rows, _, _ = _rows(_two_loops(3), [{"u": 0}] * 2, ("s", "held"))
+    assert rows == [(0, False), (2, True)]
+
+
+def test_the_cost_of_a_junction_loop_does_not_follow_its_paths():
+    sizes = {}
+    for visits in (8, 64, 512):
+        program = compile_chart(_two_loops(visits))
+        start = {k: jnp.asarray(v) for k, v in program.initial_fields().items()}
+        traced = jax.make_jaxpr(lambda f, u: program.update(f, {"u": u})[0])(start, 0.0)
+        sizes[visits] = _equations(traced.jaxpr)
+    # 2**visits paths; the search is one loop whose body tests each segment
+    # once, so the traced update is the same size whatever the bound.
+    assert sizes[8] == sizes[64] == sizes[512]
+    assert sizes[8] < 2000
+
+
+def _loop_with_actions(extra_loop):
+    transitions = [
+        {"default": True, "dest": "A"},
+        {"source": "A", "dest": "J", "guard": "u > 0", "condition_actions": ["i = 0; s = 1"]},
+        {"source": "J", "dest": "J", "guard": "i < 3", "condition_actions": ["i = i + 1"],
+         "actions": ["s = s * 2 + i"]},
+        {"source": "J", "dest": "B", "actions": ["s = s + 100"]},
+    ]
+    if extra_loop:
+        # never taken; with it the paths are too many to walk one by one
+        transitions.insert(
+            3, {"source": "J", "dest": "J", "guard": "i > 99", "actions": ["s = -1"]}
+        )
+    return {
+        "version": 1,
+        "inputs": ["u"],
+        "junction_visits": 4,
+        "data": [
+            {"name": "i", "dtype": "int32"},
+            {"name": "s", "dtype": "int32"},
+            {"name": "m", "dtype": "int32"},
+        ],
+        "states": [
+            {"name": "A", "exit": ["m = s"]},
+            {"name": "B", "entry": ["m = m * 1000 + s"]},
+            {"name": "J", "kind": "junction"},
+        ],
+        "transitions": transitions,
+    }
+
+
+@pytest.mark.parametrize("extra_loop", [False, True])
+def test_the_actions_of_a_looping_path_run_in_its_order(extra_loop):
+    # The condition actions run as the path is found: i = 0, s = 1, then
+    # i = 1, 2, 3. A is left (m = s = 1); the transition actions of the path
+    # run in its order with i = 3: s = 5, 13, 29, then 129; B is entered
+    # (m = 1 * 1000 + 129).
+    rows, program, fields = _rows(
+        _loop_with_actions(extra_loop), [{"u": 0}, {"u": 1}], ("i", "s", "m")
+    )
+    assert rows == [(0, 0, 0), (3, 129, 1129)]
+    assert program.active_names(fields["chart_active"]) == ["B"]
+    assert program._many_paths(program.outer[program.index["A"]]) is extra_loop
+
+
+def _backing_up(visits, loops=("i", "k"), enough=300):
+    return {
+        "version": 1,
+        "inputs": ["u"],
+        "junction_visits": visits,
+        "bound_output": "held",
+        "data": [{"name": name, "scope": "local", "dtype": "int32"} for name in loops]
+        + [{"name": "s", "dtype": "int32"}],
+        "states": [{"name": "A"}, {"name": "B"}, {"name": "J", "kind": "junction"},
+                   {"name": "D", "kind": "junction"}],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "J",
+             "condition_actions": ["s = 0; " + "; ".join(f"{name} = 0" for name in loops)]},
+            *[
+                {"source": "J", "dest": "J", "guard": f"{name} < 1",
+                 "condition_actions": [f"{name} += 1; s += {10 ** n}"]}
+                for n, name in enumerate(loops)
+            ],
+            {"source": "J", "dest": "D", "condition_actions": ["s += 100"]},
+            {"source": "D", "dest": "B", "guard": f"s >= {enough}"},
+        ],
+    }
+
+
+def test_a_looping_search_backs_up_from_a_junction_whose_exits_fail():
+    # J (i = 1, s = 1), J again (k = 1, s = 11), D (s = 111): D's exit fails.
+    # Back at the second J nothing is left; at the first J the next segment
+    # goes to D (s = 211), which fails; back at the J come to from A, the
+    # second loop fails (k is 1 already) and the last segment goes to D with
+    # s = 311, which passes: B.
+    rows, program, fields = _rows(_backing_up(4), [{"u": 0}] * 2, ("s", "held"))
+    assert rows == [(0, False), (311, False)]
+    assert program.active_names(fields["chart_active"]) == ["B"]
+    # Two visits: at the second J the second loop passes and is held by the
+    # bound, so D is tried at once (s = 101) and fails. Back at the first J
+    # the second loop now runs (k = 1, s = 111), then D (s = 211), which
+    # fails; back at the first J, D again with s = 311.
+    rows, program, fields = _rows(_backing_up(2), [{"u": 0}] * 2, ("s", "held"))
+    assert rows == [(0, False), (311, True)]
+    assert program.active_names(fields["chart_active"]) == ["B"]
+
+
+def test_a_search_that_backs_up_too_often_is_held_and_says_so():
+    # Both loops always pass and D never does, so the search would try all
+    # 2**6 ways through six visits of J, counting each turn of a loop in s.
+    # It is given 4 * 6 * 2 + 4 = 52 moves, not all of them turns; it is held
+    # there with no transition taken, and says so.
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "junction_visits": 6,
+        "bound_output": "held",
+        "data": [{"name": "s", "dtype": "int32"}],
+        "states": [{"name": "A"}, {"name": "B"}, {"name": "J", "kind": "junction"},
+                   {"name": "D", "kind": "junction"}],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "J", "condition_actions": ["s = 0"]},
+            {"source": "J", "dest": "J", "condition_actions": ["s += 1"]},
+            {"source": "J", "dest": "J", "condition_actions": ["s += 1"]},
+            {"source": "J", "dest": "D"},
+            {"source": "D", "dest": "B", "guard": "u > 0"},
+        ],
+    }
+    rows, program, fields = _rows(chart, [{"u": 0}] * 2, ("s", "held"))
+    turns, held = rows[1]
+    assert held and 5 < turns < 52
+    assert program.active_names(fields["chart_active"]) == ["A"]
+
+
+def test_a_looping_search_is_jitted_batched_and_differentiated():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "junction_visits": 40,
+        "data": [{"name": "i", "scope": "local", "dtype": "int32"}, {"name": "y"}],
+        "states": [{"name": "A"}, {"name": "J", "kind": "junction"},
+                   {"name": "K", "kind": "junction"}],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "J", "condition_actions": ["i = 0; y = 1.0"]},
+            {"source": "J", "dest": "J", "guard": "i < 3",
+             "condition_actions": ["y = y * u; i = i + 1"]},
+            {"source": "J", "dest": "J", "guard": "i > 99"},
+            {"source": "J", "dest": "K"},
+        ],
+    }
+    program = compile_chart(chart)
+    start = {k: jnp.asarray(v) for k, v in program.initial_fields().items()}
+
+    def y_after_two(u):
+        fields, _ = program.update(start, {"u": u})
+        fields, _ = program.update(fields, {"u": u})
+        return fields["y"]
+
+    # y = u ** 3
+    assert float(jax.jit(y_after_two)(2.0)) == 8.0
+    assert np.allclose(jax.vmap(y_after_two)(jnp.array([1.0, 2.0, 3.0])), [1.0, 8.0, 27.0])
+    assert float(jax.grad(y_after_two)(2.0)) == pytest.approx(12.0)
+
+
+def test_the_later_forms_on_the_numpy_backend():
+    jaxonomy.set_backend("numpy")
+    rows, _, _ = _rows(_two_loops(26), [{"u": 0}] * 2, ("s", "held"))
+    assert rows == [(0, False), (22, False)]
+    rows, _, _ = _rows(_sender_after_listener(True), [{"u": 0}] * 2, ("n",))
+    assert rows == [(0.0,), (1.0,)]
+    rows, _, _ = _timed_rows(DWELL, [{"u": 0}] * 6, ("n",))
+    assert rows[-1] == (3.0,)
+
+
+
+# ---------------------------------------------------------------------------
+# inner transitions, and a transition to the state that holds its source
+# ---------------------------------------------------------------------------
+
+
+def test_an_inner_transition_to_its_own_source_does_not_leave_it():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "data": [N_OUT, {"name": "m", "dtype": "int32"}],
+        "states": [{"name": "A", "entry": ["m = m + 1"], "exit": ["m = m + 100"]}],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "A", "inner": True, "guard": "u > 0",
+             "condition_actions": ["n = n + 1"]},
+        ],
+    }
+    # the action runs in each update with u > 0; A is entered once, never left
+    rows, _, _ = _rows(chart, [{"u": 1}, {"u": 1}, {"u": 0}, {"u": 1}], ("n", "m"))
+    assert rows == [(0.0, 1), (1.0, 1), (1.0, 1), (2.0, 1)]
+
+
+HOLDER = {
+    "version": 1,
+    "inputs": ["u"],
+    "data": [{"name": "h", "dtype": "int32"}, {"name": "c", "dtype": "int32"}],
+    "states": [
+        {"name": "H", "entry": ["h = h + 1"], "exit": ["h = h + 100"]},
+        {"name": "C1", "parent": "H", "entry": ["c = c + 1"]},
+        {"name": "C2", "parent": "H"},
+    ],
+    "transitions": [
+        {"default": True, "dest": "H"},
+        {"default": True, "parent": "H", "dest": "C1"},
+        {"source": "C1", "dest": "C2", "guard": "u == 1"},
+        {"source": "C2", "dest": "H", "guard": "u == 2"},
+        {"source": "C2", "dest": "H", "guard": "u == 3", "inner": True},
+        {"source": "H", "dest": "H", "guard": "u == 4", "inner": True},
+    ],
+}
+
+
+def test_a_transition_to_the_holder_leaves_it_unless_it_is_inner():
+    steps = [{"u": u} for u in (0, 1, 2, 1, 3, 1, 4)]
+    rows, program, fields = _rows(HOLDER, steps, ("h", "c"))
+    assert rows == [
+        (1, 1),    # the chart is entered: H, then its default child C1
+        (1, 1),    # C1 -> C2
+        (102, 2),  # C2 -> H, outer: C2 and H are left, H and C1 entered
+        (102, 2),  # C1 -> C2
+        (102, 3),  # C2 -> H, inner: C2 is left and C1 entered; H stays
+        (102, 3),  # C1 -> C2
+        (102, 4),  # H -> H, inner: the active child is left, the default entered
+    ]
+    assert program.active_names(fields["chart_active"]) == ["H", "C1"]
+
+
+def test_an_inner_transition_that_ends_elsewhere_is_refused():
+    chart = {**HOLDER, "states": HOLDER["states"] + [{"name": "Z"}]}
+    chart["transitions"] = HOLDER["transitions"] + [
+        {"source": "C1", "dest": "Z", "inner": True}
+    ]
+    with pytest.raises(ChartError, match="'Z' is none of these"):
+        compile_chart(chart)
+
+
+# ---------------------------------------------------------------------------
+# how long a state has been active, and actions on an event
+# ---------------------------------------------------------------------------
+
+DWELL = {
+    "version": 1,
+    "inputs": ["u"],
+    "data": [N_OUT, {"name": "m", "dtype": "int32"}],
+    "states": [{"name": "A", "entry": ["m = updates_in(A)"]}, {"name": "B"}],
+    "transitions": [
+        {"default": True, "dest": "A"},
+        {"source": "A", "dest": "B", "guard": "updates_in(A) >= 3"},
+        {"source": "B", "dest": "A", "guard": "seconds_in(B) >= 2",
+         "condition_actions": ["n = seconds_in(B) + 0.5 * updates_in(B) + updates_in(A)"]},
+    ],
+}
+
+
+def test_the_updates_and_the_seconds_a_state_has_been_active():
+    rows, program, fields = _timed_rows(DWELL, [{"u": 0}] * 7, ("n", "m"))
+    # Update k is made at time k. A is entered in update 0 and has been
+    # active for 1, 2, 3 updates in updates 1, 2, 3, where it is left for B.
+    # B has been active for 2 seconds (and 2 updates) in update 5; A, not
+    # active there, reads 0. A is entered again with its count at 0.
+    assert rows == [(0.0, 0)] * 5 + [(3.0, 0), (3.0, 0)]
+    assert program.active_names(fields["chart_active"]) == ["A"]
+    assert fields["chart_updates_in"].tolist() == [1, 2]
+    assert fields["chart_entered_at"].tolist() == [5.0, 3.0]
+    with pytest.raises(ChartError, match="needs the time"):
+        _rows(DWELL, [{"u": 0}] * 6, ("n",))
+
+
+def test_time_in_a_state_at_the_blocks_period_and_as_a_located_guard():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "data": [N_OUT],
+        "states": [{"name": "A"}, {"name": "B"}],
+        "transitions": [
+            {"default": True, "dest": "A"},
+            {"source": "A", "dest": "B", "guard": "seconds_in(A) >= 0.35",
+             "condition_actions": ["n = seconds_in(A)"]},
+        ],
+    }
+    # sampled every 0.25: the first update with 0.35 s in A is at t = 0.5
+    time, out = _simulate(chart, [library.Constant(0.0)], 1.0, dt=0.25, columns=["n"])
+    assert out["n"][time > 0.6].tolist() == pytest.approx([0.5, 0.5])
+    # woken by its guard: the moment is located
+    _, out = _simulate(
+        {**chart, "wake": "guard"}, [library.Constant(0.0)], 1.0, step=0.25, columns=["n"]
+    )
+    assert out["n"][-1] == pytest.approx(0.35, abs=1e-6)
+
+
+def test_an_action_on_an_event_while_the_state_stays_active():
+    chart = {
+        "version": 1,
+        "inputs": ["a", "b"],
+        "data": [N_OUT, {"name": "m", "dtype": "int32"}],
+        "triggers": [{"name": "ta", "input": "a"}, {"name": "tb", "input": "b"}],
+        "states": [
+            {
+                "name": "S",
+                "entry": ["m = m + 1"],
+                "on": [
+                    {"event": "ta", "actions": ["n = n + 1"]},
+                    {"event": "tb", "actions": ["n = n + 10"]},
+                ],
+            }
+        ],
+        "transitions": [{"default": True, "dest": "S"}],
+    }
+    woke = [{"ta": True}, {"tb": True}, {"ta": True, "tb": True}, {"ta": True}]
+    # the first wake enters the chart; then tb, then both, then ta
+    rows, _, _ = _rows(chart, [{"a": 0, "b": 0}] * 4, ("n", "m"), woke=woke)
+    assert rows == [(0.0, 1), (10.0, 1), (21.0, 1), (22.0, 1)]
+    with pytest.raises(ChartError, match="'go' is not a trigger or a local event"):
+        compile_chart(
+            {**chart, "states": [{"name": "S", "on": [{"event": "go", "actions": ["n = 1"]}]}]}
+        )
+
+
+# ---------------------------------------------------------------------------
+# what the compiler sets aside, and the numbers it chooses
+# ---------------------------------------------------------------------------
+
+
+def test_a_default_transition_of_a_parallel_state_is_noted_and_never_taken():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "decomposition": "parallel",
+        "data": [N_OUT],
+        "states": [{"name": "R1", "entry": ["n = n + 1"]}, {"name": "R2", "entry": ["n = n + 10"]}],
+        "transitions": [{"default": True, "dest": "R2", "actions": ["n = n + 100"]}],
+    }
+    program = compile_chart(chart)
+    assert program.notes == [
+        "the chart is parallel, so all its children are entered and its default "
+        "transition is never taken"
+    ]
+    rows, _, fields = _rows(chart, [{"u": 0}], ("n",))
+    assert rows == [(11.0,)]
+    assert program.active_names(fields["chart_active"]) == ["R1", "R2"]
+    assert compile_chart(COUNT_TO_TWO).notes == []
+
+
+def test_the_active_state_as_a_number_the_engine_chose():
+    chart = {
+        "version": 1,
+        "inputs": ["u"],
+        "states": [{"name": "Off"}, {"name": "On"}, {"name": "Fast", "parent": "On"},
+                   {"name": "Slow", "parent": "On"}],
+        "transitions": [
+            {"default": True, "dest": "Off"},
+            {"default": True, "parent": "On", "dest": "Slow"},
+            {"source": "Off", "dest": "On", "guard": "u > 0"},
+            {"source": "Slow", "dest": "Fast", "guard": "u > 1"},
+        ],
+        "active_state_outputs": [{"name": "mode"}, {"name": "gear", "of": "On"}],
+    }
+    # the children in document order, from 1; 0 while none is active
+    rows, _, _ = _rows(chart, [{"u": 0}, {"u": 1}, {"u": 2}], ("mode", "gear"))
+    assert rows == [(1, 0), (2, 2), (2, 1)]
+
+
+def test_a_single_loop_held_by_its_bound_says_so_too():
+    # the loop of _summing_loop, walked path by path: with three visits the
+    # looping segment passes i < 4 a third time and is held
+    rows, _, _ = _rows(
+        {**_summing_loop(3), "bound_output": "held"}, [{"go": 0}, {"go": 1}], ("s", "held")
+    )
+    assert rows == [(0, False), (1, True)]
+    rows, _, _ = _rows(
+        {**_summing_loop(5), "bound_output": "held"}, [{"go": 0}, {"go": 1}], ("s", "held")
+    )
+    assert rows == [(0, False), (6, False)]

@@ -26,7 +26,12 @@ from jaxonomy.framework.error import (
 from ..backend import numpy_api as npa
 from ..framework import LeafSystem, DependencyTicket
 from ..framework import event as _event
-from .state_chart import ChartError, ChartProgram, compile_chart
+from .state_chart import (
+    FAULT_FIELD,
+    ChartError,
+    ChartProgram,
+    compile_chart,
+)
 
 
 __all__ = [
@@ -98,7 +103,7 @@ def unsettled_charts(context) -> dict:
         i: (sub.discrete_state.unsettled_time, sub.discrete_state.unsettled_loop)
         for i, sub in enumerate(subs)
         if isinstance(sub.owning_system, StateMachine)
-        and sub.owning_system.time_mode != "discrete"
+        and hasattr(sub.discrete_state, "unsettled_loop")
     }
 
 
@@ -1048,7 +1053,9 @@ class StateMachine(LeafSystem):
         self._chart_sampled = discrete and program.wake == "trigger"
         if self._chart_sampled:
             fields[TRIGGER_FIELD] = jnp.zeros(len(program.triggers), dtype=bool)
-        if not discrete:
+        if not discrete or FAULT_FIELD in fields:
+            # the record of a chart that did not settle, or of an event sent
+            # beyond the chart's broadcast_depth
             fields["unsettled_time"] = jnp.array(0.0)
             fields["unsettled_loop"] = jnp.full(1, -1, dtype=jnp.int32)
         self.DiscreteStateType = namedtuple("DiscreteStateType", list(fields))
@@ -1096,7 +1103,21 @@ class StateMachine(LeafSystem):
                 direction="non_negative",
             )
 
-    def _chart_periodic(self, _time, state, *inputs, **params):
+    def _chart_faulted(self, new, time):
+        """Record, in the fields ``new`` of an update, an event the chart sent
+        beyond its ``broadcast_depth``; the run ends with the error."""
+        if FAULT_FIELD not in new:
+            return new
+        fault, loop, at = new[FAULT_FIELD], new["unsettled_loop"], new["unsettled_time"]
+        fresh = npa.logical_and(fault > 0, loop[0] < 0)
+        loop = npa.where(fresh, npa.asarray(fault, dtype=loop.dtype), loop)
+        if not isinstance(fresh, jax.core.Tracer):
+            self._report_unsettled(fresh, loop, None, time)
+        new["unsettled_time"] = npa.where(fresh, npa.asarray(time, dtype=at.dtype), at)
+        new["unsettled_loop"] = loop
+        return new
+
+    def _chart_periodic(self, time, state, *inputs, **params):
         program = self._chart
         fields = state.discrete_state._asdict()
         named = dict(zip(self._input_names, inputs))
@@ -1120,7 +1141,8 @@ class StateMachine(LeafSystem):
                 }[edge]
                 run = npa.logical_or(run, woke[trigger])
             kept[TRIGGER_FIELD] = now
-        new, _ = program.update(fields, named, woke, run)
+        new, _ = program.update(fields, named, woke, run, time=time)
+        new = self._chart_faulted(new, time)
         return self.DiscreteStateType(**new, **kept)
 
     def _chart_trigger_callbacks(self, k):
@@ -1130,26 +1152,27 @@ class StateMachine(LeafSystem):
             value = dict(zip(self._input_names, inputs))[port]
             return npa.where(npa.reshape(npa.asarray(value) > 0, ()), 1.0, -1.0)
 
-        def _reset(_time, state, *inputs, **parameters):
+        def _reset(time, state, *inputs, **parameters):
             named = dict(zip(self._input_names, inputs))
             new, _ = self._chart.update(
-                state.discrete_state._asdict(), named, {trigger: True}
+                state.discrete_state._asdict(), named, {trigger: True}, time=time
             )
+            new = self._chart_faulted(new, time)
             return state.with_discrete_state(value=self.DiscreteStateType(**new))
 
         return _guard, _reset
 
-    def _chart_guard(self, _time, state, *inputs, **parameters):
+    def _chart_guard(self, time, state, *inputs, **parameters):
         named = dict(zip(self._input_names, inputs))
-        fire = self._chart.can_fire(state.discrete_state._asdict(), named)
+        fire = self._chart.can_fire(state.discrete_state._asdict(), named, time=time)
         fire = npa.logical_and(fire, self._settled(state))
         return npa.where(fire, 1.0, -1.0)
 
     def _chart_reset(self, time, state, *inputs, **parameters):
         named = dict(zip(self._input_names, inputs))
         xd = state.discrete_state
-        new, _ = self._chart.update(xd._asdict(), named)
-        unsettled = self._chart.can_fire(new, named)
+        new, _ = self._chart.update(xd._asdict(), named, time=time)
+        unsettled = self._chart.can_fire(new, named, time=time)
         if not isinstance(unsettled, jax.core.Tracer):
             self._report_unsettled(unsettled, None, None, time)
         new["unsettled_time"] = npa.where(
@@ -1158,6 +1181,7 @@ class StateMachine(LeafSystem):
         new["unsettled_loop"] = npa.where(
             unsettled, npa.zeros_like(xd.unsettled_loop), xd.unsettled_loop
         )
+        new = self._chart_faulted(new, time)
         return state.with_discrete_state(value=self.DiscreteStateType(**new))
 
     def _create_discrete_state_type(self, include_state_idx=True):
@@ -1557,6 +1581,19 @@ class StateMachine(LeafSystem):
         if self._chart is not None:
             times = np.atleast_1d(np.asarray(time, dtype=float)).reshape(-1)
             t = times[i] if times.size == flags.size else times[0]
+            codes = (
+                np.zeros(flags.size, dtype=int) if ring is None
+                else np.asarray(ring).reshape(flags.size, -1)[:, 0]
+            )
+            if codes[i] > 0:
+                depth = self._chart.broadcast_depth
+                raise BlockRuntimeError(
+                    f"StateMachine {self.name!r} sent a broadcast event at "
+                    f"t={t:g} from within the handling of {depth} others, and "
+                    f"broadcast_depth is {depth}. Break the chain of sends, or "
+                    "state a larger broadcast_depth.",
+                    system=self,
+                )
             raise BlockRuntimeError(
                 f"StateMachine {self.name!r} made {self._chart.passes} passes at "
                 f"t={t:g} and a transition can still be taken, so the chart "

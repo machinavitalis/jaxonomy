@@ -55,6 +55,9 @@ under `vmap`, and a value an action computes from an input is differentiated
 through. All guards and actions of the chart are evaluated in every update,
 with the ones not taken masked out, so a guard cannot protect a later
 expression from being evaluated (`x > 0 and log(x) > 1` evaluates `log(x)`).
+Two things run as loops instead of being written out: the passes of an
+update that takes several transitions, and the search through junctions
+that loop with many paths.
 
 Guards and actions are read through a grammar, never run as source text, by
 `load_model` and `load_model_strict` alike.
@@ -72,6 +75,8 @@ Guards and actions are read through a grammar, never run as source text, by
 | `at_start` | `"enter"` or `"enter_and_test"` (below) | `"enter"` |
 | `transitions_per_update` | most passes in one update | `1` (`1000` when woken by guards) |
 | `junction_visits` | most visits of one junction on one path | `1` |
+| `bound_output` | the name of an output that tells when that bound held a path (below) | none |
+| `broadcast_depth` | most broadcast events nested in one another (below) | `2` |
 | `decomposition` | of the chart's top level: `"exclusive"` or `"parallel"` | `"exclusive"` |
 | `states` | the states and junctions (below) | required |
 | `transitions` | the transitions, in priority order | none |
@@ -83,7 +88,10 @@ does not start with `chart_` or `unsettled_`. An unknown key anywhere in the
 document is refused, naming it.
 
 The block's output ports are, in this order: the data with scope `"output"`,
-the output events, the active-state outputs.
+the output events, the active-state outputs, the `bound_output`.
+
+`compile_chart(document).notes` lists what the compiler accepted and set
+aside (a default transition of a parallel state, which is never taken).
 
 ### Data
 
@@ -117,7 +125,8 @@ on the way. `int64` data neither saturates nor wraps.
 
 ```json
 {"name": "Busy", "parent": "Run", "decomposition": "exclusive", "history": true,
- "entry": ["y = 0"], "during": ["k += 1"], "exit": ["send(done)"]}
+ "entry": ["y = 0"], "during": ["k += 1"], "exit": ["send(done)"],
+ "on": [{"event": "tick", "actions": ["n += 1"]}]}
 ```
 
 - `parent`: the state this one is inside; none for the top level.
@@ -128,6 +137,10 @@ on the way. `int64` data neither saturates nor wraps.
   the state was last left, and enter that child again when a transition ends
   on the state itself. The first entry takes the default transition.
 - `entry`, `during`, `exit`: lists of actions.
+- `on`: actions on an event while the state stays active. Each entry names a
+  trigger or a local event and a list of actions, which run in an update
+  where the state is active, takes no outer transition and the event is
+  raised; they run after the `during` actions, in the order written.
 - `"kind": "junction"`: a decision point. It has no actions and is never
   active; transitions lead into and out of it.
 
@@ -147,12 +160,20 @@ on the way. `int64` data neither saturates nor wraps.
   is known whether the path reaches a state.
 - `actions`: run when the path has reached a state, after the exit actions
   and before the entry actions.
-- `"inner": true`: the source is not left; its active children are, and
-  `dest` must be inside it.
+- `"inner": true`: the transition stays inside a state, which is not left
+  and whose entry and exit actions do not run. With `dest` inside the source,
+  or the source itself, that state is the source: its active children are
+  left and `dest` is entered (for the source itself, its default or
+  remembered child; a state with no children just runs the actions). With
+  `dest` a state that holds the source, that state is `dest`: its active
+  children, the source among them, are left and its default (or remembered)
+  child is entered. Any other `dest` is refused.
 - `{"default": true, "parent": "Busy", "dest": "B1"}`: a default transition
   of `Busy` (of the top level without `parent`). Every exclusive state with
   children has at least one; several are tried in order, with guards and
-  actions as any transition. `dest` is inside the parent, at any depth.
+  actions as any transition. `dest` is inside the parent, at any depth. A
+  default transition of a parallel state is accepted and never taken (all
+  the children are entered); the compiler's `notes` say so.
 
 A transition whose two ends sit in different regions of one parallel state
 is refused: regions talk through data and events.
@@ -166,7 +187,8 @@ A guard is one expression. An action is a line of statements separated by
 Expressions: numbers and `True` / `False`; the names of inputs and data;
 `+ - * / // % **`; comparisons, chained or not; `and`, `or`, `not`; a
 conditional value (`a if test else b`); one element of a vector (`v[i]`,
-`m[i, j]`); `active(State)`, true while that state is active; and calls of
+`m[i, j]`); `active(State)`, true while that state is active;
+`updates_in(State)` and `seconds_in(State)` (below); and calls of
 
 `abs`, `min`, `max`, `mod`, `rem`, `sqrt`, `exp`, `log`, `log10`, `sin`,
 `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`,
@@ -179,6 +201,17 @@ division. Division of whole numbers by zero is not defined.
 
 Indices count from 0. An assignment to an element outside the datum writes
 nothing; a read outside takes the nearest element.
+
+`updates_in(S)` is the number of updates of the chart since `S` was entered:
+0 in the update that enters it (its entry action reads 0), 1 in the next, and
+so on; `updates_in(S) >= 3` first holds in the third update after the entry.
+`seconds_in(S)` is the time of the update less the time of the entry. Both
+start again each time `S` is entered and read 0 while `S` is not active, so a
+transition action, which runs after the source is left, reads 0 for its
+source: use the guard or a condition action. An update counts once however
+many passes or events it holds, and a chart woken by triggers counts its
+wakes. In a chart woken by its guards, a guard on `seconds_in` is located in
+time like any other.
 
 Anything else is refused when the chart is built, naming the state or
 transition and the text: other calls, attributes, strings, slices,
@@ -207,6 +240,35 @@ An **output** event is an output port of the block, a boolean:
   one edge of the signal.
 
 Sending an event twice in one update is one send.
+
+A local event with `"broadcast": true` is not a flag: `send` runs the chart
+for it at once, so a region tested before the sender reacts in the same
+update.
+
+```json
+"events": [{"name": "go", "broadcast": true}]
+```
+
+Where the send runs, the chart is tested from the top with this event alone
+raised (the triggers and the other events are set down for its duration):
+every active state tries its transitions and runs its `on` actions for the
+event, in the order of an update, and no `during` action runs. Then the
+sending action goes on, and the event is over: nothing later in the update
+sees it. A transition with no trigger is tried too, as in any test of the
+chart, so a sender whose own guard still holds sends again; make the guard
+false before the send (`"condition_actions": ["t = 0; send(go)"]`).
+
+- A broadcast event is sent from an entry, `during` or `on` action or a
+  condition action. In an exit or a transition action it is refused: the
+  chart is between two configurations there.
+- If handling the event leaves the state whose action sent it, what that
+  state was about to do is dropped: its children are not entered, its later
+  tests in the update are skipped. The rest of the sending action still runs.
+- Events nest when handling one sends another. `broadcast_depth` (default 2)
+  bounds the nesting; an event sent beyond it is not handled, and the run
+  ends with an error naming the chart, the time and the bound. The traced
+  update holds one copy of the chart's test for each send, at each depth, so
+  keep the bound small.
 
 ### When the chart wakes
 
@@ -266,7 +328,8 @@ instant and the outputs show the new values at that instant.
 2. If the chart is not yet entered, it is entered.
 3. The chart is tested from the top. For an active state, in this order:
    its transitions (not inner), in order; if none is taken, its `during`
-   actions, then its inner transitions, then its active children: the one
+   actions, then its `on` actions for the events raised, then its inner
+   transitions, then its active children: the one
    active child of an exclusive state, or every region of a parallel state in
    order. A state entered in this pass is not tested in it.
 4. Taking a transition: the states being left run their `exit` actions,
@@ -276,14 +339,16 @@ instant and the outputs show the new values at that instant.
    default (or remembered) children, the regions of a parallel state in
    order. A transition leaves every state up to, but not including, the
    lowest state that holds both of its ends, so one from a state to itself,
-   or to a state that holds it, leaves and enters that state again.
+   or to a state that holds it, leaves and enters that state again. Marked
+   `inner`, it does not: the state it ends at (or starts from) stays active
+   and only what is inside it is left and entered.
 5. A path through junctions is searched in order, backing up from a junction
    whose exits all fail to try the next segment; the condition actions that
    ran on the way stay. A junction with no exit ends the search with no
    transition taken, and the state goes on to its `during` actions. A
    segment that would bring the path to a junction more than
    `junction_visits` times is not tried; a chart whose junctions form a loop
-   must state the bound.
+   must state the bound (see "Loops through junctions").
 6. With `transitions_per_update` above 1 the test is repeated while the pass
    before took a transition, up to that many passes. Only the first pass runs
    `during` actions.
@@ -297,6 +362,33 @@ instant; if a transition can still be taken after that the run raises an
 error naming the chart, as a flat machine does for guards that hold all
 around a loop.
 
+### Loops through junctions
+
+A loop is written as a junction with a segment back to itself (or around
+several junctions), and `junction_visits` bounds it: one path comes to one
+junction that many times at most. The bound is part of the document, not a
+value of the run. For a loop whose count is an input or a datum, state a
+bound no run will reach (`"junction_visits": 1000`) and let the guard end the
+loop: the cost of the update does not grow with the bound.
+
+When a segment passes its trigger and guard and is not taken because of the
+bound, the path is *held* there: the search goes on to the next segment as
+if the guard had failed, and nothing is raised. Name a `bound_output` to see
+it: a boolean output, true after an update in which a path was held.
+
+How the search is run depends on the chart, not on its result. While the
+paths are few they are walked one by one as the update is traced. Otherwise
+(two loops at one junction have 2^visits paths) the search is run as a loop
+of moves: at each move it stands at a junction, tests the segments it has
+not tried there, and goes down the first that passes or backs up. The traced
+update then has the same size whatever the bound. A search makes at most
+`4 * junction_visits * (junctions on its paths) + 4` moves, enough to go
+down the longest path and back out of it twice; one that needs more (it
+backs up over and over) is held where it stands, no transition is taken, and
+`bound_output` says so. With more than 8 moves the
+loop stops as soon as the search ends, except in a run that is
+differentiated, where it runs its full count.
+
 ### The active state as a number
 
 ```json
@@ -308,7 +400,8 @@ around a loop.
 
 Each is an `int32` output: the number given to the active child of the
 exclusive state `of` (of the top level without it), or `inactive` (default
-`0`) while none is active. Every child is given a number.
+`0`) while none is active. `numbers` gives every child a number; without it
+the children are numbered from 1 in the order they appear in `states`.
 
 ## In a model document
 
@@ -324,9 +417,13 @@ no `chart` key.
 
 - An update at each of the ODE solver's own accepted steps: `"wake": "step"`
   updates at the run's major steps, which hold one or more of those.
-- Time in a guard: connect a `Clock` to an input.
-- A send that runs the receiving states at once: an event is seen by what is
-  tried after it in the update.
+- The time of the run in a guard: `seconds_in` gives the time in a state;
+  for the clock, connect a `Clock` to an input.
+- A broadcast event sent from an exit or a transition action, and `during`
+  actions run again for a broadcast event.
+- `on` actions in a chart woken by its guards.
+- History that reaches below the last active child.
+- A bound on a junction loop read from an input: the bound is in the document.
 - A transition between two regions of one parallel state.
 - Fixed-point, enumerated and structured data; arithmetic that saturates at
   every operation.

@@ -119,6 +119,73 @@ def test_a_chart_round_trips_through_both_loaders():
             assert np.array_equal(got[name], expected[name]), name
 
 
+# The later options in one document: a broadcast event and an action on it,
+# two loops at one junction with a flag for their bound, time in a state, an
+# inner transition to the holder, engine-chosen numbers.
+LATER = {
+    "version": 1,
+    "inputs": ["u"],
+    "decomposition": "parallel",
+    "junction_visits": 12,
+    "broadcast_depth": 3,
+    "bound_output": "held",
+    "data": [
+        {"name": "y"},
+        {"name": "i", "dtype": "int32", "scope": "local"},
+        {"name": "k", "dtype": "int32", "scope": "local"},
+        {"name": "s", "dtype": "int32"},
+        {"name": "c", "dtype": "int32"},
+        {"name": "t", "dtype": "int32", "scope": "local"},
+    ],
+    "events": [{"name": "tock", "broadcast": True}],
+    "states": [
+        {"name": "Clock"},
+        {"name": "Work", "on": [{"event": "tock", "actions": ["c = c + 1"]}]},
+        {"name": "Tick", "parent": "Clock", "during": ["t += 1"]},
+        {"name": "Rest", "parent": "Work"},
+        {"name": "Sum", "parent": "Work", "entry": ["y = s + seconds_in(Work)"]},
+        {"name": "J", "kind": "junction", "parent": "Work"},
+    ],
+    "transitions": [
+        {"default": True, "parent": "Clock", "dest": "Tick"},
+        {"default": True, "parent": "Work", "dest": "Rest"},
+        {"source": "Tick", "dest": "Tick", "inner": True, "guard": "t >= 4",
+         "condition_actions": ["t = 0; send(tock)"]},
+        {"source": "Rest", "dest": "J", "trigger": "tock",
+         "condition_actions": ["i = 0; k = 0; s = 0"]},
+        {"source": "J", "dest": "J", "guard": "i < 3", "condition_actions": ["s += 1; i += 1"]},
+        {"source": "J", "dest": "J", "guard": "k < 2 and u > 0",
+         "condition_actions": ["s += 10; k += 1"]},
+        {"source": "J", "dest": "Sum"},
+        {"source": "Sum", "dest": "Work", "inner": True, "guard": "updates_in(Sum) >= 2"},
+    ],
+    "active_state_outputs": [{"name": "phase", "of": "Work"}],
+}
+
+
+def test_a_chart_with_the_later_options_round_trips_through_both_loaders():
+    diagram = _diagram(LATER)
+    document = _document(diagram)
+    node = next(n for n in document["diagram"]["nodes"] if n["name"] == "sm")
+    assert [p["name"] for p in node["outputs"]] == ["y", "s", "c", "phase", "held"]
+    (machine,) = document["state_machines"].values()
+    assert machine["chart"] == LATER
+
+    expected = _outputs(diagram)
+    assert set(expected["s"].tolist()) == {0, 3, 23}
+    assert set(expected["phase"].tolist()) == {1, 2}
+    # the clock sends tock every fourth update (seven times in 3 s); the
+    # first, at t = 0.4 with u > 0, sums 3 + 20 and enters Sum 0.4 s into Work
+    assert expected["c"][-1] == 7 and not expected["held"].any()
+    assert expected["y"][4] == pytest.approx(23.4)
+    for loader in (load_model, load_model_strict):
+        loaded = loader(json.loads(json.dumps(document))).diagram
+        assert json.dumps(_document(loaded)) == json.dumps(document)
+        got = _outputs(loaded)
+        for name in expected:
+            assert np.array_equal(got[name], expected[name]), name
+
+
 @pytest.mark.parametrize("wake", ["guard", "step"])
 def test_a_chart_without_a_period_round_trips(wake):
     chart = {
