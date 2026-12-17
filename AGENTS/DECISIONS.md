@@ -23,6 +23,64 @@ format.
 
 <!-- Newest first. When adding, insert above existing entries. -->
 
+## DEC-038: A state machine's chart form is one masked update, read through a grammar
+
+**Status**: Proposed (landed with the code; for the maintainer to accept)
+
+### Context
+
+The flat machine of DEC-026 has no wake on an edge or a call, no regions
+active together, no events, no update at time zero, no actions in execution
+order, no typed or vector data, no math functions, no numbered active state,
+no history and one transition per update. It has three execution paths (a
+host callback, a padded-array path, a zero-crossing path) and two compilers;
+each feature added to it would be added five times.
+
+### Decision
+
+The flat machine stays as DEC-026 describes it. A second, opt-in form of the
+same block (`StateMachine.from_chart`, `library/state_chart.py`) is written
+as a chart document and runs as one function: the chart's structure is walked
+in Python while the update is traced, every guard is a boolean and every
+write is `where(taken, new, old)`. Guards and actions are parsed with `ast`,
+checked against a grammar and compiled to closures, for both loaders
+(DEC-035's rule; the grammar is wider, with a fixed list of functions,
+indexing and conditional values). Data is declared with a type, a shape and
+a start value. The document is written whole under one key (`chart`) that a
+flat machine's definition does not have.
+
+### Rationale
+
+- Execution order falls out of threading one environment through masked
+  statements; so do regions in order and events as flags. There is one path,
+  and it is pure: `jit`, `vmap` and `grad` need nothing more.
+- One grammar walker means the permissive and the strict loader cannot
+  disagree, and no source text is run.
+- A separate form keeps every existing machine, port list and document byte
+  for byte (pinned by digest in the tests).
+
+### Alternatives considered
+
+- Extending the flat machine option by option: rejected, five implementations
+  of each, and its guards-before-actions order is what charts need changed.
+- A new block kind: rejected, the document, the exporter and the tools that
+  find a `StateMachine` already key on this one.
+- A program counter and a `while_loop` for junction paths: rejected for now;
+  backtracking needs a stack, and unrolling to a stated bound is exact for
+  a loop that stays within it.
+
+### Consequences
+
+Every guard and action is evaluated in every update, with the ones not taken
+masked out: a guard cannot protect a later expression, a junction loop is
+traced once per allowed visit, and a NaN in a branch not taken can reach a
+gradient. A sent event is a flag for the rest of the update, not a recursive
+run of the chart. Coverage, `check_structure` and `StateMachineBuilder` are
+for the flat form. DEC-026's "no hierarchy, no events" now describes the flat
+form only.
+
+---
+
 ## DEC-037: A renamed port's old name loads with a DeprecationWarning for two minor releases
 
 **Status**: Accepted
