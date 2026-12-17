@@ -275,36 +275,87 @@ class Demux(LeafSystem):
     ``a``, ``b``, ``c``; given a 2-D input of shape ``(n_outputs, k)``
     it produces ``n_outputs`` outputs of shape ``(k,)``.
 
+    With ``widths`` the input is cut into consecutive pieces of those
+    lengths instead, which may differ: ``Demux(widths=[1, 3, 2])`` sends
+    elements ``[0]``, ``[1:4]`` and ``[4:6]`` of a 6-vector to its three
+    outputs, each a vector of its stated width (shape ``(1,)`` for a width
+    of 1).  The input's leading axis must be as long as the widths' sum.
+
     Internally this is index-based slicing along axis 0, which is fully
     differentiable through every output port (each output picks one
     slice of the input vector).
 
     Input ports:
         (0) The vector or array signal to split. Its leading axis must
-            have length ``n_outputs``.
+            have length ``n_outputs``, or the sum of ``widths``.
 
     Output ports:
         (0..n_outputs-1) The components of the input signal.
+
+    Parameters:
+        n_outputs:
+            The number of outputs; may be omitted when ``widths`` is given.
+        widths:
+            Positive integers, the length of each output; default None
+            (one element per output).
     """
 
-    def __init__(self, n_outputs, **kwargs):
+    @parameters(static=["widths"])
+    def __init__(self, n_outputs=None, widths=None, **kwargs):
         super().__init__(**kwargs)
+
+        if widths is not None:
+            widths = [int(w) for w in widths]
+            if any(w < 1 for w in widths):
+                raise BlockParameterError(
+                    message=(
+                        f"Demux block {self.name}: widths must be positive "
+                        f"integers, got {widths}."
+                    ),
+                    system=self,
+                    parameter_name="widths",
+                )
+            if n_outputs is not None and int(n_outputs) != len(widths):
+                raise BlockParameterError(
+                    message=(
+                        f"Demux block {self.name}: n_outputs={n_outputs} but "
+                        f"{len(widths)} widths were given."
+                    ),
+                    system=self,
+                    parameter_name="widths",
+                )
+            n_outputs = len(widths)
+        elif n_outputs is None:
+            raise BlockParameterError(
+                message=f"Demux block {self.name} needs n_outputs or widths.",
+                system=self,
+                parameter_name="n_outputs",
+            )
 
         self.declare_input_port()
 
-        # Helper closure so each output port captures its own ``i``.
-        def _declare_output(i):
+        # Helper closure so each output port captures its own slice.
+        def _declare_output(i, start, stop):
             def _compute_output(_time, _state, *inputs, **_params):
                 (input_vec,) = inputs
-                return input_vec[i]
+                if widths is None:
+                    return input_vec[i]
+                return input_vec[start:stop]
 
             self.declare_output_port(
                 _compute_output,
                 prerequisites_of_calc=[self.input_ports[0].ticket],
             )
 
+        edges = np.concatenate([[0], np.cumsum(widths)]) if widths else None
         for i in range(int(n_outputs)):
-            _declare_output(i)
+            if widths is None:
+                _declare_output(i, None, None)
+            else:
+                _declare_output(i, int(edges[i]), int(edges[i + 1]))
+
+    def initialize(self, widths=None):
+        pass
 
 
 
