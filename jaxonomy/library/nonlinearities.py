@@ -75,6 +75,13 @@ class DeadZone(FeedthroughBlock):
             a sigmoid-blended kernel so gradients flow through the dead
             zone region; the output then has no discontinuity at
             ``|x| = half_range`` and no zero-crossing events are declared.
+        lower_value: Lower edge of the dead zone; default ``-half_range``.
+        upper_value: Upper edge of the dead zone; default ``half_range``.
+            Giving either makes the band ``(lower_value, upper_value)``,
+            which need not be symmetric about zero and is hard mode only;
+            the output is zero strictly inside it. With ``output_shifted``
+            the output is ``u - upper_value`` above the band and
+            ``u - lower_value`` below it.
         sharpness: Positive scalar; default ``10.0``. Only used in smooth
             mode. Larger values give a tighter approximation to the hard
             dead zone (with smaller gradients inside the band).
@@ -113,13 +120,18 @@ class DeadZone(FeedthroughBlock):
         the block byte-equivalent to phase 1.
     """
 
-    @parameters(dynamic=["half_range", "sharpness"], static=["mode", "output_shifted"])
+    @parameters(
+        dynamic=["half_range", "sharpness", "lower_value", "upper_value"],
+        static=["mode", "output_shifted"],
+    )
     def __init__(
         self,
         half_range=1.0,
         mode="hard",
         sharpness=10.0,
         output_shifted=False,
+        lower_value=None,
+        upper_value=None,
         **kwargs,
     ):
         if mode not in ("hard", "smooth"):
@@ -157,9 +169,38 @@ class DeadZone(FeedthroughBlock):
             )
         self.mode = mode
         self.output_shifted = output_shifted
+        self._asymmetric = lower_value is not None or upper_value is not None
+        if self._asymmetric:
+            if mode == "smooth":
+                raise BlockParameterError(
+                    message=(
+                        f"DeadZone block {self.name}: mode='smooth' needs a "
+                        "symmetric band; use half_range, not lower_value / "
+                        "upper_value."
+                    ),
+                    system=self,
+                    parameter_name="lower_value",
+                )
+            lo = -half_range if lower_value is None else lower_value
+            hi = half_range if upper_value is None else upper_value
+            if not lo < hi:
+                raise BlockParameterError(
+                    message=(
+                        f"DeadZone block {self.name}: lower_value ({lo}) must "
+                        f"be below upper_value ({hi})."
+                    ),
+                    system=self,
+                    parameter_name="lower_value",
+                )
 
     def initialize(
-        self, half_range, mode="hard", sharpness=10.0, output_shifted=False
+        self,
+        half_range,
+        mode="hard",
+        sharpness=10.0,
+        output_shifted=False,
+        lower_value=None,
+        upper_value=None,
     ):
         if mode != self.mode:
             raise ValueError(
@@ -170,10 +211,24 @@ class DeadZone(FeedthroughBlock):
                 "DeadZone: output_shifted cannot be changed after initialization"
             )
 
+    def _band(self, params):
+        """The band's lower and upper edges; ``half_range`` sets the missing ones."""
+        hr = params["half_range"]
+        lo = params.get("lower_value")
+        hi = params.get("upper_value")
+        return (-hr if lo is None else lo), (hr if hi is None else hi)
+
     def _dead_zone(self, x, **params):
         if self.mode == "smooth":
             # T-115-followup-deadzone-backlash: differentiable variant.
             return soft_dead_zone(x, params["half_range"], params["sharpness"])
+        if self._asymmetric:
+            lo, hi = self._band(params)
+            inside = (x > lo) & (x < hi)
+            if self.output_shifted:
+                shifted = npa.where(x >= hi, x - hi, x - lo)
+                return npa.where(inside, x * 0, shifted)
+            return npa.where(inside, x * 0, x)
         hr = params["half_range"]
         if self.output_shifted:
             # T-115-followup-deadzone-bilinear: shifted-output variant.
@@ -186,11 +241,11 @@ class DeadZone(FeedthroughBlock):
 
     def _lower_limit_event_value(self, _time, _state, *inputs, **params):
         (u,) = inputs
-        return u + params["half_range"]
+        return u - self._band(params)[0]
 
     def _upper_limit_event_value(self, _time, _state, *inputs, **params):
         (u,) = inputs
-        return u - params["half_range"]
+        return u - self._band(params)[1]
 
     def initialize_static_data(self, context):
         # Add zero-crossing events so ODE solvers can't try to integrate
