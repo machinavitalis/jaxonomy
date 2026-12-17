@@ -1533,6 +1533,24 @@ class LeafSystem(SystemBase, metaclass=InitializeParameterResolver):
         )
         self._state_update_events[event_index] = event
 
+    def declare_step_update(self, callback: Callable):
+        """Declare a discrete-state update applied once at the start of every
+        major step of a simulation, after the step's timed updates and events.
+
+        The callback has the signature of a periodic update,
+        `callback(time, state, *inputs, **parameters) -> xd_plus`, and sees the
+        inputs as they are when the step begins.  A major step is the span the
+        simulator takes between two events (a timed update, a zero-crossing, the
+        end of the run) or `max_major_step_length`; so the update runs at as many
+        times as the step sequence has, and a model's result depends on that
+        sequence.  The ODE solver's own internal steps within a major step do not
+        count.
+
+        Only one step update per block; none runs for a block outside a
+        simulation.
+        """
+        self._step_update_callback = self.wrap_callback(callback)
+
     def declare_default_mode(self, mode: int):
         self._default_mode = mode
 

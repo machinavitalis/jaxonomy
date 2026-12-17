@@ -826,6 +826,8 @@ FACTORIES = _single_kinds({
     "core.CrossingDetector": (lambda: library.CrossingDetector(offset=0.5, direction="rising", name="blk")),
     "core.DirectLookupTable": (lambda: library.DirectLookupTable(np.arange(6.0).reshape(2, 3), n_indices=2, out_of_range="error", name="blk")),
     "core.IndexAssignment": (lambda: library.IndexAssignment(indices=[0, 2], name="blk")),
+    "core.Memory": (lambda: library.Memory(np.array([1.0, 2.0]), name="blk")),
+    "core.Merge": (lambda: library.Merge(2, 3.0, name="blk")),
     "core.Selector": (
         lambda: library.Selector(select="column", out_of_range="error", name="blk")
     ),

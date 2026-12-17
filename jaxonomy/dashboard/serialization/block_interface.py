@@ -1735,6 +1735,8 @@ _fcn_map = MappingProxyType(
         "core.DirectLookupTable": _wrap(library.DirectLookupTable),
         "core.IndexAssignment": _wrap(library.IndexAssignment),
         "core.Selector": _wrap(library.Selector),
+        "core.Memory": _wrap(library.Memory),
+        "core.Merge": _wrap(library.Merge),
         "core.MagnitudeAngleToComplex": _wrap(library.MagnitudeAngleToComplex),
         "core.RealImagToComplex": _wrap(library.RealImagToComplex),
         "core.SecondOrderIntegrator": _wrap(library.SecondOrderIntegrator),

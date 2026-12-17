@@ -2219,6 +2219,13 @@ class Simulator:
             if getattr(s, "_continuous_projection", None) is not None
         ]
 
+        # Blocks that declare an update at the start of every major step
+        # (``LeafSystem.declare_step_update``).  Collected once; when empty
+        # (the default) ``_major_step`` skips the block at trace time.
+        self._step_update_leaves = [
+            s for s in _leaves if getattr(s, "_step_update_callback", None) is not None
+        ]
+
         # T-113 Phase 1: opt-in per-major-step DAE drift trace.
         # ``False`` (default) disables the trace entirely — no monitor
         # constructed and the simulator's ``_major_step`` skips the
@@ -3945,6 +3952,15 @@ class Simulator:
             context, timed_events
         )
         logger.debug("Terminate early after discrete update: %s", terminate_early)
+
+        # Per-major-step updates (``declare_step_update``): each block stores
+        # what its inputs are now, with the step's timed updates and events
+        # applied, before the step integrates.
+        for _sys in self._step_update_leaves:
+            _xd = _sys._step_update_callback(context)
+            context = context.with_subcontext(
+                _sys.system_id, context[_sys.system_id].with_discrete_state(_xd)
+            )
         sliding = sim_state.sliding
         if sliding is not None:
             t_step0 = context.time
