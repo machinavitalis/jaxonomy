@@ -1749,6 +1749,9 @@ class UnitDelay(LeafSystem):
     downstream discrete-time blocks updating at the same time tₖ will still see the
     value of x⁻(tₖ), the value of the internal state prior to the update.
 
+    The first update is at `t0`, so the output is `initial_state` on
+    `[0, dt)`, `u(0)` on `[dt, 2dt)`, `u(dt)` on `[2dt, 3dt)`, and so on.
+
     Input ports:
         (0) The input signal.
 
@@ -1793,7 +1796,7 @@ class UnitDelay(LeafSystem):
         if self._dtype is not None:
             initial_state = npa.asarray(initial_state).astype(self._dtype)
         self.configure_periodic_update(
-            self._periodic_update_idx, self._update, period=self.dt, offset=self.dt
+            self._periodic_update_idx, self._update, period=self.dt, offset=0.0
         )
 
         self.configure_output_port(

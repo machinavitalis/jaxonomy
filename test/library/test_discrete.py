@@ -1067,7 +1067,6 @@ class TestUnitDelay:
             plt.show()
 
         ud_chirp_sol = results.outputs["chirp"][:-1]
-        ud_chirp_sol[0] *= 0.0
         assert jnp.allclose(results.outputs["y"][1:, 0], results.outputs["ramp"][:-1])
         assert jnp.allclose(results.outputs["y"][1:, 1], ud_chirp_sol)
 

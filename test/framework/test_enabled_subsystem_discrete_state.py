@@ -100,7 +100,7 @@ _ENABLE = dict(amplitude=1.0, pulse_width=0.45, period=0.95, name="enable")
 
 @pytest.mark.parametrize(
     "state_mode, count",
-    [("hold", 7.0), ("free", 12.0), ("reset", 3.0)],
+    [("hold", 8.0), ("free", 13.0), ("reset", 3.0)],
 )
 def test_state_mode_holds_frees_or_resets_the_discrete_state(state_mode, count):
     block = EnabledSubsystem(_counter(), n_inputs=0, state_mode=state_mode, name="blk")
@@ -123,8 +123,8 @@ def test_hold_output_mode_with_a_discrete_submodel():
     )
     t, y = _run(block, 0.8, enable=library.Pulse(**_ENABLE))
     # Disabled from 0.4275: the output holds its last sample, at 0.4.
-    assert y[-1] == pytest.approx(3.0)
-    assert y[np.searchsorted(t, 0.4 + 1e-9)] == pytest.approx(3.0)
+    assert y[-1] == pytest.approx(4.0)
+    assert y[np.searchsorted(t, 0.4 + 1e-9)] == pytest.approx(4.0)
 
 
 def test_a_submodel_at_two_rates_is_refused():
@@ -168,4 +168,4 @@ def test_a_discrete_submodel_round_trips_through_the_model_format():
         loaded, loaded.create_context(), (0.0, 1.35),
         recorded_signals={"y": loaded["blk"].output_ports[0]},
     )
-    assert float(np.asarray(r.outputs["y"])[-1]) == 7.0
+    assert float(np.asarray(r.outputs["y"])[-1]) == 8.0

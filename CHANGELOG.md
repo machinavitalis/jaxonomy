@@ -29,6 +29,8 @@ Pure internal refactors live in commits, not here.
 ### Changed
 
 - **An ill-posed acausal network is read from its structure** (`AcausalCompiler`, `AcausalModelError`): before any alias is eliminated, the network's equations are matched against its unknowns and split into over- and under-determined blocks (Dulmage–Mendelsohn), so two grounds on one node, voltage sources in parallel or two opposed sources raise the same error whatever order they were connected in. The error lists both blocks, what the over-determined one holds only if (`vs1_v = vs3_v`), and the parts in parallel; voltage sources in parallel read "structurally singular" where they read a count mismatch. A speed from an input prescribed on an inertia or a mass, whose torque or force would be that speed's derivative, raises `AcausalModelError` naming the input and its part, and what to give instead, where the compiler failed in its own printer.
+- **A unit delay takes its first input at `t0`** (`UnitDelay`): the output is `initial_state` on `[0, dt)`, `u(0)` on `[dt, 2dt)`, `u(dt)` on `[2dt, 3dt)`; `initial_state` used to hold to `2dt` and `u(0)` was never taken. A signal that differs from `initial_state` at `t0` reaches the output one period earlier, and a loop counting samples through a `UnitDelay` counts one more.
+- **`Saturate` takes one limit** (`Saturate(upper_limit=1.0)`, `Saturate(lower_limit=-1.0)`): the side left unset is unbounded.
 
 ### Fixed
 

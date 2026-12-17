@@ -938,6 +938,17 @@ def _inject_saturate_limit_kwarg(cls):
                 )
             kwargs["upper_limit"] = float(limit)
             kwargs["lower_limit"] = -float(limit)
+        # A side left unset is unbounded.  Fill it before the decorator
+        # snapshots the parameters, which would otherwise hold ``None``.
+        # (Positional order: upper_limit, enable_dynamic_upper_limit,
+        # lower_limit, ...)
+        for side, inf, pos in (("upper", np.inf, 0), ("lower", -np.inf, 2)):
+            if (
+                len(args) <= pos
+                and kwargs.get(f"{side}_limit") is None
+                and not kwargs.get(f"enable_dynamic_{side}_limit", False)
+            ):
+                kwargs[f"{side}_limit"] = inf
         _orig_init(self, *args, **kwargs)
 
     # @wraps(_orig_init) above sets __wrapped__ so inspect.signature() follows
