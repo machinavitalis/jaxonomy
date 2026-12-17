@@ -209,7 +209,13 @@ def _check_submodel_diagram(
         if kinds:
             held.append(f"{leaf.name_path_str!r} ({', '.join(kinds)})")
     if held:
-        if advances_discrete_state:
+        if advances_discrete_state and not advances_continuous_state:
+            reason = (
+                "The container advances the submodel's discrete state, once per "
+                "trigger event; its blocks must hold no continuous state, "
+                "zero-crossing events or mass matrix."
+            )
+        elif advances_discrete_state:
             reason = (
                 "The container advances the submodel's continuous and discrete "
                 "state; its blocks must hold no zero-crossing events or mass "

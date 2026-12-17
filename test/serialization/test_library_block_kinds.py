@@ -618,15 +618,15 @@ def test_container_with_python_code_refuses_export(make):
         (
             lambda: library.UnitDelay(0.1, initial_state=0.0, name="state"),
             "discrete state",
-            lambda sub: library.TriggeredSubsystem(
-                sub, n_inputs=1, sample_period=0.1, name="blk"
+            lambda sub: ZeroCrossingTriggeredSubsystem(
+                sub, n_inputs=1, name="blk"
             ),
         ),
         (
             lambda: library.ZeroOrderHold(0.1, name="state"),
             "periodic",
-            lambda sub: library.TriggeredSubsystem(
-                sub, n_inputs=1, sample_period=0.1, name="blk"
+            lambda sub: ZeroCrossingTriggeredSubsystem(
+                sub, n_inputs=1, name="blk"
             ),
         ),
     ],

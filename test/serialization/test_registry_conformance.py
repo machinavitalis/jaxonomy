@@ -769,7 +769,7 @@ FACTORIES = _single_kinds({
     ),
     "core.Power": (lambda: library.Power(exponent=2.0, name="blk")),
     "core.Product": (lambda: library.Product(2, operators="*/", name="blk")),
-    "core.ProductOfElements": (lambda: library.ProductOfElements(axis=1, name="blk")),
+    "core.ProductOfElements": (lambda: library.ProductOfElements(name="blk")),
     "core.Pulse": (lambda: library.Pulse(period=2.0, name="blk")),
     "core.Quantizer": (lambda: library.Quantizer(interval=0.5, name="blk")),
     "core.Ramp": (lambda: library.Ramp(slope=2.0, name="blk")),
@@ -865,7 +865,7 @@ FACTORIES = _single_kinds({
     ),
     "core.Step": (lambda: library.Step(step_time=0.5, name="blk")),
     "core.Stop": (lambda: library.Stop(name="blk")),
-    "core.SumOfElements": (lambda: library.SumOfElements(axis=0, name="blk")),
+    "core.SumOfElements": (lambda: library.SumOfElements(name="blk")),
     "core.TransferFunction": (
         lambda: library.TransferFunction(num=[1.0], den=[1.0, 1.0], name="blk")
     ),
