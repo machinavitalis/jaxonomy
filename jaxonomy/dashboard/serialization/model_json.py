@@ -251,6 +251,12 @@ class StateMachine:
     links: list[StateMachineTransition] = None
     nodes: list[StateMachineState] = None
     entry_point: StateMachineEntryPoint = None
+    # The chart document of a machine in chart form (docs/state_charts.md),
+    # which then has no nodes, links or entry point. Left out of a flat
+    # machine's document, so those are written as before.
+    chart: Optional[dict] = dataclasses.field(
+        default=None, metadata=config(exclude=lambda value: value is None)
+    )
 
 
 @dataclasses.dataclass

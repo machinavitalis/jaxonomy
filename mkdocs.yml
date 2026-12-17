@@ -143,6 +143,7 @@ nav:
   - API Reference:
       - framework.md
       - library.md
+      - State machines in chart form: state_charts.md
       - expression.md
       - simulation.md
       - optimization.md

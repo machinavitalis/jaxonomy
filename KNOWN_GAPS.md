@@ -444,14 +444,42 @@ Each entry has the same shape:
   (`test/library/test_state_machine_guards_on_entry.py`)
   (`test/framework/test_hierarchical_sm_simulation.py`,
   `test/framework/test_hierarchical_sm.py`)
-- **What doesn't**: orthogonal (parallel) regions, history states, and
-  events or messages between state machines (they communicate through
-  signals only); a periodic chart (`time_mode="discrete"`) takes one
-  transition per update; a zero-crossing chart's chain is traced as a
-  1000-step loop for every event when the run is differentiated; a
-  loop that never settles is raised from the run's record (by `simulate`,
-  `simulate_batch`, `FastRestartSimulator`, `simulate_distributed` and the
-  optimization runners) only once the run ends
+- **What works, chart form** (`StateMachine.from_chart`,
+  `docs/state_charts.md`): regions active together and updated in a
+  stated order, states inside states with memory of the last child,
+  junctions with a bounded loop, local and output events, a wake on an
+  edge of an input (sampled or located in time), at every major step,
+  or on its guards, an update at the start time, several transitions per
+  update, declared data (integer types
+  that saturate or wrap, vectors with element assignment, internal data
+  that is no port), math functions, numbered active-state outputs, and
+  guards and actions in execution order; in the model document and
+  through both loaders (`test/library/test_state_chart.py`,
+  `test/serialization/test_state_chart_round_trip.py`)
+- **What doesn't**: in the flat form, orthogonal (parallel) regions,
+  history states and events; a periodic flat chart
+  (`time_mode="discrete"`) takes one transition per update, first at
+  `t = dt`; a float written to an integer output is refused in the run,
+  not when the machine is built; each entry action of the initial state
+  runs alone, and one that reads what another assigned is refused with
+  a message that blames an input; a zero-crossing chart's chain is
+  traced as a 1000-step loop for every event when the run is
+  differentiated; a loop that never settles is raised from the run's
+  record (by `simulate`, `simulate_batch`, `FastRestartSimulator`,
+  `simulate_distributed` and the optimization runners) only once the
+  run ends. In the chart form: `"wake": "step"` updates at the run's
+  major steps, not at each of the ODE solver's own accepted steps, so its
+  result depends on the step sequence; a sent event is a flag for the rest of the update, it does not
+  run the receiving states at once; no transition between two regions
+  of one parallel state; no fixed-point, enumerated or structured data,
+  and integer arithmetic saturates or wraps on assignment, not at each
+  operation; every guard and action is evaluated in every update with
+  the ones not taken masked out, so a junction loop is traced once per
+  allowed visit; no coverage recording, `check_structure` or
+  `exit_transitions`; `StateMachineBuilder` builds flat machines only;
+  no chart was checked against an independent implementation. No
+  messages between machines in either form (they communicate through
+  signals; an output event wired to another chart's trigger is a call)
 
 ### Coverage — scope
 

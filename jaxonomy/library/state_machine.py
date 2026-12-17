@@ -7,6 +7,7 @@ StateMachine which meets the specification from design.
 import ast
 from collections import namedtuple
 import dataclasses
+import json
 from dataclasses import dataclass, field
 import inspect
 from typing import List, Callable, Dict, NamedTuple, Optional
@@ -25,9 +26,11 @@ from jaxonomy.framework.error import (
 from ..backend import numpy_api as npa
 from ..framework import LeafSystem, DependencyTicket
 from ..framework import event as _event
+from .state_chart import ChartError, ChartProgram, compile_chart
 
 
 __all__ = [
+    "ChartError",
     "ChartStructure",
     "ChartTransition",
     "StateMachine",
@@ -53,6 +56,16 @@ UNSETTLED_FIELDS = ("unsettled_time", "unsettled_loop")
 # reports each exit guard's outcome.
 COVERAGE_COUNTS = "transition_counts"
 COVERAGE_OUTCOMES = "guard_outcomes"
+
+# A chart-form machine whose triggers are sampled at its period keeps each
+# trigger's last sample (positive or not) in this field.
+TRIGGER_FIELD = "chart_trigger_previous"
+
+_EDGE_DIRECTIONS = {
+    "rising": "negative_then_non_negative",
+    "falling": "positive_then_non_positive",
+    "either": "crosses_zero",
+}
 
 
 class ChartTransition(NamedTuple):
@@ -640,6 +653,24 @@ class StateMachine(LeafSystem):
     and the first update is at ``t = dt``: a guard that holds on entry fires at
     the next update, and a cycle of guards that hold steps once per update.
 
+    An output keeps the type its entry action gives it. An integer or a
+    boolean written to a float output is widened; a float written to an
+    integer output is refused when the action is first run or traced (in
+    the run, not when the machine is built). Each entry action of the initial
+    state is compiled and run alone: it reads a name only after assigning it
+    in the same action string, not what another entry action assigned. Every
+    variable an action assigns is an output port.
+
+    **Chart form.** A machine built from a chart document
+    (:meth:`from_chart`, or a ``core.StateMachine`` whose definition holds a
+    ``chart``) runs by other rules, stated in ``docs/state_charts.md``:
+    regions active together, states inside states with memory of the last
+    child, junctions, events, a wake on an edge of an input, an update at the
+    start time, several transitions per update, data declared with a type
+    and a shape (as an output or as internal data that is no port), and
+    guards and actions run in execution order. What is written above and
+    below describes the flat form, which the chart form leaves as it was.
+
     Input ports:
         User specified.
 
@@ -673,6 +704,11 @@ class StateMachine(LeafSystem):
             false, -1 when its source state is not active. Both are in the
             order of :attr:`exit_transitions`. The guards stay in the chart.
             Default is False.
+        chart:
+            A chart document, or one compiled by
+            :func:`jaxonomy.library.state_chart.compile_chart`: the machine
+            is in chart form and ``sm_data``, ``inputs`` and ``outputs`` are
+            not read. Use :meth:`from_chart`.
     """
 
     def __init__(
@@ -687,12 +723,14 @@ class StateMachine(LeafSystem):
         accelerate_with_jax: bool = False,
         definition=None,
         record_coverage: bool = False,
+        chart=None,
         **kwargs,
     ):
         super().__init__(name=name, ui_id=ui_id)
         self.dt = dt
         self.definition = definition
         self.record_coverage = bool(record_coverage)
+        self._chart = None
 
         if time_mode not in ["discrete", "agnostic"]:
             raise BlockInitializationError(
@@ -709,6 +747,10 @@ class StateMachine(LeafSystem):
                 "Must use JAX numerical backend when accelerate_with_jax=True",
                 system=self,
             )
+
+        if chart is not None:
+            self._init_chart(chart, time_mode)
+            return
 
         try:
             sm_data = _validate_sm_data(sm_data)
@@ -953,6 +995,170 @@ class StateMachine(LeafSystem):
                 + [port.ticket for port in self.input_ports],
                 requires_inputs=True,
             )
+
+    @classmethod
+    def from_chart(cls, chart: dict, dt=None, time_mode: str = None, name: str = None, **kwargs):
+        """A machine in chart form, from a chart document (``docs/state_charts.md``).
+
+        ``dt`` gives the period of a chart that wakes on its period, or the
+        period its triggers are sampled at; without it the chart runs in
+        zero-crossing time (``time_mode="agnostic"``), woken by its triggers'
+        edges or by its guards, each located in time, or at every major step
+        of the run.
+        """
+        from jaxonomy.dashboard.serialization import model_json
+
+        if time_mode is None:
+            time_mode = "agnostic" if dt is None else "discrete"
+        definition = model_json.StateMachine(
+            nodes=[], links=[], chart=json.loads(json.dumps(chart))
+        )
+        return cls(
+            sm_data=None, chart=chart, dt=dt, time_mode=time_mode, name=name,
+            definition=definition, **kwargs,
+        )
+
+    def _init_chart(self, chart, time_mode):
+        """Declare the ports, state and events of a chart-form machine."""
+        if self.record_coverage:
+            raise BlockInitializationError(
+                "Coverage is recorded for a flat machine only, not for one in "
+                "chart form",
+                system=self,
+            )
+        try:
+            program = (
+                chart if isinstance(chart, ChartProgram) else compile_chart(chart, time_mode)
+            )
+        except ChartError as e:
+            raise ChartError(f"StateMachine {self.name!r}: {e}") from None
+        self._chart = program
+        self._sm = None
+        self._exits = []
+        self._accelerate_with_jax = False
+        self.time_mode = time_mode
+        discrete = time_mode == "discrete"
+
+        self._input_names = list(program.inputs)
+        for name in self._input_names:
+            self.declare_input_port(name)
+        self._output_names = list(program.outputs)
+
+        fields = {k: jnp.asarray(v) for k, v in program.initial_fields().items()}
+        self._chart_sampled = discrete and program.wake == "trigger"
+        if self._chart_sampled:
+            fields[TRIGGER_FIELD] = jnp.zeros(len(program.triggers), dtype=bool)
+        if not discrete:
+            fields["unsettled_time"] = jnp.array(0.0)
+            fields["unsettled_loop"] = jnp.full(1, -1, dtype=jnp.int32)
+        self.DiscreteStateType = namedtuple("DiscreteStateType", list(fields))
+        self.output_port_params = {
+            k: {"dtype": fields[k].dtype, "shape": fields[k].shape}
+            for k in self._output_names
+        }
+        self.declare_discrete_state(
+            default_value=self.DiscreteStateType(**fields), as_array=False
+        )
+
+        def _make_output_callback(o_port_name):
+            def _output(time, state, *inputs, **parameters):
+                return getattr(state.discrete_state, o_port_name)
+
+            return _output
+
+        for o_port_name in self._output_names:
+            self.declare_output_port(
+                _make_output_callback(o_port_name),
+                name=o_port_name,
+                prerequisites_of_calc=[DependencyTicket.xd],
+                requires_inputs=False,
+            )
+
+        if discrete:
+            self.declare_periodic_update(
+                self._chart_periodic, period=self.dt, offset=0.0
+            )
+        elif program.wake == "trigger":
+            for k, (trigger, _, edge) in enumerate(program.triggers):
+                guard, reset = self._chart_trigger_callbacks(k)
+                self.declare_zero_crossing(
+                    guard=guard,
+                    reset_map=reset,
+                    direction=_EDGE_DIRECTIONS[edge],
+                    name=f"trigger:{trigger}",
+                )
+        elif program.wake == "step":
+            self.declare_step_update(self._chart_periodic)
+        else:
+            self.declare_zero_crossing(
+                guard=self._chart_guard,
+                reset_map=self._chart_reset,
+                direction="non_negative",
+            )
+
+    def _chart_periodic(self, _time, state, *inputs, **params):
+        program = self._chart
+        fields = state.discrete_state._asdict()
+        named = dict(zip(self._input_names, inputs))
+        woke, run, kept = None, True, {}
+        if self._chart_sampled:
+            previous = fields.pop(TRIGGER_FIELD)
+            now = npa.array(
+                [
+                    npa.reshape(npa.asarray(named[port]) > 0, ())
+                    for _, port, _ in program.triggers
+                ]
+            )
+            woke, run = {}, npa.asarray(False)
+            for k, (trigger, _, edge) in enumerate(program.triggers):
+                rose = npa.logical_and(now[k], npa.logical_not(previous[k]))
+                fell = npa.logical_and(previous[k], npa.logical_not(now[k]))
+                woke[trigger] = {
+                    "rising": rose,
+                    "falling": fell,
+                    "either": npa.logical_or(rose, fell),
+                }[edge]
+                run = npa.logical_or(run, woke[trigger])
+            kept[TRIGGER_FIELD] = now
+        new, _ = program.update(fields, named, woke, run)
+        return self.DiscreteStateType(**new, **kept)
+
+    def _chart_trigger_callbacks(self, k):
+        trigger, port, _ = self._chart.triggers[k]
+
+        def _guard(_time, state, *inputs, **parameters):
+            value = dict(zip(self._input_names, inputs))[port]
+            return npa.where(npa.reshape(npa.asarray(value) > 0, ()), 1.0, -1.0)
+
+        def _reset(_time, state, *inputs, **parameters):
+            named = dict(zip(self._input_names, inputs))
+            new, _ = self._chart.update(
+                state.discrete_state._asdict(), named, {trigger: True}
+            )
+            return state.with_discrete_state(value=self.DiscreteStateType(**new))
+
+        return _guard, _reset
+
+    def _chart_guard(self, _time, state, *inputs, **parameters):
+        named = dict(zip(self._input_names, inputs))
+        fire = self._chart.can_fire(state.discrete_state._asdict(), named)
+        fire = npa.logical_and(fire, self._settled(state))
+        return npa.where(fire, 1.0, -1.0)
+
+    def _chart_reset(self, time, state, *inputs, **parameters):
+        named = dict(zip(self._input_names, inputs))
+        xd = state.discrete_state
+        new, _ = self._chart.update(xd._asdict(), named)
+        unsettled = self._chart.can_fire(new, named)
+        if not isinstance(unsettled, jax.core.Tracer):
+            self._report_unsettled(unsettled, None, None, time)
+        new["unsettled_time"] = npa.where(
+            unsettled, npa.asarray(time, dtype=xd.unsettled_time.dtype), xd.unsettled_time
+        )
+        new["unsettled_loop"] = npa.where(
+            unsettled, npa.zeros_like(xd.unsettled_loop), xd.unsettled_loop
+        )
+        return state.with_discrete_state(value=self.DiscreteStateType(**new))
 
     def _create_discrete_state_type(self, include_state_idx=True):
         if include_state_idx:
@@ -1348,6 +1554,16 @@ class StateMachine(LeafSystem):
         if not flags.any():
             return
         i = int(np.argmax(flags))
+        if self._chart is not None:
+            times = np.atleast_1d(np.asarray(time, dtype=float)).reshape(-1)
+            t = times[i] if times.size == flags.size else times[0]
+            raise BlockRuntimeError(
+                f"StateMachine {self.name!r} made {self._chart.passes} passes at "
+                f"t={t:g} and a transition can still be taken, so the chart "
+                "never settles. Make one guard of the loop false after its "
+                "transition, or state a larger transitions_per_update.",
+                system=self,
+            )
 
         def _member(x):
             x = np.atleast_1d(np.asarray(x))
@@ -1605,6 +1821,8 @@ class StateMachine(LeafSystem):
     @property
     def state_names(self) -> list:
         """The chart's state names, in state index order."""
+        if self._chart is not None:
+            return self._chart.state_names
         return [
             st.name if st.name is not None else f"state {idx}"
             for idx, st in self._sm.states.items()
@@ -1615,6 +1833,7 @@ class StateMachine(LeafSystem):
         those it can never leave once in them (no exit to another state),
         by name. Read from the compiled chart, whether it was built or
         loaded; a transition whose guard is the constant false is no exit."""
+        self._flat_only("check_structure")
         names = dict(zip(self._sm.states, self.state_names))
         exits = {
             idx: {
@@ -1634,14 +1853,23 @@ class StateMachine(LeafSystem):
             dead_ends=tuple(names[i] for i in self._sm.states if not exits[i]),
         )
 
+    def _flat_only(self, what: str) -> None:
+        if self._chart is not None:
+            raise ValueError(
+                f"StateMachine {self.name!r} is in chart form; {what} reads a "
+                "flat machine's transition table."
+            )
+
     @property
     def initial_state_name(self) -> str:
+        self._flat_only("initial_state_name")
         return dict(zip(self._sm.states, self.state_names))[self._sm.initial_state]
 
     @property
     def exit_transitions(self) -> list:
         """Every exit transition as a :class:`ChartTransition`, in priority
         order within each source state: the order of the coverage signals."""
+        self._flat_only("exit_transitions")
         names = dict(zip(self._sm.states, self.state_names))
         guards = {}
         if self.definition is not None:

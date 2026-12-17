@@ -1113,6 +1113,25 @@ def StateMachineBlock(
     **kwargs,
 ):
     inputs_, outputs_ = _process_user_define_ports(block_spec)
+    chart = getattr(state_machine_diagram, "chart", None)
+    if chart is not None:
+        # A machine in chart form: its guards and actions are read through a
+        # grammar (library.state_chart), by this loader and the strict one.
+        program = sm_lib.compile_chart(chart, block_spec.time_mode)
+        if program.inputs != inputs_ or program.outputs != outputs_:
+            raise sm_lib.ChartError(
+                f"the node's ports ({inputs_} in, {outputs_} out) are not the "
+                f"chart's ({program.inputs} in, {program.outputs} out)"
+            )
+        kwargs.pop("accelerate_with_jax", None)
+        return _wrap(library.StateMachine)(
+            sm_data=None,
+            chart=program,
+            dt=float(dt) if dt is not None else discrete_interval,
+            time_mode=block_spec.time_mode,
+            definition=state_machine_diagram,
+            **kwargs,
+        )
     accelerate_with_jax = kwargs.get("accelerate_with_jax", False)
     # Guards and transition actions run under JAX tracing in the
     # zero-crossing ("agnostic") path and when accelerate_with_jax=True;

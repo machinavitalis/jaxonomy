@@ -50,6 +50,7 @@ from jaxonomy.simulation import ResultsMode, ResultsOptions, SimulatorOptions
 
 from . import block_interface, model_json
 from .strict_state_machine import StateMachineGrammarError
+from jaxonomy.library.state_chart import ChartError
 
 control = LazyLoader("control", globals(), "control")
 
@@ -1523,7 +1524,7 @@ def make_subdiagram(
                                 **common_kwargs,
                                 **parameters,
                             )
-                        except StateMachineGrammarError as error:
+                        except (StateMachineGrammarError, ChartError) as error:
                             raise StrictLoadError(
                                 f"block {'.'.join(block_name_path)!r} "
                                 f"(core.StateMachine): {error}",

@@ -34,6 +34,7 @@ written as a `core.RateTransition` node with the rates and hold it was made
 from, rather than as the hold, decimator or delay it chose.
 """
 
+import copy
 import contextvars
 import dataclasses
 import json
@@ -583,6 +584,10 @@ def _export_state_machine(
             f"transitions, guard and action source): it was assembled from "
             f"Python callables. Build it with StateMachineBuilder or load it "
             f"from a document to export it."
+        )
+    if getattr(definition, "chart", None) is not None:
+        return StateMachineDefinition(
+            uuid=uuid, links=[], nodes=[], chart=copy.deepcopy(definition.chart)
         )
     state_ids = {
         str(state.uuid): _derive_uuid(*path, node.name, "state", str(i))
