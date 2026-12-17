@@ -810,6 +810,7 @@ FACTORIES = _single_kinds({
         lambda: library.SignalDatatypeConversion(convert_to_type="float32", name="blk")
     ),
     "core.SineWave": (lambda: library.Sine(amplitude=2.0, frequency=1.5, name="blk")),
+    "core.Reshape": (lambda: library.Reshape(shape=(1, -1), name="blk")),
     "core.Slice": (lambda: library.Slice(slice_="[0:1]", name="blk")),
     "core.SquareRoot": (lambda: library.SquareRoot(name="blk")),
     "core.Atan2": (lambda: library.Atan2(name="blk")),

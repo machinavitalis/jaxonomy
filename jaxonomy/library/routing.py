@@ -49,6 +49,7 @@ __all__ = [
     "Demux",
     "IOPort",
     "Slice",
+    "Reshape",
     "SignalDatatypeConversion",
     "BusCreator",
     "BusSelector",
@@ -184,6 +185,76 @@ class Slice(FeedthroughBlock):
 
         self.replace_op(_func)
 
+
+
+class Reshape(FeedthroughBlock):
+    """Reshape the input signal to stated dimensions, keeping its elements.
+
+    The elements keep their row-major order and their number, so the output
+    has as many elements as the input.  `shape` is a tuple of dimensions (one
+    of them may be -1, which takes whatever makes the count fit), or one of
+    "column" (`(n, 1)`), "row" (`(1, n)`) or "vector" (`(n,)`) for an input of
+    `n` elements.  A scalar input has one element.
+
+    Input ports:
+        (0) The input signal.
+
+    Output ports:
+        (0) The input signal with the stated shape.
+
+    Parameters:
+        shape:
+            A tuple of integers, or "column", "row" or "vector".  Static.
+            A count that does not fit the input raises `ShapeMismatchError`
+            naming the block, the input's shape and the requested one.
+    """
+
+    _NAMED = ("column", "row", "vector")
+
+    @parameters(static=["shape"])
+    def __init__(self, shape, *args, **kwargs):
+        super().__init__(None, *args, **kwargs)
+        if isinstance(shape, str):
+            if shape not in self._NAMED:
+                raise BlockParameterError(
+                    message=f"Reshape {self.name}: shape must be a tuple of "
+                    f"integers or one of {self._NAMED}, got {shape!r}.",
+                    system=self,
+                    parameter_name="shape",
+                )
+        elif sum(int(n) == -1 for n in np.ravel(shape)) > 1 or any(
+            int(n) < -1 or int(n) == 0 for n in np.ravel(shape)
+        ):
+            raise BlockParameterError(
+                message=f"Reshape {self.name}: shape {tuple(np.ravel(shape))} "
+                "needs positive dimensions, with at most one -1.",
+                system=self,
+                parameter_name="shape",
+            )
+
+    def initialize(self, shape):
+        self.shape = shape if isinstance(shape, str) else tuple(
+            int(n) for n in np.ravel(shape)
+        )
+        self.replace_op(self._reshape)
+
+    def _reshape(self, u):
+        u = npa.asarray(u)
+        shape = self.shape
+        if isinstance(shape, str):
+            n = int(np.prod(u.shape))
+            shape = {"column": (n, 1), "row": (1, n), "vector": (n,)}[shape]
+        known = int(np.prod([d for d in shape if d != -1]))
+        count = int(np.prod(u.shape))
+        if (-1 in shape and (known == 0 or count % known)) or (
+            -1 not in shape and known != count
+        ):
+            raise ShapeMismatchError(
+                system=self,
+                expected_shape=shape,
+                actual_shape=tuple(u.shape),
+            )
+        return npa.reshape(u, shape)
 
 
 class SignalDatatypeConversion(FeedthroughBlock):

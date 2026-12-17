@@ -1555,6 +1555,17 @@ def _wrap(block_cls):
     return _loads(block_cls)(_wrapped)
 
 
+def _wrap_reshape(block_cls):
+    # A document holds a tuple of dimensions as an array of floats.
+    def _wrapped(*args, block_spec=None, discrete_interval=None, shape=None, **kwargs):
+        kwargs = _filter_init_kwargs(block_cls, kwargs)
+        if shape is not None and not isinstance(shape, str):
+            shape = tuple(int(n) for n in np.ravel(shape))
+        return block_cls(shape, *args, **_convert_bools(kwargs))
+
+    return _loads(block_cls)(_wrapped)
+
+
 def _wrap_axis(block_cls):
     # A document holds the axis as a float; the block takes an int.
     def _wrapped(*args, block_spec=None, discrete_interval=None, axis=None, **kwargs):
@@ -1707,6 +1718,7 @@ _fcn_map = MappingProxyType(
         "core.SignalDatatypeConversion": _wrap(library.SignalDatatypeConversion),
         "core.SineWave": _wrap(library.Sine),
         "core.SINDy": SindyBlock,
+        "core.Reshape": _wrap_reshape(library.Reshape),
         "core.Slice": _wrap(library.Slice),
         "core.SquareRoot": _wrap(library.SquareRoot),
         "core.Atan2": _wrap(library.Atan2),

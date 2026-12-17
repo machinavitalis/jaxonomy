@@ -17,6 +17,7 @@ Pure internal refactors live in commits, not here.
 
 ### Added
 
+- **A reshape block** (`jaxonomy.library.Reshape`, kind `core.Reshape`): a signal to a stated shape (`Reshape((3, 2))`, one `-1` allowed) or to `"column"`, `"row"` or `"vector"`, keeping the element order and count; a count that does not fit raises `ShapeMismatchError`.
 - **A selector and an index assignment with the index from a signal** (`Selector(select="element" | "row" | "column", out_of_range="clip" | "error")`, kind `core.Selector`; `IndexAssignment(index_from="input", select=..., out_of_range=...)`): the index port (scalar or vector, integer-valued) picks or writes elements of a vector, or rows or columns of a matrix; an index outside the axis is clipped or raises `IndexError`.
 - **The N-step delays, the variable transport delay and the discrete state-space system save to model JSON** (`core.ShiftRegister`, `core.MaskedDelayBuffer`, `core.VariableTransportDelay`, `core.StateSpaceDiscrete`): `n_steps` or `max_steps`, `signal_shape`, `initial_value`, `dt`, `enable_reset` and `enable_enable` round-trip; `VariableTransportDelay(dt, max_delay_seconds)` takes its delay time from a second input, clipped to `[0, max_delay_seconds]`; `LTISystemDiscrete(A, B, C, D, dt, initialize_states)` is the discrete state-space kind and now saves its `dt`.
 - **Sum and product along one dimension** (`SumOfElements(axis=...)`, `ProductOfElements(axis=...)`): `axis=0` reduces down the columns of a matrix signal and `axis=1` along its rows; without `axis` every element is reduced to a scalar, as before.
