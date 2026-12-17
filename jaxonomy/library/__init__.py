@@ -127,7 +127,7 @@ from .atmosphere import (
 from .wind import WindShear, wind_shear, dryden_low_altitude
 from .second_order import SecondOrderIntegrator
 from .crossing import CrossingDetector
-from .indexing import DirectLookupTable, IndexAssignment
+from .indexing import DirectLookupTable, IndexAssignment, Selector
 from .buffering import Buffer, Unbuffer
 from .elementwise import (
     Atan2,
@@ -502,6 +502,7 @@ __all__ = [
     "CrossingDetector",
     "DirectLookupTable",
     "IndexAssignment",
+    "Selector",
     "Buffer",
     "Unbuffer",
     "Atan2",
