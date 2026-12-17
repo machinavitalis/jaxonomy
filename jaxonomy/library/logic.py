@@ -260,10 +260,18 @@ class LogicalOperator(LeafSystem):
         - "nor": equivalent to np.logical_not(np.logical_or(in_0,in_1))
         - "nand": equivalent to np.logical_not(np.logical_and(in_0,in_1))
         - "xor": same as np.logical_xor
+        - "xnor": equivalent to np.logical_not(np.logical_xor(in_0,in_1))
+
+    With more than two inputs ``"or"``/``"and"`` combine all of them, and
+    ``"xor"`` is true where an odd number of inputs is true (``"xnor"``: an even
+    number); ``"nor"``/``"nand"`` negate the "or"/"and" of all inputs.  With
+    ``n_in=1`` and a vector input, the function is reduced over the elements
+    of that one signal to a scalar, in the same way.
 
     Input ports:
-        (0,1) The input signals.  If numeric, they are interpreted as boolean
-            types (so 0 is False and any other value is True).
+        (0..n_in-1) The input signals.  If numeric, they are interpreted as
+            boolean types (so 0 is False and any other value is True).  Two
+            inputs by default, one for "not".
 
     Output ports:
         (0) The result of the logical operation, a boolean-valued signal.
@@ -271,25 +279,32 @@ class LogicalOperator(LeafSystem):
     Parameters:
         function:
             The boolean function to apply. One of "or", "and", "not", "nor", "nand",
-            or "xor".
+            "xor" or "xnor".
+        n_in:
+            The number of input ports.  Default is 2 (1 for "not").  Pass 1 with
+            any function but "not" to reduce one vector signal over its elements.
 
     Events:
         An event is triggered when the output changes from True to False or vice versa.
     """
 
-    @parameters(static=["function"])
-    def __init__(self, function, **kwargs):
+    @parameters(static=["function", "n_in"])
+    def __init__(self, function, n_in=None, **kwargs):
         super().__init__(**kwargs)
-        self.declare_input_port()
-        if not function == "not":
+        if function == "not":
+            n_in = 1
+        elif n_in is None:
+            n_in = 2
+        for _ in range(int(n_in)):
             self.declare_input_port()
+        self._reduce_one = function != "not" and int(n_in) == 1
         self._output_port_idx = self.declare_output_port(
             None,
             prerequisites_of_calc=[port.ticket for port in self.input_ports],
             requires_inputs=True,
         )
 
-    def initialize(self, function):
+    def initialize(self, function, n_in=None):
         self.function = function
         func_lookup = {
             "or": self._or,
@@ -298,6 +313,7 @@ class LogicalOperator(LeafSystem):
             "xor": self._xor,
             "nor": self._nor,
             "nand": self._nand,
+            "xnor": self._xnor,
         }
         if function not in func_lookup:
             raise BlockParameterError(
@@ -306,7 +322,7 @@ class LogicalOperator(LeafSystem):
                 system=self,
             )
 
-        if function != "not" and len(self.input_ports) < 2:
+        if function != "not" and len(self.input_ports) < 2 and n_in != 1:
             raise BlockParameterError(
                 message=f"Can't change logical operator from 'not' to {function} for block {self.name}",
                 system=self,
@@ -331,28 +347,41 @@ class LogicalOperator(LeafSystem):
         outp = self._func(time, state, *inputs, **params)
         return npa.where(outp, 1.0, -1.0)
 
+    def _truth(self, inputs, pair, reduce):
+        """Combine the inputs with ``pair`` (or ``reduce`` over one vector)."""
+        vals = [npa.asarray(x).astype(bool) for x in inputs]
+        if len(vals) == 1:
+            return reduce(vals[0])
+        out = vals[0]
+        for v in vals[1:]:
+            out = pair(out, v)
+        return out
+
     def _or(self, time, state, *inputs, **parameters):
-        return npa.logical_or(npa.array(inputs[0]), npa.array(inputs[1]))
+        return self._truth(inputs, npa.logical_or, npa.any)
 
     def _and(self, time, state, *inputs, **parameters):
-        return npa.logical_and(npa.array(inputs[0]), npa.array(inputs[1]))
+        return self._truth(inputs, npa.logical_and, npa.all)
 
     def _not(self, time, state, *inputs, **parameters):
         (x,) = inputs
         return npa.logical_not(npa.array(x))
 
+    @staticmethod
+    def _odd(x):
+        return npa.sum(x.astype(int)) % 2 == 1
+
     def _xor(self, time, state, *inputs, **parameters):
-        return npa.logical_xor(npa.array(inputs[0]), npa.array(inputs[1]))
+        return self._truth(inputs, npa.logical_xor, self._odd)
 
     def _nor(self, time, state, *inputs, **parameters):
-        return npa.logical_not(
-            npa.logical_or(npa.array(inputs[0]), npa.array(inputs[1]))
-        )
+        return npa.logical_not(self._or(time, state, *inputs))
 
     def _nand(self, time, state, *inputs, **parameters):
-        return npa.logical_not(
-            npa.logical_and(npa.array(inputs[0]), npa.array(inputs[1]))
-        )
+        return npa.logical_not(self._and(time, state, *inputs))
+
+    def _xnor(self, time, state, *inputs, **parameters):
+        return npa.logical_not(self._xor(time, state, *inputs))
 
     def initialize_static_data(self, context):
         # Add a zero-crossing event so ODE solvers can't try to integrate
