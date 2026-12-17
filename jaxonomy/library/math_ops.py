@@ -518,6 +518,9 @@ class MatrixTransposition(FeedthroughBlock):
 class MinMax(ReduceBlock):
     """Return the extremum of the input signals.
 
+    With one input (`n_in=1`) the output is the scalar minimum or maximum over
+    the elements of that signal.
+
     Input ports:
         (0..n_in-1) The input signals.
 
