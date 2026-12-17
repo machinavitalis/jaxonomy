@@ -43,7 +43,7 @@ pytestmark = pytest.mark.minimal
 # the ``sha256(repr(...))`` implementation this form replaced. The legacy
 # path must keep reproducing it byte for byte.
 LEGACY_MINIMAL_DIAGRAM_HASH = (
-    "58815e1cf5a36197396f550adfb53129e0ab0f45d675e2d01efdf5fe6703985d"
+    "7099f1c0384f39908df5a5fb509694d1fd9365a8cd1163c8a630793934c5af04"
 )
 
 
@@ -127,11 +127,14 @@ def test_pinned_fingerprint_of_the_minimal_diagram():
     """Drift in the document layout or the byte form fails here, explicitly."""
     document = system_fingerprint_document(_build_minimal_diagram())
     assert document["children"][1]["parameters"] == {
+        "enable_external_initial_state": False,
         "enable_external_reset": False,
         "enable_hold": False,
         "enable_limits": False,
         "enable_reset": False,
+        "enable_wrap": False,
         "initial_state": {"$nd": {"dtype": "<f8", "shape": [], "values": ["0.0"]}},
+        "reset_edge": "rising",
         "reset_on_enter_zeno": False,
         "zeno_tolerance": {"$nd": {"dtype": "<f8", "shape": [], "values": ["1e-06"]}},
     }
