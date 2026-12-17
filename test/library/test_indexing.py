@@ -119,3 +119,29 @@ def test_assignment_needs_an_index_choice():
         library.IndexAssignment()
     with pytest.raises(BlockParameterError):
         library.IndexAssignment(indices=[0], rows=[0])
+
+
+def test_index_assignment_rejects_a_scalar_signal_by_name():
+    import numpy as np
+
+    b = jaxonomy.DiagramBuilder()
+    sig = b.add(library.Constant(1.0))
+    val = b.add(library.Constant(2.0))
+    blk = b.add(library.IndexAssignment(indices=[0, 2], name="blk"))
+    b.connect(sig.output_ports[0], blk.input_ports[0])
+    b.connect(val.output_ports[0], blk.input_ports[1])
+    d = b.build()
+    with pytest.raises(Exception, match="IndexAssignment.*vector signal"):
+        d["blk"].output_ports[0].eval(d.create_context())
+
+
+def test_index_assignment_rejects_a_vector_for_rows_and_cols():
+    b = jaxonomy.DiagramBuilder()
+    sig = b.add(library.Constant(np.ones(3)))
+    val = b.add(library.Constant(2.0))
+    blk = b.add(library.IndexAssignment(rows=[0], name="blk"))
+    b.connect(sig.output_ports[0], blk.input_ports[0])
+    b.connect(val.output_ports[0], blk.input_ports[1])
+    d = b.build()
+    with pytest.raises(Exception, match="IndexAssignment.*matrix signal"):
+        d["blk"].output_ports[0].eval(d.create_context())

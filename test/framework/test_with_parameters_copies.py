@@ -37,6 +37,7 @@ INPUTS = {
     "core.CoordinateRotationConversion": [jnp.array([0.0, 0.0, 0.0, 1.0])],
     "core.CrossProduct": [jnp.ones(3), jnp.array([0.0, 1.0, 2.0])],
     "core.Demux": [jnp.ones(2)],
+    "core.IndexAssignment": [jnp.ones(3), jnp.ones(2)],
     "core.MLP": [jnp.ones(2)],
     "core.MatrixConcatenation": [jnp.eye(2), jnp.eye(2)],
     "core.MatrixInversion": [2.0 * jnp.eye(2)],

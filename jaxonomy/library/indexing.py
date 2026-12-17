@@ -150,7 +150,17 @@ class IndexAssignment(LeafSystem):
             x = npa.asarray(signal)
             v = npa.asarray(value)
             if idx is not None:
+                if x.ndim < 1:
+                    raise ValueError(
+                        "IndexAssignment with `indices` needs a vector signal; "
+                        f"got a scalar (shape {x.shape})."
+                    )
                 return x.at[idx[0]].set(v)
+            if x.ndim < 2:
+                raise ValueError(
+                    "IndexAssignment with `rows`/`cols` needs a matrix signal; "
+                    f"got shape {x.shape}."
+                )
             r = np.arange(x.shape[0]) if rows is None else np.atleast_1d(rows)
             c = np.arange(x.shape[1]) if cols is None else np.atleast_1d(cols)
             return x.at[np.ix_(r.astype(int), c.astype(int))].set(v)
