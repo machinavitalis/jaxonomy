@@ -18,6 +18,7 @@ Pure internal refactors live in commits, not here.
 ### Added
 
 - **A SINDy model loads from the coefficients it holds** (`library.Sindy(coefficients=..., feature_names=..., base_feature_names=...)`, `core.SINDy`): coefficients and names given as lists, as a model document holds them, build the block; they failed with `'list' object has no attribute 'tolist'`. Feature names are read by a closed grammar (pysindy's polynomial and Fourier names, alone or tensored: `1`, `x0^2 u0`, `sin(2 x1)`, `x0 cos(1 x1)`) and never evaluated; a name outside it raises `SindyFeatureError` naming it. `load_model_strict` takes a `core.SINDy` node that holds its coefficients, and still refuses one that names a data file, a pretrained file or custom basis functions. Gradients pass through the block to its input and its start.
+- **An `Integrator` that wraps, resets on either edge and starts from a port** (`Integrator(enable_wrap=True, lower_limit=..., upper_limit=...)`, `reset_edge="rising" | "falling" | "either" | "level"`, `enable_external_initial_state=True`): the state re-enters at the lower bound on reaching the upper (an angle, a phase); the reset acts on the trigger's chosen edge, or holds the state at the reset value while the trigger is high; the starting state is read from an input port.
 
 ### Changed
 

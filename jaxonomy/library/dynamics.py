@@ -539,6 +539,12 @@ class Integrator(LeafSystem):
             are constrained by upper and lower limits.
         Hold: the integrator can be configured to hold integration based on an
             input trigger.
+        Wrap: the state can be wrapped between two bounds, so that crossing
+            the upper bound re-enters at the lower one (an angle, a phase).
+        Reset edge: the reset can act on the trigger's rising edge (default),
+            its falling edge, either edge, or its level.
+        External initial condition: the initial state can be read from an
+            input port rather than from a parameter.
 
     The Integrator block is also designed to detect "Zeno" behavior, where the
     reset events happen asymptotically closer together.  This is a pathological
@@ -554,6 +560,8 @@ class Integrator(LeafSystem):
         (1) The reset trigger.  Optional, only if `enable_reset` is True.
         (2) The reset value.  Optional, only if `enable_external_reset` is True.
         (3) The hold trigger. Optional, only if 'enable_hold' is True.
+        (4) The initial state. Optional, only if `enable_external_initial_state`
+            is True.
 
     Output ports:
         (0) The continuous state of the integrator.
@@ -579,6 +587,21 @@ class Integrator(LeafSystem):
         enable_hold:
             If True, the integrator will hold integration when the hold trigger is
             True.
+        enable_wrap:
+            If True, the state wraps between `lower_limit` and `upper_limit`: on
+            reaching the upper one it re-enters at the lower, and the reverse.
+            Both limits are required, the initial state should lie between them,
+            and it cannot be combined with `enable_limits`.
+        reset_edge:
+            What of the reset trigger resets the state: "rising" (default; the
+            state is also held while the trigger is high), "falling", "either",
+            or "level" (the state is held at the reset value, and the output
+            reads it, while the trigger is high).  The Zeno handling applies to
+            "rising" and "level" only.
+        enable_external_initial_state:
+            If True, the state at the start of the simulation is read from an
+            input port instead of `initial_state`, which a reset without an
+            external reset value still returns to.
         reset_on_enter_zeno:
             If True, the integrator will reset its state to the initial value
             when the integrator enters the Zeno state.  This option is ignored unless
@@ -609,6 +632,9 @@ class Integrator(LeafSystem):
             "enable_limits",
             "enable_hold",
             "reset_on_enter_zeno",
+            "enable_wrap",
+            "reset_edge",
+            "enable_external_initial_state",
         ],
         dynamic=["zeno_tolerance", "lower_limit", "upper_limit", "initial_state"],
     )
@@ -623,11 +649,38 @@ class Integrator(LeafSystem):
         enable_external_reset=False,
         zeno_tolerance=1e-6,
         reset_on_enter_zeno=False,
+        enable_wrap=False,
+        reset_edge="rising",
+        enable_external_initial_state=False,
         dtype=None,
         **kwargs,
     ):
         super().__init__(**kwargs)
+        if reset_edge not in ("rising", "falling", "either", "level"):
+            raise BlockParameterError(
+                message=f"Integrator reset_edge must be 'rising', 'falling', "
+                f"'either' or 'level', got {reset_edge!r}.",
+                system=self,
+                parameter_name="reset_edge",
+            )
+        if enable_wrap and enable_limits:
+            raise BlockParameterError(
+                message="Integrator: enable_wrap and enable_limits cannot both "
+                "be set; wrapping replaces saturation.",
+                system=self,
+                parameter_name="enable_wrap",
+            )
+        if enable_wrap and (lower_limit is None or upper_limit is None):
+            raise BlockParameterError(
+                message="Integrator: enable_wrap needs both lower_limit and "
+                "upper_limit.",
+                system=self,
+                parameter_name="enable_wrap",
+            )
         self.dtype = dtype
+        self.reset_edge = reset_edge
+        self.enable_wrap = enable_wrap
+        self.enable_external_initial_state = enable_external_initial_state
         self.enable_reset = enable_reset
         self.enable_external_reset = enable_external_reset
         self.enable_hold = enable_hold
@@ -663,26 +716,49 @@ class Integrator(LeafSystem):
             #
             # Declare reset event
             #
-            # when reset is triggered, execute the reset map.
-            self.declare_zero_crossing(
-                guard=self._reset_guard,
-                reset_map=self._reset,
-                name="reset_on",
-                direction="negative_then_non_negative",
-            )
-            # when reset is deasserted, do not change the state.
-            self.declare_zero_crossing(
-                guard=self._reset_guard,
-                name="reset_off",
-                direction="positive_then_non_positive",
-            )
+            if reset_edge in ("rising", "level"):
+                # when reset is triggered, execute the reset map.
+                self.declare_zero_crossing(
+                    guard=self._reset_guard,
+                    reset_map=self._reset,
+                    name="reset_on",
+                    direction="negative_then_non_negative",
+                )
+                # when reset is deasserted, do not change the state.
+                self.declare_zero_crossing(
+                    guard=self._reset_guard,
+                    name="reset_off",
+                    direction="positive_then_non_positive",
+                )
 
-            self.declare_zero_crossing(
-                guard=self._exit_zeno_guard,
-                reset_map=self._exit_zeno,
-                name="exit_zeno",
-                direction="positive_then_non_positive",
-            )
+                self.declare_zero_crossing(
+                    guard=self._exit_zeno_guard,
+                    reset_map=self._exit_zeno,
+                    name="exit_zeno",
+                    direction="positive_then_non_positive",
+                )
+                if reset_edge == "level":
+                    # the state leaves the level at the value it was held at
+                    self.declare_zero_crossing(
+                        guard=self._reset_guard,
+                        reset_map=self._reset_plain,
+                        name="level_release",
+                        direction="positive_then_non_positive",
+                    )
+            else:
+                if reset_edge == "either":
+                    self.declare_zero_crossing(
+                        guard=self._reset_guard,
+                        reset_map=self._reset_plain,
+                        name="reset_rising",
+                        direction="negative_then_non_negative",
+                    )
+                self.declare_zero_crossing(
+                    guard=self._reset_guard,
+                    reset_map=self._reset_plain,
+                    name="reset_falling",
+                    direction="positive_then_non_positive",
+                )
 
             # Optional: reset value defined by external signal
             if enable_external_reset:
@@ -705,6 +781,10 @@ class Integrator(LeafSystem):
                 direction="crosses_zero",
             )
 
+        self.initial_state_index = None
+        if enable_external_initial_state:
+            self.initial_state_index = self.declare_input_port(name="initial_state")
+
         self._output_port_idx = self.declare_output_port(name="out_0")
 
     def initialize(
@@ -718,6 +798,9 @@ class Integrator(LeafSystem):
         enable_external_reset=False,
         zeno_tolerance=1e-6,
         reset_on_enter_zeno=False,
+        enable_wrap=False,
+        reset_edge="rising",
+        enable_external_initial_state=False,
     ):
         if self.enable_reset != enable_reset:
             raise ValueError("enable_reset cannot be changed after initialization")
@@ -727,6 +810,10 @@ class Integrator(LeafSystem):
             )
         if self.enable_hold != enable_hold:
             raise ValueError("enable_hold cannot be changed after initialization")
+        if self.reset_edge != reset_edge:
+            raise ValueError("reset_edge cannot be changed after initialization")
+        if self.enable_wrap != enable_wrap:
+            raise ValueError("enable_wrap cannot be changed after initialization")
 
         # Default initial condition unless modified in context
         x0 = npa.array(initial_state, dtype=self.dtype)
@@ -745,12 +832,65 @@ class Integrator(LeafSystem):
         self.has_lower_limit = lower_limit is not None
         self.has_upper_limit = upper_limit is not None
 
-        self.configure_output_port(
-            self._output_port_idx,
-            self._output,
-            prerequisites_of_calc=[DependencyTicket.xc],
-            requires_inputs=False,
-        )
+        if enable_reset and reset_edge == "level":
+            # while the trigger is high the output reads the reset value
+            self.configure_output_port(
+                self._output_port_idx,
+                self._output,
+                prerequisites_of_calc=[
+                    DependencyTicket.xc,
+                    DependencyTicket.xd,
+                    self.input_ports[self.reset_trigger_index].ticket,
+                ]
+                + (
+                    [self.input_ports[self.reset_value_index].ticket]
+                    if self.enable_external_reset
+                    else []
+                ),
+                requires_inputs=True,
+            )
+        else:
+            self.configure_output_port(
+                self._output_port_idx,
+                self._output,
+                prerequisites_of_calc=[DependencyTicket.xc],
+                requires_inputs=False,
+            )
+
+        if enable_wrap:
+
+            def _upper_wrap_guard(_time, state, *_inputs, **params):
+                return state.continuous_state - params["upper_limit"]
+
+            def _lower_wrap_guard(_time, state, *_inputs, **params):
+                return state.continuous_state - params["lower_limit"]
+
+            def _wrap_up(_time, state, *_inputs, **params):
+                x = state.continuous_state
+                span = params["upper_limit"] - params["lower_limit"]
+                return state.with_continuous_state(
+                    npa.where(x >= params["upper_limit"], x - span, x)
+                )
+
+            def _wrap_down(_time, state, *_inputs, **params):
+                x = state.continuous_state
+                span = params["upper_limit"] - params["lower_limit"]
+                return state.with_continuous_state(
+                    npa.where(x <= params["lower_limit"], x + span, x)
+                )
+
+            self.declare_zero_crossing(
+                guard=_upper_wrap_guard,
+                reset_map=_wrap_up,
+                name="wrap_upper",
+                direction="negative_then_non_negative",
+            )
+            self.declare_zero_crossing(
+                guard=_lower_wrap_guard,
+                reset_map=_wrap_down,
+                name="wrap_lower",
+                direction="positive_then_non_positive",
+            )
 
         if enable_limits:
             if lower_limit is not None:
@@ -788,7 +928,7 @@ class Integrator(LeafSystem):
 
         # However, if the reset trigger is high or the integrator is in the Zeno state,
         # then the integrator should hold
-        if self.enable_reset:
+        if self.enable_reset and self.reset_edge in ("rising", "level"):
             trigger = inputs[self.reset_trigger_index]
             in_zeno_state = state.discrete_state.zeno
             xdot = npa.where((trigger | in_zeno_state), npa.zeros_like(xdot), xdot)
@@ -822,8 +962,11 @@ class Integrator(LeafSystem):
 
         return xdot
 
-    def _output(self, _time, state, *_inputs, **params):
+    def _output(self, _time, state, *inputs, **params):
         xc = state.continuous_state
+        if self.enable_reset and self.reset_edge == "level":
+            held = inputs[self.reset_trigger_index] & ~state.discrete_state.zeno
+            xc = npa.where(held, self._reset_value(inputs, params, xc), xc)
         if self.enable_limits:
             lower_limit = params["lower_limit"] if self.has_lower_limit else -np.inf
             upper_limit = params["upper_limit"] if self.has_upper_limit else np.inf
@@ -834,6 +977,18 @@ class Integrator(LeafSystem):
     def _reset_guard(self, _time, _state, *inputs, **_params):
         trigger = inputs[self.reset_trigger_index]
         return npa.where(trigger, 1.0, -1.0)
+
+    def _reset_value(self, inputs, params, like):
+        if self.enable_external_reset:
+            return inputs[self.reset_value_index]
+        return npa.array(params["initial_state"], dtype=self.dtype) + npa.zeros_like(
+            like
+        )
+
+    def _reset_plain(self, _time, state, *inputs, **params):
+        # Reset with no Zeno bookkeeping (falling, either and level release).
+        xc = self._reset_value(inputs, params, state.continuous_state)
+        return state.with_continuous_state(xc)
 
     def _reset(self, time, state, *inputs, **params):
         # If the distance between events is less than the tolerance, then enter the Zeno state.
@@ -880,7 +1035,7 @@ class Integrator(LeafSystem):
         # defined in LeafSystem.
         zero_crossing_events = self.zero_crossing_events.mark_all_active()
 
-        if not self.enable_reset:
+        if not self.enable_reset or self.reset_edge in ("falling", "either"):
             return zero_crossing_events
 
         def _get_reset(events: LeafEventCollection):
@@ -912,6 +1067,30 @@ class Integrator(LeafSystem):
         )
 
         return zero_crossing_events
+
+    def initialize_static_data(self, context):
+        """Set the initial state from the input port, if specified via config"""
+        if self.enable_external_initial_state:
+            try:
+                x0 = npa.array(
+                    self.eval_input(context, self.initial_state_index),
+                    dtype=self.dtype,
+                )
+                self.configure_continuous_state_default_value(
+                    self._continuous_state_idx, default_value=x0
+                )
+                local_context = context[self.system_id].with_continuous_state(
+                    self._default_continuous_state
+                )
+                context = context.with_subcontext(self.system_id, local_context)
+            except UpstreamEvalError:
+                # The diagram has only been partially created; the port is
+                # read again when the root context is created.
+                logger.debug(
+                    "Integrator.initialize_static_data: UpstreamEvalError. "
+                    "Continuing without default value initialization."
+                )
+        return super().initialize_static_data(context)
 
     def check_types(
         self,
