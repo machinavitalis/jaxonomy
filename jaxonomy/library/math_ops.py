@@ -631,24 +631,40 @@ class Power(FeedthroughBlock):
     https://jax.readthedocs.io/en/latest/_autosummary/jax.numpy.power.html
 
     For input signal `u` with exponent `p`, the output will be `y = u ** p`.
-    With `exponent=None` the exponent is a second input signal, and the block
-    is the element-wise `y = u0 ** u1`, the two broadcasting against each other.
+    With `exponent_from_port=True` the exponent is a second input signal, and the
+    block is the element-wise `y = u0 ** u1`, the two broadcasting against each
+    other.  `exponent=None` means the same and is stored as
+    `exponent_from_port=True`, so the option is always the one to read.
 
     Input ports:
         (0) The input signal.
-        (1) The exponent, only if `exponent` is None.
+        (1) The exponent, only if `exponent_from_port` is True.
 
     Output ports:
         (0) The input signal raised to the power of the exponent.
 
     Parameters:
         exponent:
-            The exponent to which the input signal is raised, or None to read it
-            from the second input port.
+            The exponent to which the input signal is raised.  None (the
+            default) reads it from the second input port, as
+            `exponent_from_port=True` does.
+        exponent_from_port:
+            If True, add a second input port for the exponent; `exponent` must
+            then be None.  Static: it cannot change after construction.
     """
 
-    @parameters(static=["exponent"])
-    def __init__(self, exponent, **kwargs):
+    def __init__(self, exponent=None, exponent_from_port=False, **kwargs):
+        exponent_from_port = bool(exponent_from_port) or exponent is None
+        if exponent_from_port and exponent is not None:
+            raise BlockParameterError(
+                message="Power: give either `exponent` or "
+                "`exponent_from_port=True`, not both.",
+                parameter_name="exponent_from_port",
+            )
+        self._init_power(exponent, exponent_from_port, **kwargs)
+
+    @parameters(static=["exponent", "exponent_from_port"])
+    def _init_power(self, exponent, exponent_from_port, **kwargs):
         super().__init__(self._func, **kwargs)
 
         # Note that the exponent here is declared as a configuration
@@ -661,7 +677,7 @@ class Power(FeedthroughBlock):
         # to handle the log of the input signal in a way that avoids NaN values.
         # (e.g. with gradient clipping). Tracked in WC-306
         self.exponent = exponent
-        if exponent is None:
+        if exponent_from_port:
             # The exponent signal is differentiable through its input, by the
             # same rule; the log of a non-positive base is the caller's concern.
             self.declare_input_port()
@@ -672,23 +688,26 @@ class Power(FeedthroughBlock):
                 requires_inputs=True,
             )
 
-    def initialize(self, exponent):
-        if (exponent is None) != (len(self.input_ports) == 2):
+    def initialize(self, exponent, exponent_from_port):
+        if exponent_from_port != (len(self.input_ports) == 2):
             raise BlockParameterError(
                 message=(
                     f"Power block {self.name}: exponent cannot change between "
-                    "a value and None (an input port) after construction."
+                    "a value and an input port after construction."
                 ),
-                parameter_name="exponent",
+                parameter_name="exponent_from_port",
             )
         self.exponent = exponent
 
     def _func(self, *inputs, **parameters):
-        if self.exponent is None:
+        if len(inputs) == 2:
             u, p = inputs
             return u**p
         (u,) = inputs
         return u**self.exponent
+
+
+Power.__parameters__ = ["exponent", "exponent_from_port"]
 
 
 class Product(ReduceBlock):
