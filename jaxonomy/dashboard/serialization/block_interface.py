@@ -701,6 +701,59 @@ def TransportDelayBlock(discrete_interval, history_length=None, **kwargs):
     )
 
 
+def _delay_line_kwargs(kwargs, discrete_interval):
+    # A document holds the shape as a list of floats, the step counts as
+    # numbers, and omits `dt` when it is the model's discrete interval.
+    dt = kwargs.pop("dt", None)
+    shape = kwargs.pop("signal_shape", ())
+    kwargs["signal_shape"] = tuple(int(n) for n in np.ravel(shape))
+    kwargs["dt"] = discrete_interval if dt is None else float(dt)
+    return kwargs
+
+
+@_loads(library.ShiftRegister)
+def ShiftRegisterBlock(discrete_interval, n_steps, **kwargs):
+    return _wrap(library.ShiftRegister)(
+        int(n_steps), **_delay_line_kwargs(kwargs, discrete_interval)
+    )
+
+
+@_loads(library.MaskedDelayBuffer)
+def MaskedDelayBufferBlock(discrete_interval, max_steps, **kwargs):
+    return _wrap(library.MaskedDelayBuffer)(
+        int(max_steps), **_delay_line_kwargs(kwargs, discrete_interval)
+    )
+
+
+@_loads(library.VariableTransportDelay)
+def VariableTransportDelayBlock(discrete_interval, history_length=None, **kwargs):
+    # A buffer length arrives as a float array; the block keeps it as an int.
+    dt = kwargs.pop("dt", None)
+    if history_length is not None:
+        history_length = int(history_length)
+    return _wrap(library.VariableTransportDelay)(
+        dt if dt is not None else discrete_interval,
+        history_length=history_length,
+        **kwargs,
+    )
+
+
+@_loads(library.LTISystemDiscrete)
+def StateSpaceDiscreteBlock(
+    discrete_interval, A, B, C, D, initial_states=None, **kwargs
+):
+    dt = kwargs.pop("dt", None)
+    return _wrap(library.LTISystemDiscrete)(
+        A,
+        B,
+        C,
+        D,
+        dt=dt if dt is not None else discrete_interval,
+        initialize_states=initial_states,
+        **kwargs,
+    )
+
+
 @_loads(library.BandLimitedNoise)
 def BandLimitedNoiseBlock(seed=None, shape=(), **kwargs):
     # integer-valued parameters arrive as float arrays
@@ -1502,6 +1555,17 @@ def _wrap(block_cls):
     return _loads(block_cls)(_wrapped)
 
 
+def _wrap_axis(block_cls):
+    # A document holds the axis as a float; the block takes an int.
+    def _wrapped(*args, block_spec=None, discrete_interval=None, axis=None, **kwargs):
+        kwargs = _filter_init_kwargs(block_cls, kwargs)
+        if axis is not None:
+            kwargs["axis"] = int(axis)
+        return block_cls(*args, **_convert_bools(kwargs))
+
+    return _loads(block_cls)(_wrapped)
+
+
 def _wrap_reducer(block_cls):
     def _wrapped(*args, block_spec=None, discrete_interval=None, **kwargs):
         n_in = len(block_spec.inputs)
@@ -1619,7 +1683,7 @@ _fcn_map = MappingProxyType(
         "core.MLP": _wrap(library.MLP),
         "core.ONNX": _wrap(library.ONNX),
         "core.Product": _wrap_reducer(library.Product),
-        "core.ProductOfElements": _wrap(library.ProductOfElements),
+        "core.ProductOfElements": _wrap_axis(library.ProductOfElements),
         "core.Pulse": _wrap(library.Pulse),
         "core.PythonScript": PythonScriptBlock,
         "core.PyTwin": PyTwinBlock,
@@ -1668,9 +1732,13 @@ _fcn_map = MappingProxyType(
         "core.StandardAtmosphere": _wrap(library.StandardAtmosphere),
         "core.StateMachine": StateMachineBlock,
         "core.StateSpace": StateSpaceBlock,
+        "core.StateSpaceDiscrete": StateSpaceDiscreteBlock,
+        "core.ShiftRegister": ShiftRegisterBlock,
+        "core.MaskedDelayBuffer": MaskedDelayBufferBlock,
+        "core.VariableTransportDelay": VariableTransportDelayBlock,
         "core.Step": _wrap(library.Step),
         "core.Stop": _wrap(library.Stop),
-        "core.SumOfElements": _wrap(library.SumOfElements),
+        "core.SumOfElements": _wrap_axis(library.SumOfElements),
         "core.TransferFunction": TransferFunctionBlock,
         "core.TransferFunctionDiscrete": TransferFunctionDiscreteBlock,
         "core.TransportDelay": TransportDelayBlock,

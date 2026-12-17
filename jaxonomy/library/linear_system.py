@@ -1996,7 +1996,7 @@ class LTISystemDiscrete(LTISystemBase):
         initialize_states: Initial state vector of size n (default: 0)
     """
 
-    @parameters(dynamic=["A", "B", "C", "D"], static=["initialize_states"])
+    @parameters(dynamic=["A", "B", "C", "D"], static=["initialize_states", "dt"])
     def __init__(self, A, B, C, D, dt, initialize_states=None, *args, **kwargs):
         super().__init__(*args, **kwargs)
 

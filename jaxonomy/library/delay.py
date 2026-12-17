@@ -53,7 +53,10 @@ class ShiftRegister(LeafSystem):
     """
     
     @parameters(
-        static=["n_steps", "signal_shape", "enable_reset", "enable_enable"]
+        static=[
+            "n_steps", "signal_shape", "enable_reset", "enable_enable",
+            "dt", "initial_value",
+        ]
     )
     def __init__(
         self, 
@@ -87,7 +90,10 @@ class ShiftRegister(LeafSystem):
         self._periodic_update_idx = self.declare_periodic_update()
         self._output_port_idx = self.declare_output_port()
 
-    def initialize(self, n_steps, signal_shape, enable_reset=False, enable_enable=False):
+    def initialize(
+        self, n_steps, signal_shape, enable_reset=False, enable_enable=False,
+        dt=None, initial_value=None,
+    ):
         buffer = npa.broadcast_to(self.initial_value, (n_steps, *signal_shape))
         self.declare_discrete_state(default_value=buffer)
         
@@ -154,7 +160,10 @@ class MaskedDelayBuffer(LeafSystem):
     """
     
     @parameters(
-        static=["max_steps", "signal_shape", "enable_reset", "enable_enable"]
+        static=[
+            "max_steps", "signal_shape", "enable_reset", "enable_enable",
+            "dt", "initial_value",
+        ]
     )
     def __init__(
         self, 
@@ -191,7 +200,8 @@ class MaskedDelayBuffer(LeafSystem):
         self._output_port_idx = self.declare_output_port()
 
     def initialize(
-        self, max_steps, signal_shape, enable_reset=False, enable_enable=False
+        self, max_steps, signal_shape, enable_reset=False, enable_enable=False,
+        dt=None, initial_value=None,
     ):
         buffer = npa.broadcast_to(self.initial_value, (max_steps, *signal_shape))
         self.declare_discrete_state(default_value=buffer)

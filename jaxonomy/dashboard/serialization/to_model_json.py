@@ -125,6 +125,9 @@ _PARAM_NAME_MAP = {
     "LTISystem": {
         "initialize_states": "initial_states",
     },
+    "LTISystemDiscrete": {
+        "initialize_states": "initial_states",
+    },
 }
 
 _NODE_NAMESPACE = uuid5(NAMESPACE_OID, "jaxonomy.model_json.node")

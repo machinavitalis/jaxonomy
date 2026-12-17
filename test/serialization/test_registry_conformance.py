@@ -769,7 +769,7 @@ FACTORIES = _single_kinds({
     ),
     "core.Power": (lambda: library.Power(exponent=2.0, name="blk")),
     "core.Product": (lambda: library.Product(2, operators="*/", name="blk")),
-    "core.ProductOfElements": (lambda: library.ProductOfElements(name="blk")),
+    "core.ProductOfElements": (lambda: library.ProductOfElements(axis=1, name="blk")),
     "core.Pulse": (lambda: library.Pulse(period=2.0, name="blk")),
     "core.Quantizer": (lambda: library.Quantizer(interval=0.5, name="blk")),
     "core.Ramp": (lambda: library.Ramp(slope=2.0, name="blk")),
@@ -834,9 +834,32 @@ FACTORIES = _single_kinds({
     "core.StackMux": (lambda: library.Mux(3, name="blk")),
     "core.StateMachine": _state_machine,
     "core.StateSpace": (lambda: library.LTISystem(_A, _B, _C, _D, name="blk")),
+    "core.StateSpaceDiscrete": (
+        lambda: library.LTISystemDiscrete(
+            0.5 * _I2, _B, _C, _D, dt=0.05, initialize_states=np.array([1.0, 2.0]),
+            name="blk",
+        )
+    ),
+    "core.ShiftRegister": (
+        lambda: library.ShiftRegister(
+            3, signal_shape=(2,), initial_value=[1.0, 2.0], dt=0.05,
+            enable_reset=True, enable_enable=True, name="blk",
+        )
+    ),
+    "core.MaskedDelayBuffer": (
+        lambda: library.MaskedDelayBuffer(
+            4, signal_shape=(), initial_value=0.5, dt=0.05,
+            enable_reset=True, enable_enable=True, name="blk",
+        )
+    ),
+    "core.VariableTransportDelay": (
+        lambda: library.VariableTransportDelay(
+            0.05, 0.4, initial_output=1.5, history_length=14, name="blk"
+        )
+    ),
     "core.Step": (lambda: library.Step(step_time=0.5, name="blk")),
     "core.Stop": (lambda: library.Stop(name="blk")),
-    "core.SumOfElements": (lambda: library.SumOfElements(name="blk")),
+    "core.SumOfElements": (lambda: library.SumOfElements(axis=0, name="blk")),
     "core.TransferFunction": (
         lambda: library.TransferFunction(num=[1.0], den=[1.0, 1.0], name="blk")
     ),
