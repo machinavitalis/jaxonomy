@@ -277,6 +277,57 @@ np.testing.assert_allclose(res.outputs["rem"], [0, 1, 2, 0, 1])
 np.testing.assert_allclose(res.outputs["acc"], [0, 0.5, 2, 4.5, 8])   # t**2 / 2
 ```
 
+### Step-wise, indexing and shape blocks
+
+`Memory(initial_value)` has no sample time: over each major step its output is
+the input at the step before. A major step ends at an event (a timed update, a
+zero-crossing) or at `max_major_step_length`, so the result depends on the step
+sequence of the run; on a fixed `max_major_step_length = h` it is `u(t - h)`.
+Compare its input with its output for a previous-value test or an edge.
+`Merge(n_in, initial_output)` takes `n_in` signals and a run flag for each (the
+enable or trigger of the subsystem that made it) and holds its last flagged value.
+`Selector(select="element" | "row" | "column")` and
+`IndexAssignment(index_from="input", select=...)` take their index from a signal
+(`out_of_range="clip"` or `"error"`); `Reshape((3, 2))` or `Reshape("column")`
+keeps the element order; `SumOfElements(axis=0)` and `ProductOfElements(axis=1)`
+reduce along one dimension; `Power(exponent_from_port=True)` takes its exponent
+from a second input. `ShiftRegister`, `MaskedDelayBuffer`, `VariableTransportDelay`
+and `LTISystemDiscrete` save to model JSON (kinds `core.ShiftRegister`,
+`core.MaskedDelayBuffer`, `core.VariableTransportDelay`, `core.StateSpaceDiscrete`).
+A `TriggeredSubsystem` whose submodel diagram holds discrete state advances it
+once per trigger event.
+
+```python
+import numpy as np
+import jaxonomy as jx
+from jaxonomy import library as lib
+from jaxonomy.simulation import SimulatorOptions
+
+b = jx.DiagramBuilder()
+t = b.add(lib.Clock(name="t"))
+mem = b.add(lib.Memory(-1.0, name="mem"))
+b.connect(t.output_ports[0], mem.input_ports[0])
+tab = b.add(lib.Constant(np.arange(12.0).reshape(3, 4), name="tab"))
+row = b.add(lib.Constant(2.0, name="row"))
+sel = b.add(lib.Selector("row", name="sel"))
+b.connect(tab.output_ports[0], sel.input_ports[0])
+b.connect(row.output_ports[0], sel.input_ports[1])
+tot = b.add(lib.SumOfElements(axis=0, name="tot"))
+tab2 = b.add(lib.Constant(np.arange(6.0).reshape(2, 3), name="tab2"))
+b.connect(tab2.output_ports[0], tot.input_ports[0])
+diagram = b.build()
+res = jx.simulate(
+    diagram, diagram.create_context(), (0.0, 1.0),
+    options=SimulatorOptions(max_major_step_length=0.25),
+    recorded_signals={
+        "mem": mem.output_ports[0], "sel": sel.output_ports[0], "tot": tot.output_ports[0],
+    },
+)
+np.testing.assert_allclose(res.outputs["mem"], [-1.0, 0.0, 0.25, 0.5, 0.5], atol=1e-9)
+np.testing.assert_allclose(res.outputs["sel"][-1], [8.0, 9.0, 10.0, 11.0])
+np.testing.assert_allclose(res.outputs["tot"][-1], [3.0, 5.0, 7.0])
+```
+
 ### Electric propulsion
 
 `jaxonomy.acausal.rotational.Propeller` (kind `acausal.rotational.Propeller`)
