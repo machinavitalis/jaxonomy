@@ -138,22 +138,21 @@ def test_algebraic_loop_mentions_loop_and_blocks():
 # --------------------------------------------------------------------------- #
 # 5. Vector & scalar mixed in a Product block.
 # --------------------------------------------------------------------------- #
-def test_product_vector_scalar_mismatch_names_block():
-    """Per T-025, Product currently fails on mixed shapes rather than
-    broadcasting. The error should name the offending Product block.
-    """
+def test_product_vector_scalar_broadcasts():
+    """A scalar beside a vector in a Product broadcasts (it was a shape error)."""
     builder = DiagramBuilder()
     vec = builder.add(Constant(jnp.array([1.0, 2.0, 3.0]), name="vec3"))
     scl = builder.add(Constant(2.0, name="scl"))
-    prod_name = "the_product"
-    prod = builder.add(Product(2, name=prod_name))
+    prod = builder.add(Product(2, name="the_product"))
     builder.connect(vec.output_ports[0], prod.input_ports[0])
     builder.connect(scl.output_ports[0], prod.input_ports[1])
 
     diagram = builder.build(name="m")
-    with pytest.raises(Exception, match=rf"(?is){prod_name}"):
-        ctx = diagram.create_context()
-        simulate(diagram, ctx, (0.0, 1.0))
+    res = simulate(
+        diagram, diagram.create_context(), (0.0, 1.0),
+        recorded_signals={"y": prod.output_ports[0]},
+    )
+    assert list(res.outputs["y"][-1]) == [2.0, 4.0, 6.0]
 
 
 # --------------------------------------------------------------------------- #
