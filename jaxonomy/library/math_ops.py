@@ -284,6 +284,10 @@ class DotProduct(ReduceBlock):
 
 
 
+def _exp10(u):
+    return npa.power(10.0, u)
+
+
 class Exponent(FeedthroughBlock):
     """Compute the exponential of the input signal.
 
@@ -295,7 +299,8 @@ class Exponent(FeedthroughBlock):
 
     Parameters:
         base:
-            One of "exp" or "2". Determines the base of the exponential function.
+            One of "exp", "2" or "10". Determines the base of the exponential
+            function: ``e**u``, ``2**u`` or ``10**u``.
     """
 
     @parameters(static=["base"])
@@ -303,7 +308,7 @@ class Exponent(FeedthroughBlock):
         super().__init__(None, **kwargs)
 
     def initialize(self, base):
-        func_lookup = {"exp": npa.exp, "2": npa.exp2}
+        func_lookup = {"exp": npa.exp, "2": npa.exp2, "10": _exp10}
         if base not in func_lookup:
             raise BlockParameterError(
                 message=f"Exponent block {self.name} has invalid selection {base} for 'base'. Valid selections: "
@@ -609,22 +614,26 @@ class Offset(FeedthroughBlock):
 
 
 class Power(FeedthroughBlock):
-    """Raise the input signal to a constant power.
+    """Raise the input signal to a power.
 
     Dispatches to `jax.numpy.power`, so see the JAX docs for details:
     https://jax.readthedocs.io/en/latest/_autosummary/jax.numpy.power.html
 
     For input signal `u` with exponent `p`, the output will be `y = u ** p`.
+    With `exponent=None` the exponent is a second input signal, and the block
+    is the element-wise `y = u0 ** u1`, the two broadcasting against each other.
 
     Input ports:
         (0) The input signal.
+        (1) The exponent, only if `exponent` is None.
 
     Output ports:
         (0) The input signal raised to the power of the exponent.
 
     Parameters:
         exponent:
-            The exponent to which the input signal is raised.
+            The exponent to which the input signal is raised, or None to read it
+            from the second input port.
     """
 
     @parameters(static=["exponent"])
@@ -641,11 +650,32 @@ class Power(FeedthroughBlock):
         # to handle the log of the input signal in a way that avoids NaN values.
         # (e.g. with gradient clipping). Tracked in WC-306
         self.exponent = exponent
+        if exponent is None:
+            # The exponent signal is differentiable through its input, by the
+            # same rule; the log of a non-positive base is the caller's concern.
+            self.declare_input_port()
+            self.configure_output_port(
+                self._output_port_idx,
+                self._feedthrough_output,
+                prerequisites_of_calc=[port.ticket for port in self.input_ports],
+                requires_inputs=True,
+            )
 
     def initialize(self, exponent):
+        if (exponent is None) != (len(self.input_ports) == 2):
+            raise BlockParameterError(
+                message=(
+                    f"Power block {self.name}: exponent cannot change between "
+                    "a value and None (an input port) after construction."
+                ),
+                parameter_name="exponent",
+            )
         self.exponent = exponent
 
     def _func(self, *inputs, **parameters):
+        if self.exponent is None:
+            u, p = inputs
+            return u**p
         (u,) = inputs
         return u**self.exponent
 

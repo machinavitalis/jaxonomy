@@ -129,6 +129,15 @@ from .second_order import SecondOrderIntegrator
 from .crossing import CrossingDetector
 from .indexing import DirectLookupTable, IndexAssignment
 from .buffering import Buffer, Unbuffer
+from .elementwise import (
+    Atan2,
+    ComplexConjugate,
+    Hypotenuse,
+    Modulus,
+    Remainder,
+    Sign,
+    SineCosine,
+)
 from .complex_ops import (
     ComplexToMagnitudeAngle,
     ComplexToRealImag,
@@ -495,6 +504,13 @@ __all__ = [
     "IndexAssignment",
     "Buffer",
     "Unbuffer",
+    "Atan2",
+    "ComplexConjugate",
+    "Hypotenuse",
+    "Modulus",
+    "Remainder",
+    "Sign",
+    "SineCosine",
     "ComplexToMagnitudeAngle",
     "ComplexToRealImag",
     "MagnitudeAngleToComplex",
