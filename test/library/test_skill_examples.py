@@ -13,6 +13,7 @@ SKILL = Path(__file__).resolve().parents[2] / "SKILL.md"
 SECTIONS = [
     "Atmosphere and wind",
     "Signal-processing and indexing blocks",
+    "Element-wise, logic and delay blocks",
     "Electric propulsion",
 ]
 

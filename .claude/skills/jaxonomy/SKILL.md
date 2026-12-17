@@ -235,6 +235,48 @@ assert abs(float(np.max(res.outputs["v"])) - 2.0) < 1e-6   # held at the limit
 assert res.outputs["frame"].shape[1:] == (4,)
 ```
 
+### Element-wise, logic and delay blocks
+
+`Modulus` (sign of the divisor, `mod(-7, 3) = 2`), `Remainder` (sign of the
+dividend, `rem(-7, 3) = -1`), `Hypotenuse`, `ComplexConjugate`, `Atan2(y, x)`
+(`[-pi, pi]`), `SineCosine` (outputs `sin`, `cos`) and `Sign` are element-wise
+blocks, kinds `core.<name>`. `Power(None)` reads its exponent from a second
+input; `Exponent("10")` is ten to the input. `LogicalOperator` takes `n_in`
+inputs and `"xnor"`; `n_in=1` reduces one vector over its elements.
+`DeadZone(lower_value=..., upper_value=...)` has separate edges, `Demux(widths=[1,
+3, 2])` uneven outputs, `Saturate(upper_limit=1.0)` one limit, and `MinMax(1,
+"max")` is the extremum of one signal. `IntegratorDiscrete` takes
+`method="backward_euler" | "trapezoidal"`, `gain`, `reset_edge` and
+`enable_external_initial_state`; `ShiftRegister` and `MaskedDelayBuffer` take
+`enable_reset` and `enable_enable` inputs, the latter its length (up to
+`max_steps`) from a port. A `UnitDelay` shows `initial_state` on `[0, dt)` and
+`u(0)` on `[dt, 2dt)`. `Comparator(operator="==", atol=0, rtol=0)` is exact
+equality. For a normal source with a stated mean, variance and seed use
+`RandomSource(dt, "normal", {"mean": m, "std": sqrt(var)}, seed=k)`; for band-limited
+white noise `WhiteNoise(correlation_time, noise_power=A, seed=k)` (variance `A`).
+
+```python
+import numpy as np
+import jaxonomy as jx
+from jaxonomy import library as lib
+
+b = jx.DiagramBuilder()
+t = b.add(lib.Clock(name="t"))
+rem = b.add(lib.Remainder(name="rem"))
+three = b.add(lib.Constant(3.0, name="three"))
+b.connect(t.output_ports[0], rem.input_ports[0])
+b.connect(three.output_ports[0], rem.input_ports[1])
+acc = b.add(lib.IntegratorDiscrete(1.0, 0.0, method="trapezoidal", name="acc"))
+b.connect(t.output_ports[0], acc.input_ports[0])
+diagram = b.build()
+res = jx.simulate(
+    diagram, diagram.create_context(), (0.0, 4.0),
+    recorded_signals={"rem": rem.output_ports[0], "acc": acc.output_ports[0]},
+)
+np.testing.assert_allclose(res.outputs["rem"], [0, 1, 2, 0, 1])
+np.testing.assert_allclose(res.outputs["acc"], [0, 0.5, 2, 4.5, 8])   # t**2 / 2
+```
+
 ### Electric propulsion
 
 `jaxonomy.acausal.rotational.Propeller` (kind `acausal.rotational.Propeller`)
