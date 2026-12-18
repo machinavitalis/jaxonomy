@@ -1532,6 +1532,10 @@ def CustomLeafSystemBlock(
 
 # FIXME: why do we have this? And is it actually necessary? Bools should be evaluated
 # in the param evaluation stage, not here. Bools should not be of type string. WC-448
+# The keys that name or describe a block: always text, whatever they spell.
+_TEXT_KEYS = frozenset({"name", "ui_id", "description"})
+
+
 def _convert_bools(params: dict):
     bools = {
         "true": True,
@@ -1539,7 +1543,10 @@ def _convert_bools(params: dict):
         "True": True,
         "False": False,
     }
-    return {k: bools.get(v, v) if isinstance(v, str) else v for k, v in params.items()}
+    return {
+        k: bools.get(v, v) if isinstance(v, str) and k not in _TEXT_KEYS else v
+        for k, v in params.items()
+    }
 
 
 def _filter_init_kwargs(cls: type, kwargs: dict):
