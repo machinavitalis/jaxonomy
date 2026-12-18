@@ -3936,6 +3936,7 @@ class Simulator:
         sim_state: SimulatorState,
         int_boundary_time: int,
         int_max_step_length: int,
+        int_grid_origin=None,
     ) -> SimulatorState:
         end_reason = sim_state.step_end_reason
         context = sim_state.context
@@ -3956,8 +3957,26 @@ class Simulator:
         # Per-major-step updates (``declare_step_update``): each block stores
         # what its inputs are now, with the step's timed updates and events
         # applied, before the step integrates.
+        #
+        # With a fixed ``max_major_step_length`` the steps lie on the grid
+        # ``t0 + k h`` and a located zero crossing does not move it: the step
+        # that starts at the crossing ends at the next grid time, and a step
+        # that starts at an off-grid crossing stores nothing.
+        after_crossing = None
+        step_update_fires = True
+        if int_grid_origin is not None:
+            after_crossing = (end_reason == StepEndReason.GuardTriggered) | (
+                end_reason == StepEndReason.BothTriggered
+            )
+            on_grid = (int_time - int_grid_origin) % int_max_step_length == 0
+            step_update_fires = on_grid | ~after_crossing
         for _sys in self._step_update_leaves:
             _xd = _sys._step_update_callback(context)
+            if int_grid_origin is not None:
+                _old = context[_sys.system_id].discrete_state
+                _xd = jax.tree_util.tree_map(
+                    lambda new, old: jnp.where(step_update_fires, new, old), _xd, _old
+                )
             context = context.with_subcontext(
                 _sys.system_id, context[_sys.system_id].with_discrete_state(_xd)
             )
@@ -4016,6 +4035,13 @@ class Simulator:
         # Feedthrough system] when there are just feedthrough blocks (no states or
         # events), use max_major_step_length to determine each major step end time.
         int_tf_limit = int_time + int_max_step_length
+        if int_grid_origin is not None:
+            int_grid_end = (
+                int_grid_origin
+                + ((int_time - int_grid_origin) // int_max_step_length + 1)
+                * int_max_step_length
+            )
+            int_tf_limit = jnp.where(after_crossing, int_grid_end, int_tf_limit)
         int_tf = npa.min(
             npa.array(
                 [
@@ -4549,8 +4575,16 @@ class Simulator:
         timed_events = activate_timed_events(timed_events, end_reason)
 
         # Called on the "True" branch of the conditional
+        # A fixed major step (``max_major_step_length``) puts the steps on a
+        # grid from the start time.
+        int_grid_origin = (
+            sim_state.int_time if np.isfinite(self.max_major_step_length) else None
+        )
+
         def _major_step(sim_state: SimulatorState) -> SimulatorState:
-            return self._major_step(sim_state, int_boundary_time, int_max_step_length)
+            return self._major_step(
+                sim_state, int_boundary_time, int_max_step_length, int_grid_origin
+            )
 
         def _cond_fun(sim_state: SimulatorState):
             return (sim_state.int_time < int_boundary_time) & (
