@@ -290,6 +290,11 @@ it runs in zero-crossing time (`time_mode="agnostic"`).
 "triggers": [{"name": "tick", "input": "clk", "edge": "rising"}]
 ```
 
+A chart that wakes on a period it does not have (a model with an inherited
+sample time and no fixed step) takes `StateMachine.from_chart(chart,
+at_steps=True)`: with no triggers and `"wake"` absent or `"period"`, it wakes
+as `"step"` does. `dt` and `at_steps` are exclusive.
+
 With `"step"` the chart has no period of its own: it updates once at the
 start of every major step the run takes, the first at the start time. A
 major step is the span between two events of the model (a timed update of

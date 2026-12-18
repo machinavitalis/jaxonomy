@@ -297,6 +297,21 @@ and `LTISystemDiscrete` save to model JSON (kinds `core.ShiftRegister`,
 A `TriggeredSubsystem` whose submodel diagram holds discrete state advances it
 once per trigger event.
 
+A discrete block with no period of its own, in a model with no fixed step, is
+refused unless it says it updates at each major step: `at_steps=True` (no `dt`)
+on `ZeroOrderHold` (seeded by `initial_value`), `UnitDelay` (behaves as
+`Memory`), `EnabledSubsystem(mode="hold")` (no `hold_period`),
+`StateMachine(...)` and `StateMachine.from_chart(...)` (a period wake becomes
+`"wake": "step"`). A block whose update reads its period (`IntegratorDiscrete`,
+`DerivativeDiscrete`, `FilterDiscrete`, `PIDDiscrete`, `LTISystemDiscrete`,
+`TransportDelay`, `ShiftRegister`, `Decimator`, ...) takes no `at_steps`: a major
+step has no fixed length, so its coefficients have no value. With a fixed
+`max_major_step_length = h` the steps lie on `t0 + k h`: a located zero crossing
+ends a step but the next one ends at the next grid time, and per-step updates
+store nothing at the crossing. `MinMax` of several inputs is element-wise;
+a container (`EnabledSubsystem`, `TriggeredSubsystem`) refuses by block name a
+submodel with updates at several rates or at every major step.
+
 ```python
 import numpy as np
 import jaxonomy as jx

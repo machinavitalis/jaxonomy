@@ -22,7 +22,9 @@ class Memory(LeafSystem):
     run) or `max_major_step_length`, so **the result depends on the step
     sequence the run takes**: the same model gives different outputs under a
     different `max_major_step_length`, with other blocks' sample times added,
-    or when a zero-crossing is located.  The ODE solver's own internal steps
+    or (without a fixed `max_major_step_length`) when a zero-crossing is
+    located: with one, the steps stay on the grid `t0 + k h` and a crossing
+    stores nothing off it.  The ODE solver's own internal steps
     within a major step are not counted.  Use `UnitDelay` when the delay must
     be a fixed time.
 
