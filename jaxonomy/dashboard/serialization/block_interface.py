@@ -1113,11 +1113,21 @@ def StateMachineBlock(
     **kwargs,
 ):
     inputs_, outputs_ = _process_user_define_ports(block_spec)
+    at_steps = bool(_convert_bools({"v": kwargs.pop("at_steps", False)})["v"])
+    time_mode = block_spec.time_mode
+    if at_steps:
+        # No period: the model-wide interval is not this block's.
+        dt, discrete_interval = None, None
     chart = getattr(state_machine_diagram, "chart", None)
+    if chart is not None and at_steps and time_mode == "discrete":
+        # A chart on a period it does not have wakes at every major step.
+        woken = sm_lib.chart_waking_at_steps(chart)
+        if woken is not chart:
+            chart, time_mode = woken, "agnostic"
     if chart is not None:
         # A machine in chart form: its guards and actions are read through a
         # grammar (library.state_chart), by this loader and the strict one.
-        program = sm_lib.compile_chart(chart, block_spec.time_mode)
+        program = sm_lib.compile_chart(chart, time_mode)
         if program.inputs != inputs_ or program.outputs != outputs_:
             raise sm_lib.ChartError(
                 f"the node's ports ({inputs_} in, {outputs_} out) are not the "
@@ -1128,7 +1138,7 @@ def StateMachineBlock(
             sm_data=None,
             chart=program,
             dt=float(dt) if dt is not None else discrete_interval,
-            time_mode=block_spec.time_mode,
+            time_mode=time_mode,
             definition=state_machine_diagram,
             **kwargs,
         )
@@ -1165,6 +1175,7 @@ def StateMachineBlock(
         dt=float(dt) if dt is not None else discrete_interval,
         time_mode=block_spec.time_mode,
         definition=state_machine_diagram,
+        at_steps=at_steps,
         **kwargs,
     )
 
@@ -1613,11 +1624,27 @@ def _wrap_discrete(block_cls):
         # blocks (UnitDelay, ZeroOrderHold, EdgeDetection, RateLimiter,
         # DiscreteClock, DerivativeDiscrete, ...) round-trip a per-block dt
         # rather than always sourcing it from `model.configuration.sample_time`.
+        kwargs = _convert_bools(kwargs)
         dt = kwargs.pop("dt", None)
-        return block_cls(
-            discrete_interval if dt is None else dt,
-            **_convert_bools(kwargs),
-        )
+        takes_steps = "at_steps" in inspect.signature(block_cls.__init__).parameters
+        if kwargs.get("at_steps"):
+            # No period of its own: the model-wide interval is not this block's.
+            dt = None
+        elif dt is None:
+            dt = discrete_interval
+        if dt is None and not (takes_steps and kwargs.get("at_steps")):
+            raise BlockParameterError(
+                f"{block_cls.__name__} has no sample time: the block gives no "
+                "dt and the model has no discrete interval"
+                + (
+                    "; give it a dt, or at_steps=True to update it at every "
+                    "major step"
+                    if takes_steps
+                    else "; its update reads the period, so it cannot update "
+                    "at major steps and needs a dt"
+                )
+            )
+        return block_cls(dt, **kwargs)
 
     return _loads(block_cls)(_wrapped)
 

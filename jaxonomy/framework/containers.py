@@ -463,12 +463,19 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
               broadcast-compatibly.
             - ``hold``: when disabled, output holds the most recent
               snapshot taken at ``hold_period``. Requires a positive
-              ``hold_period``.
+              ``hold_period``, or ``at_steps=True``.
         initial_value: Output value when disabled in reset mode, and
             the seed for the held discrete state in hold mode. Used to
             infer output shape/dtype.
         hold_period: Sample period (seconds) for the held snapshot in
-            hold mode. Required iff ``mode == "hold"``.
+            hold mode. Required in hold mode unless ``at_steps=True``.
+        at_steps: Take the held snapshot of ``mode="hold"`` at every major
+            step of the run instead of at a period, for a model whose sample
+            time is inherited and that has no fixed step. Exclusive with
+            ``hold_period`` and only for ``mode="hold"``. The held value then
+            depends on the step sequence of the run (``max_major_step_length``,
+            other blocks' sample times, located zero crossings). Default
+            ``False``.
         state_mode: One of ``"hold"`` / ``"reset"`` / ``"free"``.
             Controls the *state* behaviour while disabled (independent
             of ``mode=`` which gates only the output): the continuous
@@ -508,7 +515,7 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
     @parameters(
         static=[
             "n_inputs", "mode", "initial_value", "hold_period", "state_mode",
-            "state_output",
+            "state_output", "at_steps",
         ]
     )
     def __init__(
@@ -522,6 +529,7 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         state_dynamics: Callable | None = None,
         initial_state=None,
         state_output: bool = False,
+        at_steps: bool = False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -536,10 +544,16 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
                 f"EnabledSubsystem: state_mode must be one of "
                 f"{EnabledStateMode.valid()!r}, got {state_mode!r}"
             )
-        if mode == EnabledMode.HOLD and not hold_period:
+        if at_steps and (mode != EnabledMode.HOLD or hold_period):
+            raise ValueError(
+                "EnabledSubsystem(at_steps=True) takes the held snapshot at "
+                "every major step: it needs mode='hold' and no hold_period."
+            )
+        if mode == EnabledMode.HOLD and not hold_period and not at_steps:
             raise ValueError(
                 "EnabledSubsystem(mode='hold') requires a positive "
-                "hold_period to determine the snapshot sample rate."
+                "hold_period to determine the snapshot sample rate, or "
+                "at_steps=True to take it at every major step of the run."
             )
         if n_inputs < 0:
             raise ValueError(
@@ -607,7 +621,9 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             self.declare_periodic_update(
                 self._submodel_update, period=period, offset=offset
             )
-        if mode == EnabledMode.HOLD:
+        if mode == EnabledMode.HOLD and at_steps:
+            self.declare_step_update(self._hold_update)
+        elif mode == EnabledMode.HOLD:
             self.declare_periodic_update(
                 self._hold_update,
                 period=float(hold_period),

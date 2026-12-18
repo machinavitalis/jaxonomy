@@ -614,6 +614,19 @@ def source_env(traced: bool) -> dict:
     }
 
 
+def chart_waking_at_steps(chart: dict) -> dict:
+    """The chart document with a period wake made a wake at every major step.
+
+    A chart with no ``wake`` or ``"wake": "period"``, and no triggers, wakes on
+    a period; with none to give it, it wakes at every major step instead
+    (``"wake": "step"``, run in zero-crossing time).  Any other chart is
+    returned as it is (the same object).
+    """
+    if chart.get("triggers") or chart.get("wake") not in (None, "period"):
+        return chart
+    return {**chart, "wake": "step"}
+
+
 @parameters(static=["accelerate_with_jax"])
 class StateMachine(LeafSystem):
     """Finite State Machine similar to Mealy Machine.
@@ -729,10 +742,12 @@ class StateMachine(LeafSystem):
         definition=None,
         record_coverage: bool = False,
         chart=None,
+        at_steps: bool = False,
         **kwargs,
     ):
         super().__init__(name=name, ui_id=ui_id)
         self.dt = dt
+        self.at_steps = bool(at_steps)
         self.definition = definition
         self.record_coverage = bool(record_coverage)
         self._chart = None
@@ -742,9 +757,18 @@ class StateMachine(LeafSystem):
                 f"Invalid time mode '{time_mode}' for PythonScript block", system=self
             )
 
-        if time_mode == "discrete" and dt is None:
+        if time_mode == "discrete" and dt is None and not self.at_steps:
             raise BlockInitializationError(
-                "When in discrete time mode, dt is required for block", system=self
+                "When in discrete time mode, dt is required for block; pass "
+                "at_steps=True to update it at every major step of the run "
+                "instead",
+                system=self,
+            )
+        if self.at_steps and dt is not None:
+            raise BlockInitializationError(
+                "at_steps=True and dt are exclusive: the block updates at "
+                "every major step, or at its period",
+                system=self,
             )
 
         if npa.active_backend == "numpy" and accelerate_with_jax:
@@ -845,12 +869,16 @@ class StateMachine(LeafSystem):
             )
 
         if _is_periodic:
-            # delcare the periodic update event
-            self.declare_periodic_update(
-                self._discrete_update,
-                period=dt,
-                offset=dt,
-            )
+            if self.at_steps:
+                # No period: update at the start of every major step.
+                self.declare_step_update(self._discrete_update)
+            else:
+                # delcare the periodic update event
+                self.declare_periodic_update(
+                    self._discrete_update,
+                    period=dt,
+                    offset=dt,
+                )
             # The active state's index, after the named outputs, where the
             # guard-driven chart declares its mode output.
             self.declare_output_port(
@@ -1002,7 +1030,15 @@ class StateMachine(LeafSystem):
             )
 
     @classmethod
-    def from_chart(cls, chart: dict, dt=None, time_mode: str = None, name: str = None, **kwargs):
+    def from_chart(
+        cls,
+        chart: dict,
+        dt=None,
+        time_mode: str = None,
+        name: str = None,
+        at_steps: bool = False,
+        **kwargs,
+    ):
         """A machine in chart form, from a chart document (``docs/state_charts.md``).
 
         ``dt`` gives the period of a chart that wakes on its period, or the
@@ -1010,11 +1046,26 @@ class StateMachine(LeafSystem):
         zero-crossing time (``time_mode="agnostic"``), woken by its triggers'
         edges or by its guards, each located in time, or at every major step
         of the run.
+
+        ``at_steps=True`` is for a chart that wakes on a period it does not
+        have (a model whose sample time is inherited, with no fixed step):
+        a chart with no ``wake``, or ``"wake": "period"``, and no triggers
+        wakes at every major step instead (``"wake": "step"``). It needs no
+        ``dt``, and a ``dt`` with it is refused. A chart that lists triggers
+        or names another wake is unchanged.
         """
         from jaxonomy.dashboard.serialization import model_json
 
+        if at_steps and dt is not None:
+            raise BlockInitializationError(
+                "at_steps=True and dt are exclusive: the chart wakes at every "
+                "major step, or on its period",
+                system=None,
+            )
         if time_mode is None:
             time_mode = "agnostic" if dt is None else "discrete"
+        if at_steps:
+            chart = chart_waking_at_steps(chart)
         definition = model_json.StateMachine(
             nodes=[], links=[], chart=json.loads(json.dumps(chart))
         )

@@ -114,3 +114,26 @@ def is_discontinuity(port: OutputPort) -> bool:
         return False
     port_is_ode_rhs = port.tracker.is_prerequisite_of([DependencyTicket.xcdot])
     return signal_is_continuous and port_is_ode_rhs
+
+
+def require_period_or_steps(block_name, dt, at_steps):
+    """The sample time a discrete block needs: ``dt``, or ``at_steps=True``.
+
+    A block with a period of its own updates at it.  A block whose update does
+    not read the period may instead update at every major step of the run
+    (``at_steps=True``, as ``Memory`` does), for a model whose sample time is
+    inherited and has no fixed step.  The two are exclusive, and a block with
+    neither has no update time at all.
+    """
+    from ..framework.error import BlockParameterError
+
+    if at_steps and dt is not None:
+        raise BlockParameterError(
+            f"{block_name}: at_steps=True and dt={dt!r} are exclusive; the block "
+            "updates at every major step, or at its period"
+        )
+    if not at_steps and dt is None:
+        raise BlockParameterError(
+            f"{block_name} has no sample time: give a dt, or at_steps=True to "
+            "update it at every major step of the run"
+        )

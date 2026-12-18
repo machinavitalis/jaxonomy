@@ -48,7 +48,12 @@ else:
     jax_lax = LazyLoader("jax_lax", globals(), "jax.lax")
 
 
-from ._primitives_common import _stop_gradient, check_state_type, is_discontinuity
+from ._primitives_common import (
+    _stop_gradient,
+    check_state_type,
+    is_discontinuity,
+    require_period_or_steps,
+)
 
 # Cross-module reference: PIDController2DOF and PIDDiscrete use
 # ``soft_dead_zone`` (defined in :mod:`jaxonomy.library.nonlinearities`)
@@ -1949,9 +1954,19 @@ class UnitDelay(LeafSystem):
 
     Parameters:
         dt:
-            The time step of the discrete update.
+            The time step of the discrete update.  Required unless
+            `at_steps=True`; with neither the block has no sample time and is
+            refused.
         initial_state:
             The initial state of the block.  Default is 0.0.
+        at_steps:
+            Update at every major step of the run instead of at a period, for
+            a model whose sample time is inherited and that has no fixed
+            step.  The block then behaves as :class:`Memory`: the output over
+            a step is the input at the step before, so **the result depends
+            on the step sequence** (`max_major_step_length`, other blocks'
+            sample times, located zero crossings).  Exclusive with `dt`.
+            Default False.
 
     Note:
         For a *multi-step* / fixed transport latency, do not chain N
@@ -1962,8 +1977,10 @@ class UnitDelay(LeafSystem):
         parameterized N-sample delay line.
     """
 
-    @parameters(static=["dt"], dynamic=["initial_state"])
-    def __init__(self, dt, initial_state, *args, dtype=None, **kwargs):
+    @parameters(static=["dt", "at_steps"], dynamic=["initial_state"])
+    def __init__(
+        self, dt=None, initial_state=0.0, *args, dtype=None, at_steps=False, **kwargs
+    ):
         # T-038a-followup-other-blocks: per-block dtype override; stored
         # outside the @parameters list so it does not round-trip through
         # model JSON or get JAX-traced.
@@ -1976,14 +1993,28 @@ class UnitDelay(LeafSystem):
             dtype = active_precision_policy()
         self._dtype = dtype
         super().__init__(*args, **kwargs)
+        require_period_or_steps("UnitDelay", dt, bool(at_steps))
         self.dt = dt
+        self.at_steps = bool(at_steps)
         self.declare_input_port()
-        self._periodic_update_idx = self.declare_periodic_update()
+        if not self.at_steps:
+            self._periodic_update_idx = self.declare_periodic_update()
         self._output_port_idx = self.declare_output_port()
 
-    def initialize(self, initial_state, dt=None):
+    def initialize(self, initial_state, dt=None, at_steps=False):
         if self._dtype is not None:
             initial_state = npa.asarray(initial_state).astype(self._dtype)
+        if self.at_steps:
+            # No period: the state is [held, stored], as in ``Memory``.
+            self.declare_step_update(self._update_at_step)
+            self.configure_output_port(
+                self._output_port_idx,
+                self._output_at_step,
+                requires_inputs=False,
+                prerequisites_of_calc=[DependencyTicket.xd],
+                default_value=initial_state,
+            )
+            return
         self.configure_periodic_update(
             self._periodic_update_idx, self._update, period=self.dt, offset=0.0
         )
@@ -1998,11 +2029,25 @@ class UnitDelay(LeafSystem):
             default_value=initial_state,
         )
 
-    def reset_default_values(self, initial_state, dt=None):
+    def reset_default_values(self, initial_state, dt=None, at_steps=False):
         if self._dtype is not None:
             initial_state = npa.asarray(initial_state).astype(self._dtype)
-        self.declare_discrete_state(default_value=initial_state)
+        if self.at_steps:
+            v = npa.asarray(initial_state)
+            self.declare_discrete_state(default_value=npa.stack([v, v]))
+        else:
+            self.declare_discrete_state(default_value=initial_state)
         self.configure_output_port_default_value(self._output_port_idx, initial_state)
+
+    def _update_at_step(self, _time, state, u, **_params):
+        xd = npa.asarray(state.discrete_state)
+        if self._dtype is not None:
+            u = npa.asarray(u).astype(self._dtype)
+        new = npa.broadcast_to(npa.asarray(u, dtype=xd.dtype), xd.shape[1:])
+        return npa.stack([xd[1], new])
+
+    def _output_at_step(self, _time, state, **_params):
+        return state.discrete_state[0]
 
     def _update(self, _time, _state, u, **_params):
         # Every dt seconds, update the state to the current input value
@@ -2065,7 +2110,21 @@ class ZeroOrderHold(LeafSystem):
 
     Parameters:
         dt:
-            The time step of the discrete update.
+            The time step of the discrete update.  Required unless
+            `at_steps=True`; with neither the block has no sample time and is
+            refused.
+        at_steps:
+            Hold the input as it is at the start of every major step of the
+            run instead of at a period, for a model whose sample time is
+            inherited and that has no fixed step.  The block then keeps the
+            held value as discrete state (so it is not feedthrough and can
+            break an algebraic loop), seeded by `initial_value`, and **the
+            result depends on the step sequence** (`max_major_step_length`,
+            other blocks' sample times, located zero crossings).  Exclusive
+            with `dt`.  Default False.
+        initial_value:
+            The held value before the first step, and the shape of the state,
+            with `at_steps=True`; unused otherwise.  Default 0.0.
     """
 
     # The hold samples its input at its own period, so
@@ -2074,8 +2133,16 @@ class ZeroOrderHold(LeafSystem):
     # bridge).  Its output is an ordinary signal at ``dt``.
     _jaxonomy_resamples_input = True
 
-    @parameters(static=["dt"])
-    def __init__(self, dt, *args, dtype=None, **kwargs):
+    @parameters(static=["dt", "at_steps", "initial_value"])
+    def __init__(
+        self,
+        dt=None,
+        *args,
+        dtype=None,
+        at_steps=False,
+        initial_value=0.0,
+        **kwargs,
+    ):
         # T-038a-followup-other-blocks: per-block dtype override; stored
         # outside the @parameters list so it does not round-trip through
         # model JSON or get JAX-traced.
@@ -2088,9 +2155,23 @@ class ZeroOrderHold(LeafSystem):
             dtype = active_precision_policy()
         self._dtype = dtype
         super().__init__(*args, **kwargs)
+        require_period_or_steps("ZeroOrderHold", dt, bool(at_steps))
         self.dt = dt
+        self.at_steps = bool(at_steps)
 
         self.declare_input_port()
+        if self.at_steps:
+            held = npa.asarray(initial_value)
+            if self._dtype is not None:
+                held = held.astype(self._dtype)
+            self.declare_discrete_state(default_value=held)
+            self.declare_step_update(self._update_at_step)
+            self.declare_output_port(
+                self._output_at_step,
+                prerequisites_of_calc=[DependencyTicket.xd],
+                requires_inputs=False,
+            )
+            return
         self.declare_output_port(
             self._output,
             period=dt,
@@ -2105,6 +2186,13 @@ class ZeroOrderHold(LeafSystem):
             # per-block dtype.
             u = npa.asarray(u).astype(self._dtype)
         return u
+
+    def _update_at_step(self, _time, state, u, **_params):
+        held = npa.asarray(state.discrete_state)
+        return npa.broadcast_to(npa.asarray(u, dtype=held.dtype), held.shape)
+
+    def _output_at_step(self, _time, state, **_params):
+        return state.discrete_state
 
 
 class TransportDelay(LeafSystem):
