@@ -36,8 +36,12 @@ def test_unit_delay_scalar_start_vector_input_is_a_named_error():
 
 
 def test_minmax_scalar_and_vector():
-    assert _last(library.MinMax(2, "max"), [1.0, [0.0, 2.0, 3.0]]) == 3.0
-    assert _last(library.MinMax(2, "min"), [1.0, [0.0, 2.0, 3.0]]) == 0.0
+    np.testing.assert_allclose(
+        _last(library.MinMax(2, "max"), [1.0, [0.0, 2.0, 3.0]]), [1.0, 2.0, 3.0]
+    )
+    np.testing.assert_allclose(
+        _last(library.MinMax(2, "min"), [1.0, [0.0, 2.0, 3.0]]), [0.0, 1.0, 1.0]
+    )
 
 
 def test_product_scalar_and_vector():

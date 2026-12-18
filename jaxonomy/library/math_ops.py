@@ -186,9 +186,14 @@ class Arithmetic(ReduceBlock):
         super().__init__(n_in, None, *args, **kwargs)
 
     def initialize(self, operators):
-        if operators is not None and any(
-            char not in {"+", "-", "*", "/"} for char in operators
-        ):
+        if not operators:
+            raise BlockParameterError(
+                message=f"Arithmetic block {self.name} needs operators, one of "
+                "'+', '-', '*', '/' for each input, e.g. operators=\"+-*\".",
+                system=self,
+                parameter_name="operators",
+            )
+        if any(char not in {"+", "-", "*", "/"} for char in operators):
             raise BlockParameterError(
                 message=f"Arithmetic block {self.name} has invalid operators {operators}. Can only contain '+', '-', '*', '/'.",
                 system=self,
@@ -515,6 +520,15 @@ class MatrixTransposition(FeedthroughBlock):
         super().__init__(npa.transpose, *args, **kwargs)
 
 
+def _first_primes(n):
+    primes, k = [], 2
+    while len(primes) < n:
+        if all(k % p for p in primes):
+            primes.append(k)
+        k += 1
+    return np.asarray(primes, dtype=float)
+
+
 def _stacked(inputs):
     """Stack the inputs on a new first axis, a scalar broadcast to a vector."""
     return npa.stack(npa.broadcast_arrays(*[npa.asarray(u) for u in inputs]))
@@ -524,10 +538,10 @@ class MinMax(ReduceBlock):
     """Return the extremum of the input signals.
 
     With one input (`n_in=1`) the output is the scalar minimum or maximum over
-    the elements of that signal.  With several, it is the extremum over all
-    elements of all of them; inputs of different shapes are broadcast against
-    each other first (a scalar against a vector counts as a vector of that
-    scalar).
+    the elements of that signal.  With several, it is the element-wise extremum
+    across the inputs, of the shape the inputs broadcast to (a scalar or a 1x1
+    matrix against a vector counts as a vector of that value); the result is
+    not reduced over the elements.
 
     Input ports:
         (0..n_in-1) The input signals.
@@ -577,16 +591,33 @@ class MinMax(ReduceBlock):
         self._guard = guard_lookup[operator]
 
     def _min(self, inputs):
-        return npa.min(_stacked(inputs))
+        stacked = _stacked(inputs)
+        # One signal: over its elements.  Several: across the signals.
+        return npa.min(stacked) if len(inputs) == 1 else npa.min(stacked, axis=0)
 
     def _max(self, inputs):
-        return npa.max(_stacked(inputs))
+        stacked = _stacked(inputs)
+        return npa.max(stacked) if len(inputs) == 1 else npa.max(stacked, axis=0)
+
+    def _guard_of(self, picked, n_elements):
+        # One number that changes when any element's extreme input changes:
+        # the picks weighted by square roots of distinct primes (the first
+        # weight is 1, so a scalar signal's guard is its pick).
+        weights = np.sqrt(_first_primes(n_elements))
+        weights[0] = 1.0
+        return npa.sum(npa.ravel(picked) * npa.asarray(weights)).astype(float)
 
     def _min_guard(self, _time, _state, *inputs, **_params):
-        return npa.argmin(_stacked(inputs)).astype(float)
+        stacked = _stacked(inputs)
+        if len(inputs) == 1:
+            return npa.argmin(stacked).astype(float)
+        return self._guard_of(npa.argmin(stacked, axis=0), int(np.prod(stacked.shape[1:])))
 
     def _max_guard(self, _time, _state, *inputs, **_params):
-        return npa.argmax(_stacked(inputs)).astype(float)
+        stacked = _stacked(inputs)
+        if len(inputs) == 1:
+            return npa.argmax(stacked).astype(float)
+        return self._guard_of(npa.argmax(stacked, axis=0), int(np.prod(stacked.shape[1:])))
 
     def initialize_static_data(self, context):
         # Add a zero-crossing event so ODE solvers can't try to integrate
