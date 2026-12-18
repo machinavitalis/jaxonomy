@@ -235,19 +235,45 @@ def _check_submodel_diagram(
             f"{where} holds state the container cannot advance: "
             f"{'; '.join(held)}. {reason}"
         )
+    if advances_discrete_state:
+        stepped = [
+            repr(leaf.name_path_str)
+            for leaf in diagram.leaf_systems
+            if getattr(leaf, "_step_update_callback", None) is not None
+        ]
+        if stepped:
+            raise ValueError(
+                f"{where} holds blocks that update at every major step of the "
+                f"run, with no period: {', '.join(stepped)}. The container "
+                "advances the submodel's discrete state at the periods of its "
+                "blocks, and a major step is not one; give those blocks a "
+                "period (dt=...), or keep them outside the container."
+            )
     rates = _periodic_rates(diagram)
     if advances_discrete_state and rates and _one_rate(rates) is None:
+        by_block = [
+            f"{leaf.name_path_str!r} {sorted(_periodic_rates_of(leaf))}"
+            for leaf in diagram.leaf_systems
+            if leaf.periodic_events
+        ]
         raise ValueError(
             f"{where} has periodic updates at more than one rate "
-            f"(period, offset): {sorted(rates)}. The container advances the "
-            "submodel's discrete state at one rate: one period, and offsets "
-            "that fall on the same instants."
+            f"(period, offset): {sorted(rates)}, from {'; '.join(by_block)}. "
+            "The container advances the submodel's discrete state at one "
+            "rate: one period, and offsets that fall on the same instants."
         )
     return context
 
 
 def _event_time(x) -> float:
     return float(np.asarray(x.get() if isinstance(x, Parameter) else x))
+
+
+def _periodic_rates_of(system) -> set[tuple[float, float]]:
+    return {
+        (_event_time(e.event_data.period), _event_time(e.event_data.offset))
+        for e in system.periodic_events
+    }
 
 
 def _periodic_rates(diagram: Diagram) -> set[tuple[float, float]]:
@@ -450,8 +476,10 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
             ``UnitDelay``, a ``ZeroOrderHold``): the block then holds that
             state, advances it under ``state_mode`` (the discrete state at
             the blocks' own rate) and starts it from the blocks' own
-            initial states. Zero-crossing events, and periodic updates at
-            more than one rate, inside it are refused.
+            initial states. Zero-crossing events, periodic updates at
+            more than one rate, and blocks that update at every major step
+            (a ``Memory``, ``at_steps=True``), inside it are refused by
+            name.
         n_inputs: Number of submodel inputs (does NOT include the
             enable port). Input port 0 is always the enable signal;
             ports 1..n_inputs carry the submodel inputs.
@@ -617,10 +645,11 @@ class EnabledSubsystem(_SubmodelContainer, LeafSystem):
         if self._holds_submodel_discrete:
             # Before the snapshot of mode="hold": a sample of the submodel's
             # output at an instant of its own updates sees their outputs.
-            period, offset = self.submodel_rate
-            self.declare_periodic_update(
-                self._submodel_update, period=period, offset=offset
-            )
+            if self.submodel_rate is not None:
+                period, offset = self.submodel_rate
+                self.declare_periodic_update(
+                    self._submodel_update, period=period, offset=offset
+                )
         if mode == EnabledMode.HOLD and at_steps:
             self.declare_step_update(self._hold_update)
         elif mode == EnabledMode.HOLD:
